@@ -31,6 +31,7 @@ package business
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -654,6 +655,12 @@ func handlerFor(tool string) func(context.Context, ToolCallContext) (any, error)
 			ToolName: tool,
 			Params:   StringifyArgs(in.Args),
 		}, in.PrincipalUserID)
+		// A refusal written for the caller (an item's label, a workspace rule)
+		// is answered in its own words, as a published op's (ToolRefusal).
+		var refused *helpers.Refusal
+		if errors.As(err, &refused) {
+			return nil, &ToolRefusal{Code: refused.Code, Message: refused.Msg}
+		}
 		if err != nil {
 			return nil, err
 		}

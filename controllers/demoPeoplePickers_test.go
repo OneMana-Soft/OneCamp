@@ -37,7 +37,8 @@ func TestEveryPeoplePickerHidesRealPeopleFromTheDemoVisitor(t *testing.T) {
 		// box's text and the search page's both go through Search, whose
 		// pages all pass keepPage, with the viewer's address in the reach.
 		{"../business/GlobalSearch/engine.go", "keepPage", "demoPeopleHits("},
-		{"../business/GlobalSearch/engine.go", "Search", "keepPage("},
+		{"../business/GlobalSearch/engine.go", "search", "keepPage("},
+		{"../business/GlobalSearch/engine.go", "Search", "search("},
 		{"../business/GlobalSearch/globalSearchBusiness.go", "GetUnifiedGlobalSearchPage", "Search("},
 		{"SearchQuery/searchController.go", "SearchQuery", "UserPostgresInfo.EmailID"},
 	}

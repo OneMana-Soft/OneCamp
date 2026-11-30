@@ -41,6 +41,8 @@ import (
 	fileAccessBusiness "github.com/akashc777/OneCamp/business/FileAccess"
 	formBusiness "github.com/akashc777/OneCamp/business/Form"
 	guestBusiness "github.com/akashc777/OneCamp/business/Guest"
+	labelBusiness "github.com/akashc777/OneCamp/business/Label"
+	policyBusiness "github.com/akashc777/OneCamp/business/Policy"
 	settingsBusiness "github.com/akashc777/OneCamp/business/Settings"
 	formController "github.com/akashc777/OneCamp/controllers/Form"
 	guestController "github.com/akashc777/OneCamp/controllers/Guest"
@@ -51,6 +53,7 @@ import (
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	customMiddleware "github.com/akashc777/OneCamp/middleware"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
+	labelModel "github.com/akashc777/OneCamp/models/postgres/Label"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/akashc777/OneCamp/services/collab"
 	"github.com/akashc777/OneCamp/tests/integration"
@@ -351,6 +354,39 @@ func TestPublishedLinksEndToEnd(t *testing.T) {
 	if d, err := accessBusiness.Rules.Resolve(ctx, accessBusiness.Subject{UserUID: uids["member"], UserUUID: people["member"].String()},
 		accessBusiness.Resource{Kind: accessBusiness.KindDoc, UUID: copied.DocUUID}); err != nil || d.Level != accessBusiness.LevelFull {
 		t.Errorf("the copy is the member's: %+v %v", d, err)
+	}
+
+	// A copy of the page carries the label of its doc, and a copy stays in the
+	// workspace, so the export rule for members doesn't hold it. The label is
+	// taken off again for what follows.
+	ownerWho := labelBusiness.Who{UserUID: uids["owner"], UserUUID: people["owner"].String(), UserID: people["owner"]}
+	noExports, noExportsName := []string{labelBusiness.RuleNoExport}, "No exports"
+	kept, err := labelBusiness.Define(ctx, labelBusiness.Who{Admin: true, UserID: people["owner"]}, labelBusiness.Input{Name: &noExportsName, Rules: &noExports})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := labelBusiness.Put(ctx, ownerWho, "doc", doc, &kept.ID); err != nil {
+		t.Fatal(err)
+	}
+	// The policies go back when the test ends, even if the copy below stops it,
+	// and right after the copy for the rest of this test.
+	savedPolicies := policyBusiness.Policies
+	t.Cleanup(func() { policyBusiness.Policies = savedPolicies })
+	policyBusiness.Policies = membersMayNotExport{savedPolicies}
+	cp = call(m, http.MethodPost, "/guest/links/copy", `{"slug":"launch-notes"}`, &member)
+	policyBusiness.Policies = savedPolicies
+	var labelled struct {
+		DocUUID string `json:"doc_uuid"`
+	}
+	_ = json.Unmarshal(cp.Body.Bytes(), &labelled)
+	if cp.Code != http.StatusOK || labelled.DocUUID == "" {
+		t.Fatalf("a member copies a labelled page while members may not export: %d %s", cp.Code, cp.Body)
+	}
+	if l, err := labelModel.OfItem(ctx, "doc", uuid.MustParse(labelled.DocUUID)); err != nil || l == nil || l.ID != kept.ID {
+		t.Errorf("the copy of a labelled page carries %+v (%v), want No exports", l, err)
+	}
+	if _, err := labelBusiness.Put(ctx, ownerWho, "doc", doc, nil); err != nil {
+		t.Fatal(err)
 	}
 
 	// One switch stops links and pages alike; its sub-option the pages alone.

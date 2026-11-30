@@ -22,6 +22,8 @@ import (
 	"errors"
 	"time"
 
+	accessBusiness "github.com/akashc777/OneCamp/business/Access"
+	labelBusiness "github.com/akashc777/OneCamp/business/Label"
 	querySpec "github.com/akashc777/OneCamp/business/QuerySpec"
 	searchQuery "github.com/akashc777/OneCamp/business/SearchQuery"
 	"github.com/akashc777/OneCamp/helpers"
@@ -176,6 +178,52 @@ func exactHit(ctx context.Context, reach Reach, spec querySpec.Spec, page Page) 
 
 // Search is one page of the search spec describes, as reach's asker.
 func Search(ctx context.Context, reach Reach, spec querySpec.Spec, page Page) (Result, error) {
+	result, err := search(ctx, reach, spec, page)
+	if err == nil {
+		withoutKeptWords(ctx, reach.Who, result.Page)
+	}
+	return result, err
+}
+
+// withoutKeptWords takes the words (snippet, body, highlights) out of each of
+// page's doc and board hits whose label keeps them from leaving the way this
+// search's answer leaves (labelBusiness.KeptEach: through an API token, to a
+// remote brain), every kind's labels read at once. A kept hit keeps its title.
+// The app's own search leaves no way, and is unchanged.
+func withoutKeptWords(ctx context.Context, who accessBusiness.Subject, page []*openSearchStruct.GlobalSearchOpenSearchResp) {
+	if len(page) == 0 || len(labelBusiness.Leaving(ctx)) == 0 {
+		return
+	}
+	agent := who.AgentUUID
+	if remote, ok := helpers.RemoteBrain(ctx); ok {
+		agent = remote
+	}
+	leaver := labelBusiness.WhoOf(ctx, who.UserUID, who.UserUUID, who.Admin, agent)
+	ids := map[string][]string{}
+	for _, h := range page {
+		switch {
+		case h.Doc != nil && h.Doc.Uuid != "":
+			ids["doc"] = append(ids["doc"], h.Doc.Uuid)
+		case h.Board != nil && h.Board.Uuid != "":
+			ids["board"] = append(ids["board"], h.Board.Uuid)
+		}
+	}
+	kept := map[string]map[string]error{}
+	for kind, items := range ids {
+		kept[kind] = labelBusiness.KeptEach(ctx, leaver, kind, items)
+	}
+	for _, h := range page {
+		switch {
+		case h.Doc != nil && kept["doc"][h.Doc.Uuid] != nil:
+			h.Doc.DocSnippet, h.Doc.DocBody, h.Highlight = "", "", nil
+		case h.Board != nil && kept["board"][h.Board.Uuid] != nil:
+			h.Board.BoardSnippet, h.Highlight = "", nil
+		}
+	}
+}
+
+// search is Search before a kept hit's words are taken out.
+func search(ctx context.Context, reach Reach, spec querySpec.Spec, page Page) (Result, error) {
 	binding := cursorBinding(reach, spec, page)
 	offset, err := decodeCursor(page.After, binding)
 	if err != nil {

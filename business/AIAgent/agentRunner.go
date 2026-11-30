@@ -625,6 +625,9 @@ func RunAgent(ctx context.Context, agent *model.AiAgent, triggerSource, prompt s
 		}
 		llm, cb, runLimits = p, p.Breaker(), ai.WorkspaceLimits()
 		agentModelLabel = p.Label()
+		// What this run's tools hand back is sent to the remote brain, so
+		// each one that hands back an item's words asks its label first.
+		ctx = helpers.WithRemoteBrain(ctx, agent.Id.String())
 	}
 
 	// Carry the winning model's limits for the rest of the run. Budget code downstream
@@ -827,8 +830,11 @@ func RunAgent(ctx context.Context, agent *model.AiAgent, triggerSource, prompt s
 
 	// Per-agent knowledge sources: prepend grounding read AS THE OWNER from the
 	// agent's curated channels/docs/projects (permission-checked, size-bounded).
-	kc := buildKnowledgeContext(ctx, agent)
+	kc, leftOut := buildKnowledgeContext(ctx, agent)
 	system += kc
+	if len(leftOut) > 0 {
+		steps = append(steps, stepRecord{ToolCalls: leftOut})
+	}
 	// Charts. Every surface a run's words can land on draws a ```chart block:
 	// a channel post, a DM, a comment, a document, the run's own result in the
 	// builder. Until the runner said so, the model did not know, and an agent

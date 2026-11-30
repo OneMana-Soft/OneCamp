@@ -1,11 +1,37 @@
 package business
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	apiTokenBusiness "github.com/akashc777/OneCamp/business/ApiToken"
+	"github.com/akashc777/OneCamp/helpers"
+	ai "github.com/akashc777/OneCamp/services/AI"
 )
+
+// A refusal a bridged tool's executor writes for the caller (helpers.Refusal)
+// reaches the MCP client in its own words and code, as a published op's
+// (ToolRefusal); any other error stays the handler's.
+func TestABridgedToolAnswersARefusalInItsOwnWords(t *testing.T) {
+	const tool = "test_bridged_refusal"
+	answer := error(&helpers.Refusal{Code: "label_forbids", Msg: "This doc is labelled Secret: it stays here."})
+	ai.Executors[tool] = func(context.Context, ai.ProposedAction, string) (string, map[string]string, error) {
+		return "", nil, answer
+	}
+	t.Cleanup(func() { delete(ai.Executors, tool) })
+
+	_, err := handlerFor(tool)(context.Background(), ToolCallContext{})
+	var refusal *ToolRefusal
+	if !errors.As(err, &refusal) || refusal.Code != "label_forbids" || refusal.Message != "This doc is labelled Secret: it stays here." {
+		t.Fatalf("a refusal comes back as %#v, want a ToolRefusal in its own words and code", err)
+	}
+	answer = errors.New("the store is down")
+	if _, err := handlerFor(tool)(context.Background(), ToolCallContext{}); err == nil || errors.As(err, &refusal) {
+		t.Fatalf("an operator's error comes back as %#v, want it unchanged", err)
+	}
+}
 
 // Registration is where every binding's claims are checked against the real tool
 // registry: that the tool exists and is static, that its id argument is one of its

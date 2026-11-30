@@ -929,7 +929,7 @@ domain/User/userDomian.go :: forgetProfile :: redisStore.Delete
 business/GlobalSearch/compile.go :: compile :: .compile
 business/GlobalSearch/compile.go :: people :: .teamMates
 business/GlobalSearch/compile.go :: ready :: fieldReady
-business/GlobalSearch/engine.go :: Search :: .compile
+business/GlobalSearch/engine.go :: search :: .compile
 business/GlobalSearch/queryCopiesBackfill.go :: BackfillQueryCopies :: opensearchInit.QueryFieldReady
 business/GlobalSearch/queryCopiesBackfill.go :: BackfillQueryCopies :: rewriteMissing
 business/GlobalSearch/repair.go :: repairDropped :: redisStore.AllowFixedWindowOrLocal
@@ -1226,3 +1226,10 @@ business/DemoSeed/demoSeed.go :: archiveByName :: channelBusiness.GetBasicDgraph
 business/DemoSeed/demoSeed.go :: archiveByName :: channelBusiness.UpdateChannelInfo
 business/DemoSeed/demoSeed.go :: cast :: userDomain.GetDgraphUserInfoByUUID
 business/DemoSeed/demoSeed.go :: cast :: userDomain.GetUserByEmailId
+# 25 Nov 2026, labels: a read's words leave at most two ways at once (through an API token, to a remote brain:
+# labelBusiness.Leaving), and a search page's labelled hits are of two kinds (doc, board). Each pass reads the
+# labels of every item in ONE read (MayLeaveEach); each loop is over those fixed ways or kinds, so it runs at
+# most twice, never once per item. Search's compile loop moved with its body into search (Search is search, then the label pass).
+business/ContentIO/pipeline.go :: export :: mayLeave
+business/GlobalSearch/engine.go :: withoutKeptWords :: labelBusiness.KeptEach
+business/Label/leave.go :: KeptEach :: MayLeaveEach

@@ -201,6 +201,13 @@ var (
 	CalendarFeedsAllowed = BoolPolicy{Key: "calendar.feeds.allowed", Default: true}
 )
 
+// CodeTurnedOff is the refusal of something a workspace rule for members
+// turned off, and TurnedOffWords its words (Require, business/Label MayLeave).
+const (
+	CodeTurnedOff  = "policy_off"
+	TurnedOffWords = "An admin has turned this off for members of this workspace."
+)
+
 // Store answers policies.
 type Store interface {
 	Bool(ctx context.Context, p BoolPolicy) bool

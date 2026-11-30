@@ -47,7 +47,10 @@ import (
 	"regexp"
 	"strings"
 
+	accessBusiness "github.com/akashc777/OneCamp/business/Access"
+	contentIOBusiness "github.com/akashc777/OneCamp/business/ContentIO"
 	docBusiness "github.com/akashc777/OneCamp/business/Doc"
+	labelBusiness "github.com/akashc777/OneCamp/business/Label"
 	domainUser "github.com/akashc777/OneCamp/domain/User"
 	"github.com/akashc777/OneCamp/helpers"
 	ai "github.com/akashc777/OneCamp/services/AI"
@@ -62,7 +65,12 @@ const readDocMaxChars = 12000
 // summarize it, answer questions about it, or use it as drafting source.
 // Read-only. Access is enforced the same way the app does: public docs are
 // readable by any workspace member; private docs require the user to be the
-// creator or to hold read/edit/comment access.
+// creator or to hold read/edit/comment access. Read through an API token (MCP,
+// an agent run a token asked for), the doc leaves the workspace: it is the
+// API's read of it (readDocThroughToken), which its label and the workspace's
+// export rule for members decide. The app's own assistant reads it here; in
+// a remote brain's run (helpers.RemoteBrain) the words go to that brain, so
+// the doc's label decides first (labelBusiness.Kept), answered in its words.
 func executeReadDoc(ctx context.Context, action ai.ProposedAction, userUUID string) (string, map[string]string, error) {
 	docUUID := strings.TrimSpace(action.Params["doc_uuid"])
 	if docUUID == "" {
@@ -70,6 +78,9 @@ func executeReadDoc(ctx context.Context, action ai.ProposedAction, userUUID stri
 	}
 	if _, err := uuid.Parse(docUUID); err != nil {
 		return "", nil, fmt.Errorf("invalid document UUID")
+	}
+	if helpers.ActsThroughToken(ctx) {
+		return readDocThroughToken(ctx, docUUID, userUUID)
 	}
 
 	dgraphUser, err := getDgraphUserForExecutor(ctx, userUUID)
@@ -94,6 +105,10 @@ func executeReadDoc(ctx context.Context, action ai.ProposedAction, userUUID stri
 	if !docBusiness.CanRead(doc, dgraphUser.Uuid) {
 		return "", nil, errors.New(helpers.DocNotFound)
 	}
+	agent, _ := helpers.RemoteBrain(ctx)
+	if err := labelBusiness.Kept(ctx, labelBusiness.WhoOf(ctx, dgraphUser.Uid, dgraphUser.Uuid, false, agent), "doc", docUUID); err != nil {
+		return "", nil, err
+	}
 
 	title := strings.TrimSpace(doc.Title)
 	if title == "" {
@@ -106,8 +121,38 @@ func executeReadDoc(ctx context.Context, action ai.ProposedAction, userUUID stri
 	if live, lerr := liveDocHTML(ctx, docUUID); lerr == nil {
 		body = live
 	}
-	plain := strings.TrimSpace(DocMarkdown(body))
+	return docText(title, strings.TrimSpace(DocMarkdown(body))), nil, nil
+}
 
+// readDocForAPI is the API's one read of a doc's Markdown (checkRead, its
+// label and the export rule for members, an export event): a seam for tests.
+var readDocForAPI = contentIOBusiness.ReadForAPI
+
+// readDocThroughToken is read_doc for the person userUUID acting through an
+// API token: the API's read of the doc. A refusal (helpers.Refusal) is
+// answered in its own words; a doc they can't read is not found.
+func readDocThroughToken(ctx context.Context, docUUID, userUUID string) (string, map[string]string, error) {
+	u, err := personByUUID(ctx, userUUID)
+	if err != nil || u == nil {
+		return "", nil, fmt.Errorf("could not resolve who is asking")
+	}
+	listed, md, err := readDocForAPI(ctx, accessBusiness.SubjectFor(ctx, u), docUUID)
+	if errors.Is(err, contentIOBusiness.ErrNotFound) {
+		return "", nil, errors.New(helpers.DocNotFound)
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	title := strings.TrimSpace(listed.Title)
+	if title == "" {
+		title = "(untitled)"
+	}
+	return docText(title, strings.TrimSpace(md)), nil, nil
+}
+
+// docText is a doc's words as read_doc hands them to the model: its title,
+// then its Markdown, cut at readDocMaxChars. Pure.
+func docText(title, plain string) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("Document: %s\n\n", title))
 	if plain == "" {
@@ -122,8 +167,7 @@ func executeReadDoc(ctx context.Context, action ai.ProposedAction, userUUID stri
 			b.WriteString(plain)
 		}
 	}
-
-	return b.String(), nil, nil
+	return b.String()
 }
 
 // --- Markdown -> Tiptap-safe HTML ------------------------------------------

@@ -7,7 +7,8 @@ package business
 // stage of that call and they must still be in it, as the one board grant
 // (business/CallState BoardGrant) says, and they draw only under the
 // presenter's "Guests can draw" (BoardAccess). The token is never a share
-// link's: neither path opens the other's.
+// link's: neither path opens the other's. A board whose label keeps guest
+// links off it is never theirs to open (BoardMeetsGuests).
 
 import (
 	"context"
@@ -18,6 +19,7 @@ import (
 
 	boardBusiness "github.com/akashc777/OneCamp/business/Board"
 	callStateBusiness "github.com/akashc777/OneCamp/business/CallState"
+	labelBusiness "github.com/akashc777/OneCamp/business/Label"
 	"github.com/akashc777/OneCamp/helpers"
 	guestModel "github.com/akashc777/OneCamp/models/postgres/Guest"
 	"github.com/golang-jwt/jwt/v5"
@@ -94,8 +96,17 @@ func GuestCallBoardOf(ctx context.Context, token string) (string, error) {
 	return c.Board, nil
 }
 
+// BoardMeetsGuests is whether the guests a meeting lets in may see board on
+// its stage, as its label lets a guest link's holder see it
+// (labelBusiness.MayLeave, GuestView): nil when they may, else the label's
+// refusal.
+func BoardMeetsGuests(ctx context.Context, board string) error {
+	return labelBusiness.MayLeave(ctx, labelBusiness.Who{}, guestModel.ResourceBoard, board, labelBusiness.GuestView)
+}
+
 // openCallBoard verifies a call's board token and asks the call, now, whether
-// its guest may open the board it names, and draw on it.
+// its guest may open the board it names, and draw on it. A board its label
+// keeps from guests is ErrInvalidGrant, as one off the stage is.
 func openCallBoard(ctx context.Context, token string) (*callBoardClaims, bool, error) {
 	c, err := parseCallBoardClaims(strings.TrimSpace(token), os.Getenv("JWT_SECRET"))
 	if err != nil {
@@ -107,6 +118,13 @@ func openCallBoard(ctx context.Context, token string) (*callBoardClaims, bool, e
 	}
 	if !live {
 		return nil, false, ErrNotFound
+	}
+	if err := BoardMeetsGuests(ctx, c.Board); err != nil {
+		var refused *helpers.Refusal
+		if errors.As(err, &refused) {
+			return nil, false, ErrInvalidGrant
+		}
+		return nil, false, err
 	}
 	grant, err := callStateBusiness.BoardGrant(ctx, c.Board, c.Identity)
 	if err != nil {

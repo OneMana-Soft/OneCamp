@@ -11,6 +11,7 @@ import (
 	"errors"
 	"time"
 
+	labelDomain "github.com/akashc777/OneCamp/domain/Label"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/models/pgexec"
 	"github.com/google/uuid"
@@ -155,22 +156,91 @@ func OfItems(ctx context.Context, kind string, items []uuid.UUID) (map[uuid.UUID
 	return out, nil
 }
 
+// Source is the item a copy's label came with (business/Label Inherit).
+type Source struct {
+	Kind string
+	Item uuid.UUID
+}
+
 // Set puts a label on an item in place of the one it carries (unset with the
-// same stamp); inside pgexec.InTx, as one change.
-func Set(ctx context.Context, kind string, item, label, by uuid.UUID, now time.Time) error {
-	if err := Unset(ctx, kind, item, by, now); err != nil {
+// same stamp), with the item it came with (nil: none); inside pgexec.InTx, as
+// one change.
+func Set(ctx context.Context, kind string, item, label, by uuid.UUID, now time.Time, from *Source) error {
+	return SetEach(ctx, kind, []Put{{Item: item, Label: label, From: from}}, by, now)
+}
+
+// Put is one item's new label, with the item it came with (nil: none).
+type Put struct {
+	Item, Label uuid.UUID
+	From        *Source
+}
+
+// SetEach puts on each item its label in place of the one it carries (unset
+// with the same stamp), with the item it came with: one statement takes the
+// old labels off and one puts the new ones on; inside pgexec.InTx, as one
+// change.
+func SetEach(ctx context.Context, kind string, puts []Put, by uuid.UUID, now time.Time) error {
+	if len(puts) == 0 {
+		return nil
+	}
+	ids, items, labels := make([]uuid.UUID, len(puts)), make([]uuid.UUID, len(puts)), make([]uuid.UUID, len(puts))
+	fromKinds, fromItems := make([]string, len(puts)), make([]string, len(puts))
+	for i, p := range puts {
+		ids[i], items[i], labels[i] = uuid.New(), p.Item, p.Label
+		if p.From != nil {
+			fromKinds[i], fromItems[i] = p.From.Kind, p.From.Item.String()
+		}
+	}
+	if _, err := pgexec.Exec(ctx, labelDomain.UnsetItems, kind, pq.Array(items), now, by); err != nil {
 		return err
 	}
-	_, err := pgexec.Exec(ctx, `INSERT INTO item_labels (id, kind, item_uuid, label_id, set_by, set_at)
-		VALUES ($1, $2, $3, $4, $5, $6)`, uuid.New(), kind, item, label, by, now)
+	_, err := pgexec.Exec(ctx, labelDomain.SetItems, kind, pq.Array(ids), pq.Array(items), pq.Array(labels), by, now,
+		pq.Array(fromKinds), pq.Array(fromItems))
 	return err
+}
+
+// SourceOf is the item the live label an item carries came with, nil for
+// none.
+func SourceOf(ctx context.Context, kind string, item uuid.UUID) (*Source, error) {
+	came, err := SourcesOf(ctx, kind, []uuid.UUID{item})
+	if err != nil {
+		return nil, err
+	}
+	if s, ok := came[item]; ok {
+		return &s, nil
+	}
+	return nil, nil
+}
+
+// SourcesOf is the item each of items' live label came with, for those whose
+// label came with one, by item.
+func SourcesOf(ctx context.Context, kind string, items []uuid.UUID) (map[uuid.UUID]Source, error) {
+	out := map[uuid.UUID]Source{}
+	if len(items) == 0 {
+		return out, nil
+	}
+	type pair struct {
+		item uuid.UUID
+		from Source
+	}
+	rows, err := pgexec.Query(ctx, labelDomain.SourcesOf, func(s pgexec.Row) (pair, error) {
+		var p pair
+		err := s.Scan(&p.item, &p.from.Kind, &p.from.Item)
+		return p, err
+	}, kind, pq.Array(items))
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range rows {
+		out[p.item] = p.from
+	}
+	return out, nil
 }
 
 // Unset takes the label an item carries off it; nothing when it carries none.
 // A row whose label was removed is unset too, so it never comes back.
 func Unset(ctx context.Context, kind string, item, by uuid.UUID, now time.Time) error {
-	_, err := pgexec.Exec(ctx, `UPDATE item_labels SET unset_at = $3, unset_by = $4
-		WHERE kind = $1 AND item_uuid = $2 AND unset_at IS NULL`, kind, item, now, by)
+	_, err := pgexec.Exec(ctx, labelDomain.UnsetItems, kind, pq.Array([]uuid.UUID{item}), now, by)
 	return err
 }
 

@@ -14,6 +14,8 @@ package business
 //     what was drawn stays with the conversation once the call ends; a
 //     meeting's is its maker's to share. Never the call's guests: they see
 //     it only through the call's grant while it is on the stage.
+//   - Never a board whose label keeps guest links off it on a meeting's
+//     stage, which its guests see (guestBusiness.BoardMeetsGuests).
 //   - Stop: the presenter and the people running the call; in a DM's or a
 //     group's call, which nobody runs, anyone from the workspace in it.
 //   - Slides (Slides control, meet-14): whoever may stop the board chooses
@@ -256,7 +258,9 @@ func actOnBoard(ctx context.Context, actor *dgraphStruct.DgraphUser, s *callStat
 }
 
 // boardToPresent is the board a present_board puts on the stage, one its
-// presenter may present (boardBusiness.CanPresent), or the board a new_board makes for the call.
+// presenter may present (boardBusiness.CanPresent) and, on a meeting's stage,
+// its guests may see (guestBusiness.BoardMeetsGuests), or the board a
+// new_board makes for the call.
 func boardToPresent(ctx context.Context, actor *dgraphStruct.DgraphUser, s *callStateBusiness.Session, a Action) (uuid.UUID, error) {
 	if a.Action == ActNewBoard {
 		made, err := newBoardFor(ctx, actor, s)
@@ -272,6 +276,11 @@ func boardToPresent(ctx context.Context, actor *dgraphStruct.DgraphUser, s *call
 	board, err := boardBusiness.GetBasicBoardByUUID(ctx, id.String(), actor.Uid)
 	if err != nil || !boardBusiness.CanPresent(board, actor.Uuid) {
 		return uuid.Nil, ErrNotYourBoard
+	}
+	if s.Resource.Kind == callStateBusiness.KindMeeting {
+		if err := guestBusiness.BoardMeetsGuests(ctx, id.String()); err != nil {
+			return uuid.Nil, err
+		}
 	}
 	return id, nil
 }

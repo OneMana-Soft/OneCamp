@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"errors"
+	labelBusiness "github.com/akashc777/OneCamp/business/Label"
 	policyBusiness "github.com/akashc777/OneCamp/business/Policy"
 	"net/url"
 	"strings"
@@ -79,7 +80,8 @@ var (
 	}
 	webBase = authService.FrontendBaseURL
 	apiBase = authService.BackendBaseURL
-	// A copy: a private doc of the person's, its files, and its body.
+	// A copy: a private doc of the person's, its label, its files, and its body.
+	inherit       = labelBusiness.Inherit
 	newPrivateDoc = func(ctx context.Context, by *dgraphStruct.DgraphUser, title string) (string, error) {
 		d, err := docBusiness.CreateDocInTree(ctx, by, docBusiness.NewDoc{Title: title, Space: "private"}, nil)
 		if err != nil {
@@ -369,8 +371,8 @@ func FileFor(ctx context.Context, ref Ref, objUUID, token string) (*File, error)
 
 // Duplicate copies a page into the person's own docs, as the page shows it: a
 // private doc of theirs with its title, its body without what the page hides,
-// and its pictures and files as the copy's own. token is a password page's
-// unlock. The copy's id.
+// and its pictures and files as the copy's own, and the label of the doc the
+// page shows. token is a password page's unlock. The copy's id.
 func Duplicate(ctx context.Context, by *dgraphStruct.DgraphUser, agentUUID string, ref Ref, token string) (string, error) {
 	if by == nil {
 		return "", ErrForbidden
@@ -398,6 +400,10 @@ func Duplicate(ctx context.Context, by *dgraphStruct.DgraphUser, agentUUID strin
 	}
 	copyUUID, err := newPrivateDoc(ctx, by, strings.TrimSpace(doc.Title))
 	if err != nil {
+		return "", err
+	}
+	// The label goes on before the copy holds anything of the doc's.
+	if err := inherit(ctx, labelBusiness.WhoOf(ctx, by.Uid, by.Uuid, false, agentUUID), docBusiness.LabelKind, map[string]string{g.ResourceID: copyUUID}); err != nil {
 		return "", err
 	}
 	// The doc's files the page shows become the copy's own: a row of the

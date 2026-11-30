@@ -245,7 +245,7 @@ func (r *Registry) Require(p BoolPolicy) func(http.Handler) http.Handler {
 				next.ServeHTTP(w, req)
 				return
 			}
-			helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": "An admin has turned this off for members of this workspace."})
+			helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": TurnedOffWords})
 		})
 	}
 }

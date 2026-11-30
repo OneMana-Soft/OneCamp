@@ -31,6 +31,7 @@ import (
 
 	adapter "github.com/akashc777/OneCamp/adapter/AI"
 	connectorBusiness "github.com/akashc777/OneCamp/business/Connector"
+	labelBusiness "github.com/akashc777/OneCamp/business/Label"
 	"github.com/akashc777/OneCamp/helpers"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/akashc777/OneCamp/models/redis/registry"
@@ -104,8 +105,75 @@ type unifiedSearcher struct {
 }
 
 // UnifiedSearch runs the query across all sources in parallel and returns the
-// grouped results in stable source order. Best-effort per source.
+// grouped results in stable source order. Best-effort per source. A doc hit
+// whose label keeps its words from leaving the way this answer leaves (through
+// an API token, to a remote brain) keeps its title but no snippet
+// (withoutKeptSnippets), decided after the cache, which serves every way.
 func UnifiedSearch(ctx context.Context, userInfo *userModels.UserInfo, query string) (*UnifiedSearchResponse, error) {
+	resp, err := unifiedSearch(ctx, userInfo, query)
+	if err == nil && resp != nil {
+		withoutKeptSnippets(ctx, userInfo, resp.Groups)
+	}
+	return resp, err
+}
+
+// withoutKeptSnippets blanks the snippet of each doc and board hit of groups
+// that labelBusiness.KeptEach keeps, as userInfo (and the run's remote brain),
+// each kind's labels read at once. The app's own search leaves no way:
+// unchanged.
+func withoutKeptSnippets(ctx context.Context, userInfo *userModels.UserInfo, groups []UnifiedSearchGroup) {
+	if userInfo == nil || len(labelBusiness.Leaving(ctx)) == 0 {
+		return
+	}
+	// labelledOf is the labelled item whose words a hit shows: a doc's entry
+	// (by its own uuid or doc_uuid) or a board's own entry.
+	labelledOf := func(h UnifiedHit) (kind, id string) {
+		switch h.ContentType {
+		case "doc":
+			if h.ContentUUID != "" {
+				return "doc", h.ContentUUID
+			}
+			return "doc", h.DocUUID
+		case ai.BoardContentType:
+			return "board", h.ContentUUID
+		}
+		return "", ""
+	}
+	var docs, boards []string
+	for _, g := range groups {
+		for _, h := range g.Hits {
+			switch kind, id := labelledOf(h); {
+			case id == "":
+			case kind == "doc":
+				docs = append(docs, id)
+			default:
+				boards = append(boards, id)
+			}
+		}
+	}
+	if len(docs) == 0 && len(boards) == 0 {
+		return
+	}
+	agent, _ := helpers.RemoteBrain(ctx)
+	who := labelBusiness.WhoOf(ctx, userInfo.UserDgraphInfo.Uid, userInfo.UserDgraphInfo.Uuid, false, agent)
+	kept := map[string]map[string]error{}
+	if len(docs) > 0 {
+		kept["doc"] = labelBusiness.KeptEach(ctx, who, "doc", docs)
+	}
+	if len(boards) > 0 {
+		kept["board"] = labelBusiness.KeptEach(ctx, who, "board", boards)
+	}
+	for _, g := range groups {
+		for i := range g.Hits {
+			if kind, id := labelledOf(g.Hits[i]); id != "" && kept[kind][id] != nil {
+				g.Hits[i].Snippet = ""
+			}
+		}
+	}
+}
+
+// unifiedSearch is UnifiedSearch before a kept hit's snippet is blanked.
+func unifiedSearch(ctx context.Context, userInfo *userModels.UserInfo, query string) (*UnifiedSearchResponse, error) {
 	resp := &UnifiedSearchResponse{Enabled: false, Groups: []UnifiedSearchGroup{}}
 
 	svc := ai.GetService()

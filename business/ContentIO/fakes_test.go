@@ -15,6 +15,7 @@ import (
 
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
 	docBusiness "github.com/akashc777/OneCamp/business/Doc"
+	labelBusiness "github.com/akashc777/OneCamp/business/Label"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	contentIOModels "github.com/akashc777/OneCamp/models/postgres/ContentIO"
@@ -73,19 +74,19 @@ func newWorld(t *testing.T) *world {
 		subject func(context.Context, string) (accessBusiness.Subject, *dgraphStruct.DgraphUser, error)
 		load    func(context.Context, accessBusiness.Subject, string) (string, string, error)
 		publish func(Job)
-		allows  func(context.Context, string, string, string) error
-	}{jobs, store, accessBusiness.Rules, createDoc, discardDoc, uploadAsset, collab.Live, resourceEventBusiness.Bus, subjectFor, loadDoc, publishJob, labelAllows}
+		leave   func(context.Context, labelBusiness.Who, string, string, labelBusiness.How) error
+	}{jobs, store, accessBusiness.Rules, createDoc, discardDoc, uploadAsset, collab.Live, resourceEventBusiness.Bus, subjectFor, loadDoc, publishJob, mayLeave}
 	t.Cleanup(func() {
 		jobs, store, accessBusiness.Rules, createDoc, discardDoc = saved.jobs, saved.store, saved.rules, saved.create, saved.discard
 		uploadAsset, collab.Live, resourceEventBusiness.Bus, subjectFor = saved.upload, saved.live, saved.bus, saved.subject
-		loadDoc, publishJob, labelAllows = saved.load, saved.publish, saved.allows
+		loadDoc, publishJob, mayLeave = saved.load, saved.publish, saved.leave
 	})
 	jobs = fakeJobs{w}
 	store = fakeStore{w}
 	accessBusiness.Rules = fakeRules{w}
 	// No item carries a label here; business/Label's own tests and the HTTP
 	// integration test hold its refusals.
-	labelAllows = func(context.Context, string, string, string) error { return nil }
+	mayLeave = func(context.Context, labelBusiness.Who, string, string, labelBusiness.How) error { return nil }
 	createDoc = func(_ context.Context, _ *dgraphStruct.DgraphUser, _ accessBusiness.Subject, title, icon, parent string) (string, error) {
 		w.mu.Lock()
 		defer w.mu.Unlock()

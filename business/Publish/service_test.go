@@ -9,6 +9,7 @@ import (
 
 	fileAccessBusiness "github.com/akashc777/OneCamp/business/FileAccess"
 	guestBusiness "github.com/akashc777/OneCamp/business/Guest"
+	labelBusiness "github.com/akashc777/OneCamp/business/Label"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	attachmentModels "github.com/akashc777/OneCamp/models/postgres/Attachment"
@@ -70,11 +71,14 @@ func newWorld(t *testing.T) *world {
 	oldResolve, oldRead, oldLive, oldNow := resolve, readDoc, liveGrantsOf, now
 	oldPage, oldUnlock, oldCached, oldKeep, oldDrop := pageAllowed, unlockAllowed, cachedPage, keepPage, dropPage
 	oldFile, oldWeb, oldAPI, oldNew, oldAdd, oldSeed := fileOfDoc, webBase, apiBase, newPrivateDoc, addFile, seedCopy
+	oldInherit := inherit
 	t.Cleanup(func() {
 		resolve, readDoc, liveGrantsOf, now = oldResolve, oldRead, oldLive, oldNow
 		pageAllowed, unlockAllowed, cachedPage, keepPage, dropPage = oldPage, oldUnlock, oldCached, oldKeep, oldDrop
 		fileOfDoc, webBase, apiBase, newPrivateDoc, addFile, seedCopy = oldFile, oldWeb, oldAPI, oldNew, oldAdd, oldSeed
+		inherit = oldInherit
 	})
+	inherit = func(context.Context, labelBusiness.Who, string, map[string]string) error { return nil }
 	resolve = func(_ context.Context, ref Ref) (*guestModel.GuestGrant, error) {
 		if !w.guestOn {
 			return nil, guestBusiness.ErrGuestDisabled

@@ -35,6 +35,7 @@ func badRequest(w http.ResponseWriter, msg string) {
 // failed answers an error from the docs home's business.
 func failed(ctx context.Context, w http.ResponseWriter, where string, err error) {
 	switch {
+	case helpers.WriteRefusal(w, err):
 	case errors.Is(err, business.ErrSearchTooShort):
 		badRequest(w, err.Error())
 	case errors.Is(err, business.ErrNotFound):
