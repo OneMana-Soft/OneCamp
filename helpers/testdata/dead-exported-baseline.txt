@@ -219,3 +219,7 @@ helpers.ExtractJSON
 helpers.IsPublicSubmission
 models/postgres/WorkspaceNudge.LastHandled
 models/postgres/WorkspaceNudge.SupersedeStale
+# Edition-only, not debt (v1.66.2): shared C10 code; its only callers are AI files that v1 deletes
+# (business/AI, AIAgent, MCPServer). Kept so business/Label and helpers stay the same in both editions.
+business/Label.Kept
+helpers.WithRemoteBrain

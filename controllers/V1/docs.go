@@ -60,6 +60,7 @@ var listDocs = contentIOBusiness.ListDocs
 func docError(w http.ResponseWriter, r *http.Request, err error, read bool) {
 	var refused *collab.OpError
 	switch {
+	case helpers.WriteRefusal(w, err):
 	case errors.Is(err, contentIOBusiness.ErrNotFound), errors.Is(err, collab.ErrDocInTrash), errors.Is(err, collab.ErrNoSuchDoc):
 		helpers.WriteDocNotFound(w)
 	case errors.Is(err, contentIOBusiness.ErrForbidden):

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"time"
 
+	labelBusiness "github.com/akashc777/OneCamp/business/Label"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	"github.com/akashc777/OneCamp/business/Tree/graph"
 	"github.com/akashc777/OneCamp/business/Tree/position"
@@ -68,7 +69,8 @@ type Copy struct {
 // pages under it to copy (the caller's choice, the page first), editable the
 // ones of them the person may edit, and under is the page the copy goes right
 // after the source under (nil: the top of the person's private pages), which
-// the caller names only for a page the person may edit.
+// the caller names only for a page the person may edit. Each copy carries the
+// label of the page it was copied from (labelBusiness.Inherit).
 func DuplicateDocs(ctx context.Context, by *dgraphStruct.DgraphUser, sourceUUIDs []string, editable map[string]bool, under *dgraphStruct.DgraphDoc) (*Duplicated, error) {
 	if len(sourceUUIDs) == 0 {
 		return nil, ErrNotFound
@@ -124,6 +126,15 @@ func DuplicateDocs(ctx context.Context, by *dgraphStruct.DgraphUser, sourceUUIDs
 
 	now := time.Now()
 	nodes, copies := planCopies(by, sourceUUIDs, byUUID, editable, under, placed.Key, now)
+	// Each copy's label goes on before the copy is made, so it never stands
+	// without the label of the page it was copied from.
+	from := make(map[string]string, len(copies))
+	for _, c := range copies {
+		from[c.SourceUUID] = c.UUID
+	}
+	if err := labelBusiness.Inherit(ctx, labelBusiness.WhoOf(ctx, by.Uid, by.Uuid, false, ""), LabelKind, from); err != nil {
+		return nil, err
+	}
 	// A file's copy takes its source's newest version as its own first, on
 	// the same stored object, before any copy is made: its node then never
 	// stands without a file. Taken back if the copies aren't made.

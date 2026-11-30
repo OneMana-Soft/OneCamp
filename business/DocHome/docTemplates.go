@@ -7,7 +7,9 @@ package business
 // A template's body is written by the server, through the live doc's seed
 // (A4): one transaction on the copy everyone has open, refused once the doc
 // holds anything, so a second click or a second tab can never add it twice
-// (N37). Who may do either is the Access Resolver's to say.
+// (N37). Who may do either is the Access Resolver's to say; a template
+// carries no label, so one is made of a labelled doc only by who may lower
+// its label (labelBusiness.MayLeave, Template).
 
 import (
 	"context"
@@ -16,6 +18,7 @@ import (
 
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
 	docBusiness "github.com/akashc777/OneCamp/business/Doc"
+	labelBusiness "github.com/akashc777/OneCamp/business/Label"
 	marketplaceBusiness "github.com/akashc777/OneCamp/business/Marketplace"
 	model "github.com/akashc777/OneCamp/models/postgres/Marketplace"
 	"github.com/akashc777/OneCamp/services/collab"
@@ -95,6 +98,9 @@ func SaveAsTemplate(ctx context.Context, who accessBusiness.Subject, createdBy u
 	}
 	if d.Level < accessBusiness.LevelEdit {
 		return nil, ErrForbidden
+	}
+	if err := labelBusiness.MayLeave(ctx, labelBusiness.WhoOf(ctx, who.UserUID, who.UserUUID, who.Admin, who.AgentUUID), docBusiness.LabelKind, docUUID, labelBusiness.Template); err != nil {
+		return nil, err
 	}
 	doc, err := readStored(ctx, docUUID, who.UserUID)
 	if err != nil {

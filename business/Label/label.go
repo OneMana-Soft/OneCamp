@@ -42,6 +42,7 @@ import (
 	"time"
 
 	auditBusiness "github.com/akashc777/OneCamp/business/AdminAudit"
+	policyBusiness "github.com/akashc777/OneCamp/business/Policy"
 	taskStatusBusiness "github.com/akashc777/OneCamp/business/TaskStatus"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/models/pgexec"
@@ -113,7 +114,14 @@ type Kind struct {
 	// Stand reads who's standing on item. One that isn't there for them (none
 	// has that id, deleted, private and not theirs) is ErrItemNotFound.
 	Stand func(ctx context.Context, who Who, item string) (Standing, error)
+	// Members is the kind's workspace rule for members that an export and a
+	// token's read of one of its items ask too (MayLeave); nil for none.
+	Members *policyBusiness.BoolPolicy
 }
+
+// acting is whether who is an admin acting themselves: never through an
+// agent.
+func (w Who) acting() bool { return w.Admin && w.AgentUUID == "" }
 
 var (
 	kindsMu sync.RWMutex
@@ -554,10 +562,18 @@ func Put(ctx context.Context, who Who, kind, item string, labelID *uuid.UUID) (*
 	if err != nil {
 		return nil, err
 	}
-	admin := who.Admin && who.AgentUUID == ""
+	admin := who.acting()
 	before, err := model.OfItem(ctx, kind, id)
 	if err != nil {
 		return nil, err
+	}
+	// The item the label came with stays with it through every change, so
+	// raising a copy's label never frees its maker to lower it after.
+	var from *model.Source
+	if before != nil {
+		if from, err = model.SourceOf(ctx, kind, id); err != nil {
+			return nil, err
+		}
 	}
 	var after *Label
 	if labelID != nil {
@@ -571,9 +587,8 @@ func Put(ctx context.Context, who Who, kind, item string, labelID *uuid.UUID) (*
 	switch {
 	case before == nil && after == nil, before != nil && after != nil && before.ID == after.ID:
 		return before, nil
-	case Lowers(before, after) && !s.Own && !admin:
-		return nil, &helpers.Refusal{Code: CodeOwnerLowers, Msg: fmt.Sprintf(
-			"Only the %s's owner or a workspace admin can lower or remove its label “%s”.", k.Noun, before.Name)}
+	case Lowers(before, after) && !mayLower(ctx, who, from, s):
+		return nil, lowerRefusal(k, from, before)
 	}
 	action, summary := itemRow(k, s.Name, before, after)
 	meta := map[string]interface{}{"kind": kind, "item_id": id.String()}
@@ -587,7 +602,7 @@ func Put(ctx context.Context, who Who, kind, item string, labelID *uuid.UUID) (*
 		if after == nil {
 			return true, model.Unset(ctx, kind, id, who.UserID, now())
 		}
-		return true, model.Set(ctx, kind, id, after.ID, who.UserID, now())
+		return true, model.Set(ctx, kind, id, after.ID, who.UserID, now(), from)
 	}); err != nil {
 		return nil, err
 	}
@@ -690,16 +705,91 @@ func Allows(ctx context.Context, kind, item, rule string) error {
 	if l == nil || !has(l.Rules, rule) {
 		return nil
 	}
-	r, _ := ruleOf(rule)
-	refuses, attempt := rule, rule
-	if r != nil {
-		refuses, attempt = r.Refuses, r.Attempt
+	return refuse(ctx, k, id, l, rule)
+}
+
+// mayLower is whether who may lower a label, from the item it came with
+// (nil: the item itself, s): an admin acting themselves, or its owner (owns).
+func mayLower(ctx context.Context, who Who, from *model.Source, s Standing) bool {
+	return who.acting() || owns(ctx, who, from, s)
+}
+
+// owns is whether who owns what a label's lowering answers to: the item the
+// label came with (Inherit) when it came with one, else the item itself (s).
+// An item that is gone, or that who can't read, is not theirs.
+func owns(ctx context.Context, who Who, from *model.Source, s Standing) bool {
+	if from == nil {
+		return s.Own
 	}
-	summary := fmt.Sprintf("Refused %s to a %s labelled “%s”", attempt, k.Noun, l.Name)
-	meta := map[string]interface{}{"kind": kind, "item_id": id.String(), "label_id": l.ID.String(), "label": l.Name, "rule": rule}
+	_, _, src, err := stand(ctx, who, from.Kind, from.Item.String())
+	return err == nil && src.Own
+}
+
+// lowerRefusal is Put's refusal of a lowering by someone who may not. Pure.
+func lowerRefusal(k Kind, from *model.Source, before *Label) error {
+	if from != nil {
+		noun := k.Noun
+		if fk, ok := kindOf(from.Kind); ok {
+			noun = fk.Noun
+		}
+		return &helpers.Refusal{Code: CodeOwnerLowers, Msg: fmt.Sprintf(
+			"Only the owner of the %s this %s was copied from or a workspace admin can lower or remove its label “%s”.", noun, k.Noun, before.Name)}
+	}
+	return &helpers.Refusal{Code: CodeOwnerLowers, Msg: fmt.Sprintf(
+		"Only the %s's owner or a workspace admin can lower or remove its label “%s”.", k.Noun, before.Name)}
+}
+
+// refuse is a label's refusal of rule on item id of kind k: a row in the log
+// saying who, what and which rule, and the refusal in the label's words.
+func refuse(ctx context.Context, k Kind, id uuid.UUID, l *Label, rule string) error {
+	return refuseEach(ctx, k, []held{{id: id, label: l, rule: rule}})[id]
+}
+
+// held is an item whose label refuses a way to leave, by rule.
+type held struct {
+	id    uuid.UUID
+	label *Label
+	rule  string
+}
+
+// refuseEach is refuse for each of items, by item, in one row in the log: the
+// item's own row when there is one item, else the items, their labels and the
+// rules that refused them.
+func refuseEach(ctx context.Context, k Kind, items []held) map[uuid.UUID]error {
+	out := make(map[uuid.UUID]error, len(items))
+	if len(items) == 0 {
+		return out
+	}
+	var ids, attempts, names, rules []string
+	for _, h := range items {
+		r, _ := ruleOf(h.rule)
+		refuses, attempt := h.rule, h.rule
+		if r != nil {
+			refuses, attempt = r.Refuses, r.Attempt
+		}
+		out[h.id] = &helpers.Refusal{Code: CodeForbids, Msg: fmt.Sprintf(
+			"This %s is labelled %s: %s. Its owner or a workspace admin can change the label.", k.Noun, h.label.Name, refuses)}
+		ids = append(ids, h.id.String())
+		if !has(attempts, attempt) {
+			attempts = append(attempts, attempt)
+		}
+		if !has(names, h.label.Name) {
+			names = append(names, h.label.Name)
+		}
+		if !has(rules, h.rule) {
+			rules = append(rules, h.rule)
+		}
+	}
+	h := items[0]
+	summary := fmt.Sprintf("Refused %s to a %s labelled “%s”", attempts[0], k.Noun, h.label.Name)
+	meta := map[string]interface{}{"kind": k.Name, "item_id": h.id.String(), "label_id": h.label.ID.String(), "label": h.label.Name, "rule": h.rule}
+	if len(items) > 1 {
+		summary = fmt.Sprintf("Refused %s to %s %ss labelled “%s”", strings.Join(attempts, " and "),
+			helpers.Thousands(int64(len(items))), k.Noun, strings.Join(names, "”, “"))
+		meta = map[string]interface{}{"kind": k.Name, "item_ids": ids, "labels": names, "rules": rules}
+	}
 	if err := recordRow(ctx, Who{}, k.Name+".label_refused", k.Category, summary, meta); err != nil {
 		helpers.LogErrorWithContext(ctx, "business/Label: %s.label_refused wasn't recorded: %+v", k.Name, err)
 	}
-	return &helpers.Refusal{Code: CodeForbids, Msg: fmt.Sprintf(
-		"This %s is labelled %s: %s. Its owner or a workspace admin can change the label.", k.Noun, l.Name, refuses)}
+	return out
 }

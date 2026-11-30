@@ -409,6 +409,9 @@ var migratesItself = map[string]bool{
 
 	// Migration 599 (A4 H5, a dismissal in Priority) runs its own SQL down, up and up again.
 	"TestInboxMarksMigrationUpDownUp": true,
+
+	// Migration 620 (the item a copy's label came with) goes down and up again.
+	"TestItemLabelsFromMigrationUpDownUp": true,
 }
 
 var thePostgres shared[pgServer]

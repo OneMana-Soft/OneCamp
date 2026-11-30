@@ -275,7 +275,7 @@ models/postgres/ImportReview/reviews.go SQL 10
 models/postgres/ImportReview/reviews.go SQLF 6
 models/postgres/InboxMark/inboxMarkModel.go SQL 4
 models/postgres/Invoice/invoiceModel.go SQL 8
-models/postgres/Label/labelModel.go SQL 10
+models/postgres/Label/labelModel.go SQL 8
 models/postgres/LastSeenChannel/lastSeenChannelModel.go SQL 2
 models/postgres/LastSeenChat/lastSeenChatModel.go SQL 3
 models/postgres/LinkSecret/linkSecret.go SQL 1

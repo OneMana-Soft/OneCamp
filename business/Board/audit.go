@@ -157,9 +157,9 @@ func RecordBoardExport(ctx context.Context, boardUUID, format, userUID, userUUID
 	if !CanRead(board, userUUID) {
 		return ErrBoardNotFound
 	}
-	// A label with no_export refuses it before the browser makes the file
-	// (the web awaits this tell first); the refusal is a row of its own.
-	if err := labelBusiness.Allows(ctx, KindBoard, board.Uuid, labelBusiness.RuleNoExport); err != nil {
+	// Its label refuses it before the browser makes the file (the web awaits
+	// this tell first); the refusal is a row of its own.
+	if err := labelBusiness.MayLeave(ctx, labelBusiness.WhoOf(ctx, userUID, userUUID, false, ""), KindBoard, board.Uuid, labelBusiness.Export); err != nil {
 		return err
 	}
 	data := boardEventData(board)

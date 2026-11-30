@@ -62,10 +62,11 @@ func newPipeline() *pipeline { return &pipeline{exporters: map[string]Exporter{}
 // swapped Pipeline for a fake.
 var thePipeline = Pipeline.(*pipeline)
 
-// labelAllows is the label check every export asks before anything is made
-// (business/Label: no_export refuses it, and an unreadable label refuses too):
-// a seam for tests, which have no Postgres.
-var labelAllows = labelBusiness.Allows
+// mayLeave is the check every export asks before anything is made
+// (business/Label MayLeave: the item's label and the workspace's export rule
+// for members; an unreadable label refuses too): a seam for tests, which have
+// no Postgres.
+var mayLeave = labelBusiness.MayLeave
 
 func (p *pipeline) RegisterImporter(i Importer) {
 	p.mu.Lock()
@@ -392,8 +393,15 @@ func (p *pipeline) export(ctx context.Context, who accessBusiness.Subject, res a
 	if err := checkRead(ctx, who, res); err != nil {
 		return err
 	}
-	if err := labelAllows(ctx, res.Kind, res.UUID, labelBusiness.RuleNoExport); err != nil {
-		return err
+	hows := []labelBusiness.How{labelBusiness.Export}
+	if via == "api" {
+		// The API's read, and wherever else ctx's reads leave to (a remote brain).
+		hows = labelBusiness.Leaving(ctx, labelBusiness.TokenRead)
+	}
+	for _, how := range hows {
+		if err := mayLeave(ctx, leaver(ctx, who), res.Kind, res.UUID, how); err != nil {
+			return err
+		}
 	}
 	if err := exp.Export(ctx, who, res, to); err != nil {
 		return err
@@ -409,13 +417,18 @@ func (p *pipeline) RecordExport(ctx context.Context, who accessBusiness.Subject,
 	if err := checkRead(ctx, who, res); err != nil {
 		return err
 	}
-	// A label with no_export refuses the export before the browser makes it
-	// (the web awaits this tell first), as the server's own export above.
-	if err := labelAllows(ctx, res.Kind, res.UUID, labelBusiness.RuleNoExport); err != nil {
+	// Its label refuses the export before the browser makes it (the web
+	// awaits this tell first), as the server's own export above.
+	if err := mayLeave(ctx, leaver(ctx, who), res.Kind, res.UUID, labelBusiness.Export); err != nil {
 		return err
 	}
 	emitExported(ctx, who, res, format, "browser")
 	return nil
+}
+
+// leaver is who, as labelBusiness.MayLeave names them.
+func leaver(ctx context.Context, who accessBusiness.Subject) labelBusiness.Who {
+	return labelBusiness.WhoOf(ctx, who.UserUID, who.UserUUID, who.Admin, who.AgentUUID)
 }
 
 func emitExported(ctx context.Context, who accessBusiness.Subject, res accessBusiness.Resource, format, via string) {

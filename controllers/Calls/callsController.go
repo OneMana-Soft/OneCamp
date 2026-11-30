@@ -237,6 +237,9 @@ func ActInCall(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, refused.Status, helpers.Envolope{"code": refused.Code, "msg": refused.Msg})
 		return
 	}
+	if helpers.WriteRefusal(w, err) {
+		return
+	}
 	if err != nil {
 		helpers.LogErrorWithContext(r.Context(), "controllers/Calls/ActInCall %s failed: %+v", a.Action, err)
 		helpers.WriteRetryLater(w, "The call server couldn't do that just now. Try again.")

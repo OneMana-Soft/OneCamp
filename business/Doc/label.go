@@ -12,13 +12,15 @@ import (
 
 	auditBusiness "github.com/akashc777/OneCamp/business/AdminAudit"
 	labelBusiness "github.com/akashc777/OneCamp/business/Label"
+	policyBusiness "github.com/akashc777/OneCamp/business/Policy"
 )
 
 // LabelKind is a doc, as labels and guest links name it.
 const LabelKind = "doc"
 
 func init() {
-	labelBusiness.RegisterKind(labelBusiness.Kind{Name: LabelKind, Noun: "doc", Category: auditBusiness.CategoryDocs, Stand: docStanding})
+	labelBusiness.RegisterKind(labelBusiness.Kind{Name: LabelKind, Noun: "doc", Category: auditBusiness.CategoryDocs, Stand: docStanding,
+		Members: &policyBusiness.DocsExportMembers})
 }
 
 // labelDocRead is the doc as the person reads it, with its access facts; a

@@ -270,7 +270,9 @@ func mlLint(files []mlFile, floor int, excused map[string]string) ([]string, map
 					fail(f, "L8", kind+" on big table "+tb+" builds its index under ACCESS EXCLUSIVE; build it CONCURRENTLY, then ADD CONSTRAINT ... USING INDEX")
 				}
 			}
-			if !noTx {
+			// L6 counts files, not statements: one file that DROPs, ADDs and
+			// VALIDATEs a constraint on one table is still one file pair.
+			if n := touched[tb]; !noTx && (len(n) == 0 || n[len(n)-1] != f.name) {
 				touched[tb] = append(touched[tb], f.name)
 			}
 		}
@@ -505,6 +507,39 @@ func TestMigrationLintCatchesTheFixtures(t *testing.T) {
 		sql: "\nDROP INDEX CONCURRENTLY IF EXISTS idx_tasks_project;\n", down: "CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks (project_id);", hasDown: true}
 	if found, _ := mlLint([]mlFile{base, ok}, 1, nil); len(found) > 0 {
 		t.Errorf("a clean CONCURRENTLY drop: the lint found %q", found)
+	}
+}
+
+// L6 counts files, not statements: two files of one feature that ALTER the
+// same table fail, and one file that ALTERs a table three times passes.
+func TestL6CountsFilesNotStatements(t *testing.T) {
+	base := mlFile{version: 1, name: "1_base.up.sql", hasDown: true, down: "DROP TABLE notes;",
+		sql: "CREATE TABLE notes (\n id uuid PRIMARY KEY,\n body text\n);\n"}
+	base.raw = []byte(base.sql)
+	file := func(v int, name, sql, down string) mlFile {
+		return mlFile{version: v, name: name, sql: sql, raw: []byte(sql), down: down, hasDown: true}
+	}
+	l6 := func(found []string) bool {
+		for _, f := range found {
+			if strings.HasPrefix(f, "L6: ") {
+				return true
+			}
+		}
+		return false
+	}
+	two := []mlFile{base,
+		file(2, "2_notes_pinned.up.sql", "ALTER TABLE notes ADD COLUMN pinned boolean;", "ALTER TABLE notes DROP COLUMN pinned;"),
+		file(3, "3_notes_pinned_at.up.sql", "ALTER TABLE notes ADD COLUMN pinned_at timestamptz;", "ALTER TABLE notes DROP COLUMN pinned_at;"),
+	}
+	if found, _ := mlLint(two, 1, nil); !l6(found) {
+		t.Errorf("two files of one feature that ALTER notes: the lint found %q, want an L6 finding", found)
+	}
+	one := []mlFile{base,
+		file(2, "2_notes_body.up.sql", "ALTER TABLE notes DROP CONSTRAINT IF EXISTS notes_body_check;\nALTER TABLE notes ADD CONSTRAINT notes_body_check CHECK (body <> '') NOT VALID;\nALTER TABLE notes VALIDATE CONSTRAINT notes_body_check;",
+			"ALTER TABLE notes DROP CONSTRAINT IF EXISTS notes_body_check;"),
+	}
+	if found, _ := mlLint(one, 1, nil); l6(found) {
+		t.Errorf("one file that ALTERs notes three times: the lint found %q, want no L6 finding", found)
 	}
 }
 
