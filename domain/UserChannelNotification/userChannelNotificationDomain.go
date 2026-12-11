@@ -45,13 +45,21 @@ func UpdateChannelNotificationType(ctx context.Context, userId string, channelId
 	return
 }
 
-func DeleteNotificationTypeWhenUserIsRemovedFormChannel(ctx context.Context, userId string, channelId string) (err error) {
+// Level is one person's notification level row in a channel.
+type Level = models.Level
+
+// DeleteNotificationTypeWhenUserIsRemovedFormChannel takes a person's level
+// row in a channel away as they leave it, and answers the row as it was (nil
+// when they had none), in the same round trip, so a removal the graph then
+// refuses can put it back with CreateChannelNotificationType.
+func DeleteNotificationTypeWhenUserIsRemovedFormChannel(ctx context.Context, userId string, channelId string) (was *Level, err error) {
 	query := `
 		DELETE FROM users_channel_notification
 		WHERE user_id = $1 AND channel_id = $2
+		RETURNING notification_type, updated_at
 	`
 
-	err = models.DeleteNotificationTypeWhenUserIsRemovedFormChannel(query, userId, channelId)
+	was, err = models.DeleteNotificationTypeWhenUserIsRemovedFormChannel(ctx, query, userId, channelId)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
 			"domain/DeleteNotificationTypeWhenUserIsRemovedFormChannel Failed to delete user's channel notification type err: %+v",

@@ -46,6 +46,13 @@ type lkRun struct {
 
 func runRotateLivekitKey(t *testing.T, services, running string) lkRun {
 	t.Helper()
+	return runRotateLivekitKeyAt(t, services, running, false)
+}
+
+// runRotateLivekitKeyAt is runRotateLivekitKey; linked makes .env a symlink to
+// secrets/onecamp.env, as an operator keeping it in a secrets directory has it.
+func runRotateLivekitKeyAt(t *testing.T, services, running string, linked bool) lkRun {
+	t.Helper()
 	for _, tool := range []string{"make", "openssl", "awk"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skip(tool + " is not installed")
@@ -56,6 +63,9 @@ func runRotateLivekitKey(t *testing.T, services, running string) lkRun {
 		"LIVEKIT_API_KEY_NAME=" + lkName + "\nLIVEKIT_API_PASS=" + lkOldSecret + "\n" +
 		"LIVEKIT_API_KEY=" + lkName + ": " + lkOldSecret + "\nTURN_SECRET=turn-9c4d\n")
 	envFile := filepath.Join(r.dir, ".env")
+	if linked {
+		envFile = linkEnv(t, r.dir)
+	}
 	if err := os.WriteFile(envFile, r.original, 0o640); err != nil {
 		t.Fatal(err)
 	}

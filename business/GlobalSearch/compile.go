@@ -250,9 +250,13 @@ func (c *compiler) condition(s source, f querySpec.Filter) part {
 		return c.places(s, f)
 	case fieldStatus, fieldPriority, fieldProject:
 		return c.keywords(s, f)
+	case "has", "is":
+		if p, ok := c.flags(s, f); ok {
+			return p
+		}
 	}
-	// A field the index can't filter on yet (an area's own, say has:, is: or
-	// due): left out, and said.
+	// A field the index can't filter on yet (an area's own, say due, or a
+	// has: or is: value no kind's entries hold yet): left out, and said.
 	c.unfiltered[f.Field] = true
 	return partAlways
 }
@@ -463,13 +467,29 @@ func (c *compiler) keywords(s source, f querySpec.Filter) part {
 	if len(fields) == 0 {
 		return negatedIf(neg, partNever)
 	}
+	var values []string
 	switch f.Operator {
 	case querySpec.OperatorIs, querySpec.OperatorIsNot, querySpec.OperatorIn, querySpec.OperatorNotIn:
+	case querySpec.OperatorGt, querySpec.OperatorGte, querySpec.OperatorLt, querySpec.OperatorLte:
+		// An ordered option (priority) compares places in its list: the
+		// places above or below the one named, as any of them.
+		var ok bool
+		if f.Field == fieldPriority && len(f.Values) == 1 {
+			values, ok = orderedFrom(f.Operator, f.Values[0].Text)
+		}
+		if !ok {
+			c.unfiltered[f.Field] = true
+			return partAlways
+		}
+		var qs []map[string]any
+		for _, field := range fields {
+			qs = append(qs, terms(field, values))
+		}
+		return filterOnly(anyOf(qs...))
 	default:
 		c.unfiltered[f.Field] = true
 		return partAlways
 	}
-	var values []string
 	for _, v := range f.Values {
 		switch {
 		case v.ID != "":
@@ -483,6 +503,30 @@ func (c *compiler) keywords(s source, f querySpec.Filter) part {
 		qs = append(qs, terms(field, values))
 	}
 	return negatedIf(neg, filterOnly(anyOf(qs...)))
+}
+
+// flags are has: and is: values (flagQueries): for one value, the entries
+// of this source's kind it's true of, or none when the kind holds no such
+// entry; several values (is:open is:unassigned) are any of them, as a
+// repeated modifier on a one-valued field is (§4.3). false when a value is
+// one no kind's entries hold yet, which the caller leaves out and says.
+func (c *compiler) flags(s source, f querySpec.Filter) (part, bool) {
+	byValue := flagQueries[f.Field]
+	neg := f.Operator == querySpec.OperatorIsNot
+	var qs []map[string]any
+	for _, v := range f.Values {
+		byKind, ok := byValue[v.Text]
+		if !ok {
+			return part{}, false
+		}
+		if q, ok := byKind[s.kind]; ok {
+			qs = append(qs, q)
+		}
+	}
+	if len(qs) == 0 {
+		return negatedIf(neg, partNever), true
+	}
+	return negatedIf(neg, filterOnly(anyOf(qs...))), true
 }
 
 // unfilteredNotes say which fields search couldn't filter on.

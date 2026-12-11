@@ -5,7 +5,7 @@ package business
 // Undoing a run when the admin's request ends part way, against a real
 // Postgres 12 (every migration applied) and a real Dgraph with the production
 // schema.
-// Run: PKGS='./business/Archive/' integ_rel.sh <worktree> <log> '^(TestAnUndoWhoseRequestEndsStillRestoresTheWholeRun|TestAnUndoThatFailsPartWayIsPartialAndARetryFinishesIt|TestASecondUndoWaitsWhileTheFirstGoesOn|TestAnUndoLeftPastItsDeadlineIsFinished)$'
+// Run: PKGS='./business/Archive/' integ_rel.sh <worktree> <log> '^(TestAnUndoWhoseRequestEndsStillRestoresTheWholeRun|TestAnUndoThatFailsPartWayIsPartialAndARetryFinishesIt|TestASecondUndoWaitsWhileTheFirstGoesOn|TestAnUndoLeftPastItsDeadlineIsFinished|TestAnUndoLeavesWhatWasDeletedAgainSince|TestARealRunsUndoBringsBackAllItArchived)$'
 //
 // Why (REGRESSION-AUDIT, 23 Oct 2026): a run archives every row of its type
 // older than the policy's cutoff, in the background, however many there are.
@@ -53,7 +53,7 @@ func TestAnUndoWhoseRequestEndsStillRestoresTheWholeRun(t *testing.T) {
 		return inGraph(c, restored[graphBatch:])
 	})
 
-	count, err := UndoArchiveJob(request, job)
+	count, _, err := UndoArchiveJob(request, job)
 	t.Logf("the undo answered %d, %v", count, err)
 
 	// However the server goes on once the request has ended, the run comes
@@ -75,7 +75,7 @@ func TestAnUndoThatFailsPartWayIsPartialAndARetryFinishesIt(t *testing.T) {
 		return errors.New("the graph stopped answering")
 	})
 
-	if _, err := UndoArchiveJob(ctx, job); err == nil {
+	if _, _, err := UndoArchiveJob(ctx, job); err == nil {
 		t.Fatal("the undo whose graph step failed answered no error")
 	}
 	waitForRun(t, env, dg, job, ids, "partial", len(ids)-graphBatch)
@@ -85,7 +85,7 @@ func TestAnUndoThatFailsPartWayIsPartialAndARetryFinishesIt(t *testing.T) {
 	}
 
 	entityRegistry["posts"] = restoreInGraph
-	count, err := UndoArchiveJob(ctx, job)
+	count, _, err := UndoArchiveJob(ctx, job)
 	if err != nil || count != len(ids) {
 		t.Fatalf("Undo again answered %d, %v; want all %d back", count, err, len(ids))
 	}
@@ -109,7 +109,7 @@ func TestASecondUndoWaitsWhileTheFirstGoesOn(t *testing.T) {
 		t.Error("the runs list doesn't say the run is being undone")
 	}
 
-	count, err := UndoArchiveJob(ctx, job)
+	count, _, err := UndoArchiveJob(ctx, job)
 	if err == nil {
 		t.Fatalf("a second undo while the first goes on answered %d restored and no error; want it refused", count)
 	}
@@ -144,11 +144,170 @@ func TestAnUndoLeftPastItsDeadlineIsFinished(t *testing.T) {
 		t.Error("the runs list says an undo past its deadline is at work")
 	}
 
-	count, err := UndoArchiveJob(ctx, job)
+	count, _, err := UndoArchiveJob(ctx, job)
 	if err != nil || count != len(ids) {
 		t.Fatalf("Undo of a run left past its deadline answered %d, %v; want all %d back", count, err, len(ids))
 	}
 	waitForRun(t, env, dg, job, ids, "cancelled", 0)
+}
+
+// Undoing a run brings back only what is still deleted by that run: an item
+// restored and archived again since, by a later run, keeps the later run's
+// deletion, and the undo leaves it deleted. Undo restored every one of the
+// run's items that was deleted at all, so undoing an old run took back a later
+// run's work (CODE-REVIEWER-888's undo item, MAIN's ruling 9 Dec 2026). An
+// item's current deletion is the run's own when its deletion time falls inside
+// the run's window, from its start to its end; one deleted again since has a
+// later time. Posts (rows) and docs (the graph) each.
+func TestAnUndoLeavesWhatWasDeletedAgainSince(t *testing.T) {
+	env, dg, runA, ids := archivedRun(t)
+	ctx := context.Background()
+
+	// Run B, a day ago, archived the first of run A's posts again, after an
+	// admin had restored it.
+	again := ids[0]
+	b := time.Now().UTC().AddDate(0, 0, -1).Truncate(time.Second)
+	if _, err := env.PG.Exec(`UPDATE posts SET deleted_at = $2 WHERE id = $1`, again, b); err != nil {
+		t.Fatalf("archive the post again: %v", err)
+	}
+	recordRun(t, "posts", b, []string{again})
+
+	count, left, err := UndoArchiveJob(ctx, runA)
+	if err != nil {
+		t.Fatalf("undoing run A: %v", err)
+	}
+	if left != 1 {
+		t.Errorf("undoing run A says it left %d deleted; want 1, the post run B archived since", left)
+	}
+	var live int
+	if err := env.PG.QueryRow(`SELECT count(*) FROM posts WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL`, pq.Array(ids[1:])).Scan(&live); err != nil {
+		t.Fatal(err)
+	}
+	if live != len(ids)-1 || count != len(ids)-1 {
+		t.Errorf("undoing run A: %d of its other %d posts live, it answered %d; want all of them", live, len(ids)-1, count)
+	}
+	var stillDeleted bool
+	if err := env.PG.QueryRow(`SELECT deleted_at IS NOT NULL FROM posts WHERE id = $1`, again).Scan(&stillDeleted); err != nil {
+		t.Fatal(err)
+	}
+	if !stillDeleted {
+		t.Error("undoing run A brought back the post run B archived since")
+	}
+	if n := deletedInGraph(t, dg, []string{again}); n != 1 {
+		t.Error("undoing run A brought back in the graph the post run B archived since")
+	}
+
+	// Docs: run A archived two, three days ago; one was restored since and
+	// run B archived it again a day ago.
+	prevSearch := docSearchRestore
+	t.Cleanup(func() { docSearchRestore = prevSearch })
+	docSearchRestore = func([]string) {}
+	a := time.Now().UTC().AddDate(0, 0, -3).Truncate(time.Second)
+	kept, archivedAgain := uuid.NewString(), uuid.NewString()
+	doc := func(id string, at time.Time) map[string]any {
+		return map[string]any{"doc_uuid": id, "doc_title": "Old plan", "doc_deleted_at": at.Format(time.RFC3339), "doc_archived_at": at.Format(time.RFC3339), "dgraph.type": "Doc"}
+	}
+	dg.Mutate(t, []map[string]any{doc(kept, a), doc(archivedAgain, b)})
+	docsA := recordRun(t, "docs", a, []string{kept, archivedAgain})
+	recordRun(t, "docs", b, []string{archivedAgain})
+
+	count, left, err = UndoArchiveJob(ctx, docsA)
+	if err != nil || count != 1 || left != 1 {
+		t.Errorf("undoing run A's docs answered %d restored, %d left, %v; want 1 and 1", count, left, err)
+	}
+	if !docDeleted(t, dg, archivedAgain) {
+		t.Error("undoing run A brought back the doc run B archived since")
+	}
+	if docDeleted(t, dg, kept) {
+		t.Error("undoing run A left deleted the doc it archived")
+	}
+}
+
+// A real run's undo brings back all it archived, and leaves none: the
+// deletion time Postgres writes on each row it takes falls in the window the
+// run records, from the server's clock at its start to its end (one clock: the
+// database is a service on the server's own host).
+func TestARealRunsUndoBringsBackAllItArchived(t *testing.T) {
+	env, dg, _, _ := archivedRun(t)
+	ctx := context.Background()
+
+	made := time.Now().UTC().AddDate(-1, 0, 0)
+	ids := make([]string, 5)
+	nodes := make([]map[string]any, len(ids))
+	for i := range ids {
+		ids[i] = uuid.NewString()
+		nodes[i] = map[string]any{"post_uuid": ids[i], "dgraph.type": "Post"}
+	}
+	if _, err := env.PG.Exec(`INSERT INTO posts (id, created_at, updated_at) SELECT id, $2, $2 FROM unnest($1::uuid[]) AS id`, pq.Array(ids), made); err != nil {
+		t.Fatalf("seed the old posts: %v", err)
+	}
+	dg.Mutate(t, nodes)
+	days := 30
+	if err := UpdateArchivePolicy(ctx, "posts", PolicyUpdateInput{RetentionDays: &days}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := RunArchiveJob(ctx, "posts", nil)
+	if err != nil {
+		t.Fatalf("start the run: %v", err)
+	}
+	var status string
+	var archived int
+	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(250 * time.Millisecond) {
+		if err := env.PG.QueryRow(`SELECT status, items_archived FROM archive_jobs WHERE id = $1`, job).Scan(&status, &archived); err != nil {
+			t.Fatal(err)
+		}
+		if status != "running" || time.Now().After(deadline) {
+			break
+		}
+	}
+	if status != "completed" || archived != len(ids) {
+		t.Fatalf("the run: %s, %d archived; want completed, %d", status, archived, len(ids))
+	}
+
+	restored, left, err := UndoArchiveJob(ctx, uuid.MustParse(job))
+	if err != nil || restored != len(ids) || left != 0 {
+		t.Fatalf("undoing the run: %d restored, %d left, %v; want all %d and none left", restored, left, err, len(ids))
+	}
+	var live int
+	if err := env.PG.QueryRow(`SELECT count(*) FROM posts WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL`, pq.Array(ids)).Scan(&live); err != nil {
+		t.Fatal(err)
+	}
+	if live != len(ids) {
+		t.Errorf("after the undo %d of the run's %d posts are live", live, len(ids))
+	}
+}
+
+// recordRun records a completed run of kind that archived ids at the time at,
+// as finalizeJob does, and answers its id.
+func recordRun(t *testing.T, kind string, at time.Time, ids []string) uuid.UUID {
+	t.Helper()
+	ctx := context.Background()
+	job := uuid.New()
+	if err := archiveModels.CreateJob(ctx, job, kind, at, nil); err != nil {
+		t.Fatalf("record the %s run: %v", kind, err)
+	}
+	if err := archiveModels.AddJobItems(ctx, job, ids); err != nil {
+		t.Fatalf("record what the %s run archived: %v", kind, err)
+	}
+	if err := archiveModels.FinishJob(ctx, job, "completed", at, int64(len(ids)), int64(len(ids)), 0, nil); err != nil {
+		t.Fatalf("finish the %s run: %v", kind, err)
+	}
+	return job
+}
+
+// docDeleted is whether the graph holds the doc as deleted.
+func docDeleted(t *testing.T, dg *integration.DgraphEnv, id string) bool {
+	t.Helper()
+	raw := dg.Query(t, fmt.Sprintf(`{ q(func: eq(doc_uuid, %q)) @filter(gt(doc_deleted_at, "1970-01-01T00:00:00Z")) { n: count(uid) } }`, id))
+	var out struct {
+		Q []struct {
+			N int `json:"n"`
+		} `json:"q"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("read the graph's answer %s: %v", raw, err)
+	}
+	return len(out.Q) > 0 && out.Q[0].N > 0
 }
 
 // undoingInList is whether the runs list, as the web reads it, says the run is
@@ -193,7 +352,10 @@ func archivedRun(t *testing.T) (*integration.Env, *integration.DgraphEnv, uuid.U
 	dg := integration.SetupDgraph(t)
 
 	const n = 1200
-	archivedAt := time.Now().UTC().AddDate(0, 0, -3)
+	// Whole seconds: the run's window and its posts' deletion are the one
+	// time, and with nanoseconds the test's own connection and the app's pool
+	// may store it a microsecond apart, which puts the posts outside the run.
+	archivedAt := time.Now().UTC().AddDate(0, 0, -3).Truncate(time.Second)
 	ids := make([]string, n)
 	nodes := make([]map[string]any, n)
 	for i := range ids {

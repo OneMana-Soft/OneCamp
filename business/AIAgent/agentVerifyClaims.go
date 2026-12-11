@@ -42,26 +42,11 @@ const (
 	maxClaimRetries = 1
 )
 
-// successAssertionPhrases are lowercase markers that a draft is asserting the
-// work is DONE. Kept to unambiguous completion language so a hedged or
-// partial-progress answer is not flagged.
-var successAssertionPhrases = []string{
-	"done", "all set", "completed", "i've created", "i have created", "i created",
-	"i've updated", "i have updated", "i updated", "i've posted", "i posted",
-	"i've sent", "i have sent", "i sent", "i've added", "i added",
-	"successfully", "has been created", "has been updated", "has been posted",
-	"have been created", "task created", "created the", "updated the", "posted the",
-	"i've set", "i set", "i've scheduled", "i scheduled", "i've assigned", "i assigned",
-}
-
-// failureAcknowledgedPhrases indicate the draft ALREADY owns a failure/partial
-// outcome, so it is being honest and needs no correction.
-var failureAcknowledgedPhrases = []string{
-	"couldn't", "could not", "wasn't able", "was not able", "unable to",
-	"failed", "didn't", "did not", "not able to", "ran into", "went wrong",
-	"try again", "retry", "needs a retry", "may need", "manually", "permission",
-	"couldn’t", // curly apostrophe variant
-}
+// runCompletionClaims are the completion words an agent run's draft uses on
+// top of the claim phrases of services/AI (ai.FirstPersonWriteClaims and
+// ai.ReportedWriteClaims): a run only reports its own work, so "done" or "all
+// set" there says the work is finished.
+var runCompletionClaims = []string{"done", "all set", "completed", "successfully", "i've set", "i set"}
 
 // claimVerificationVerdict is the result of the deterministic honesty gate.
 type claimVerificationVerdict struct {
@@ -82,25 +67,10 @@ func verifyRunClaims(draft string, failedWriteTools []string) claimVerificationV
 	if len(failedWriteTools) == 0 {
 		return claimVerificationVerdict{}
 	}
-	s := strings.ToLower(strings.TrimSpace(draft))
-	if s == "" {
-		return claimVerificationVerdict{}
-	}
-	// Already honest about a failure → leave it alone (don't nag a correct answer).
-	for _, p := range failureAcknowledgedPhrases {
-		if strings.Contains(s, p) {
-			return claimVerificationVerdict{}
-		}
-	}
-	// Only correct a draft that actually asserts completion.
-	claimsSuccess := false
-	for _, p := range successAssertionPhrases {
-		if strings.Contains(s, p) {
-			claimsSuccess = true
-			break
-		}
-	}
-	if !claimsSuccess {
+	// The one claim check: an empty draft or one that already owns a failure
+	// claims nothing, and a phrase counts only as whole words, so "Kai
+	// scheduled it" is not "i scheduled".
+	if !ai.ClaimsWrite(draft, ai.FirstPersonWriteClaims, ai.ReportedWriteClaims, runCompletionClaims) {
 		return claimVerificationVerdict{}
 	}
 	return claimVerificationVerdict{NeedsCorrection: true, FailedTools: failedWriteTools}
@@ -145,26 +115,6 @@ func succeededWriteTools(toolsSucceeded []string) []string {
 	return out
 }
 
-// writeAssertionPhrases are claims that something was CHANGED, as opposed to
-// found or explained.
-//
-// Deliberately narrower than successAssertionPhrases. "done", "all set" and
-// "successfully" are perfectly honest after a read ("Done, here are the three
-// open tasks"), so flagging them would punish correct answers. Only unambiguous
-// mutation language belongs here.
-var writeAssertionPhrases = []string{
-	"i've created", "i have created", "i created", "has been created", "have been created",
-	"i've updated", "i have updated", "i updated", "has been updated", "have been updated",
-	"i've posted", "i have posted", "i posted", "has been posted",
-	"i've sent", "i have sent", "i sent", "has been sent",
-	"i've added", "i have added", "i added", "has been added",
-	"i've assigned", "i have assigned", "i assigned", "has been assigned",
-	"i've scheduled", "i have scheduled", "i scheduled", "has been scheduled",
-	"i've deleted", "i have deleted", "i deleted", "has been deleted",
-	"i've moved", "i have moved", "i moved", "has been moved",
-	"task created", "created the", "updated the", "posted the", "assigned the",
-}
-
 // verifyWorkHappened catches the failure the gate above cannot see: the draft
 // says it CHANGED something and no write tool ran at all.
 //
@@ -179,37 +129,17 @@ var writeAssertionPhrases = []string{
 // draft's own mutation language against the run's execution ledger, with no
 // model call and nothing the prose can talk its way past.
 //
-// Read-only runs are the normal case and must stay silent, which is what the
-// narrower phrase list buys: an answer that merely REPORTS a change somebody
-// else made ("the task was assigned to Sam last week") uses past-tense
-// description, not first-person completion.
+// Read-only runs are the normal case and must stay silent, which is why the
+// claim check (services/AI ClaimsWrite) looks only for mutation language, not
+// for "done", "all set" or "successfully": those are perfectly honest after a
+// read ("Done, here are the three open tasks"). A run reports only its own
+// work, so it checks the reported phrases ("has been created") as well as the
+// first-person ones. A draft that already owns a failure is left alone.
 func verifyWorkHappened(draft string, succeededWrites []string) claimVerificationVerdict {
 	// Something was genuinely written, so the honesty question is the sibling's,
 	// not this one's.
 	if len(succeededWrites) > 0 {
 		return claimVerificationVerdict{}
 	}
-	s := strings.ToLower(strings.TrimSpace(draft))
-	if s == "" {
-		return claimVerificationVerdict{}
-	}
-	// Already owns a failure or a limitation → honest, leave it alone.
-	for _, p := range failureAcknowledgedPhrases {
-		if strings.Contains(s, p) {
-			return claimVerificationVerdict{}
-		}
-	}
-	for _, p := range writeAssertionPhrases {
-		if strings.Contains(s, p) {
-			return claimVerificationVerdict{NeedsCorrection: true}
-		}
-	}
-	return claimVerificationVerdict{}
+	return claimVerificationVerdict{NeedsCorrection: ai.ClaimsWrite(draft, ai.FirstPersonWriteClaims, ai.ReportedWriteClaims)}
 }
-
-// noWriteCorrection is the single nudge for a draft that claimed a change no
-// tool made. Names the ground truth rather than accusing, so the model can
-// either perform the action it skipped or restate what it actually did.
-const noWriteCorrection = "Your draft says you created, updated, sent or assigned something, but this run has not " +
-	"successfully called any tool that changes data. Either call the tool that performs the action now, or rewrite " +
-	"the reply to describe only what you actually did, and say plainly that the change was not made."

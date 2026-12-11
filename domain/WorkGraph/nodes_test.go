@@ -153,6 +153,45 @@ func TestANodeIsWrittenByUUIDsAlone(t *testing.T) {
 	}
 }
 
+// TestADroppedNodeIsFoundOnlyWhileItKeepsNothing: a drop finds its node only
+// while it holds none of the edges another writer keeps (keptEdges), in the
+// same upsert as the delete, so a link put on after the projector read the
+// node is never deleted with it (store audit D3); a node that is written, and
+// a kind that keeps nothing, are found by their uuid alone.
+func TestADroppedNodeIsFoundOnlyWhileItKeepsNothing(t *testing.T) {
+	q, _, del, err := NodeRequest([]NodeFix{{Kind: KindEvent, UUID: evA}, {Kind: KindEvent, UUID: evB, Drop: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropped := `n1 as var(func: eq(cal_event_uuid, "` + evB + `")) @filter(NOT has(linked_docs) AND NOT has(linked_boards) AND NOT has(linked_tasks))` + "\n"
+	if !strings.Contains(q, dropped) {
+		t.Errorf("a dropped meeting is found whatever it keeps:\n%s", q)
+	}
+	for _, e := range keptEdges(KindEvent) {
+		if !strings.Contains(q, "NOT has("+e.Pred+")") {
+			t.Errorf("a dropped meeting's filter lacks %s:\n%s", e.Pred, q)
+		}
+	}
+	if !strings.Contains(q, `n0 as var(func: eq(cal_event_uuid, "`+evA+`"))`+"\n") {
+		t.Errorf("a meeting that is written is filtered:\n%s", q)
+	}
+	if del != "uid(n1) * * .\n" {
+		t.Errorf("del %q", del)
+	}
+
+	was := Edges
+	t.Cleanup(func() { Edges = was })
+	Edges = nil
+	for _, e := range was {
+		e.Kept = false
+		Edges = append(Edges, e)
+	}
+	q, _, _, err = NodeRequest([]NodeFix{{Kind: KindEvent, UUID: evB, Drop: true}})
+	if err != nil || q != "query {\n\tn0 as var(func: eq(cal_event_uuid, \""+evB+"\"))\n}" {
+		t.Errorf("a kind that keeps nothing: %q %v", q, err)
+	}
+}
+
 // TestNodesAreWrittenInOneRequestOrNone: a page of nodes costs one request,
 // and nothing to fix costs none.
 func TestNodesAreWrittenInOneRequestOrNone(t *testing.T) {

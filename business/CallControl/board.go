@@ -29,7 +29,9 @@ package business
 // Never through an API token, never an agent (Act refuses both first).
 //
 // WHAT EVERYONE SEES. The board rides in the room's metadata (metaBoard), so
-// every screen, late joiners' too, shows the same board. Every change closes
+// every screen, late joiners' too, shows the same board. A board a recording
+// of the call leaves out (its label keeps its exports in) is marked there
+// (stageBoard), so the recording draws the people for it. Every change closes
 // the board's live sockets (collab.ReauthBoardLater), so each person comes
 // back with what they may do now, and someone the call no longer covers
 // doesn't come back.
@@ -381,9 +383,25 @@ func undoGuests(ctx context.Context, board string) (Result, error) {
 func tellBoard(ctx context.Context, room string, b *callStateBusiness.Board) error {
 	var meta any
 	if b != nil {
-		meta = b
+		meta = stageBoard(ctx, b)
 	}
 	return setMeta(ctx, room, metaBoard, meta)
+}
+
+// Seam for tests: whether a call's recording leaves a board out.
+var keptFromRecordings = liveKitBusiness.KeptFromRecordings
+
+// stageBoard is b as the room's metadata carries it: marked kept from
+// recordings when a recording of the call leaves it out (its label keeps its
+// exports in, liveKitBusiness.KeptFromRecordings), so the recording draws the
+// people for it, never a frame its recorder's token can't fill. Read each time
+// the metadata is written, so a label put on while the board is up marks it at
+// the stage's next write; it refuses no one, so no row in the log. The
+// recorder's token asks again on every use.
+func stageBoard(ctx context.Context, b *callStateBusiness.Board) *callStateBusiness.Board {
+	shown := *b
+	shown.KeptFromRecordings = keptFromRecordings(ctx, b.UUID)
+	return &shown
 }
 
 // BoardToken is how a call's guest opens the board on the call's stage.

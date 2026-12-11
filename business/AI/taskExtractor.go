@@ -30,7 +30,9 @@ import (
 
 	taskAdapter "github.com/akashc777/OneCamp/adapter/Task"
 	callStateBusiness "github.com/akashc777/OneCamp/business/CallState"
+	commandBusiness "github.com/akashc777/OneCamp/business/Command"
 	conversationBusiness "github.com/akashc777/OneCamp/business/Conversation"
+	"github.com/akashc777/OneCamp/business/Import/provider"
 	liveKitBusiness "github.com/akashc777/OneCamp/business/LiveKit"
 	taskBusiness "github.com/akashc777/OneCamp/business/Task"
 	triageBusiness "github.com/akashc777/OneCamp/business/Triage"
@@ -85,6 +87,7 @@ Return ONLY a JSON object (no prose, no markdown fences) of this shape:
     "title": "<short imperative task title>",
     "assignee": "<person name if a specific owner is stated, else empty>",
     "due": "<YYYY-MM-DD if a deadline is stated, else empty>",
+    "due_phrase": "<the words the deadline is stated in, as written ('tomorrow', 'by Friday', '3 Dec'), else empty>",
     "priority": "urgent" | "high" | "medium" | "low" | "" (empty unless the text says how urgent it is),
     "details": "<one short line of context, optional>"
   }
@@ -99,25 +102,37 @@ Rules:
 - Return at most 20 items. If there are no clear action items, return exactly: {"tasks": []}
 - Output MUST be valid JSON. No trailing commas, no comments.`
 
-// rawProposedTask is the model's per-item JSON shape. Block is the line a
-// doc's item came from, as the model wrote it (3, "3" or "[3]"; docTasks.go).
+// rawProposedTask is the model's per-item JSON shape. DuePhrase is the words
+// the deadline was stated in ("by Friday"), which code counts the day from
+// (dueOf). Block is the line a doc's item came from, as the model wrote it (3,
+// "3" or "[3]"; docTasks.go).
 type rawProposedTask struct {
-	Title    string          `json:"title"`
-	Assignee string          `json:"assignee"`
-	Due      string          `json:"due"`
-	Priority string          `json:"priority"`
-	Details  string          `json:"details"`
-	Block    json.RawMessage `json:"block,omitempty"`
+	Title     string          `json:"title"`
+	Assignee  string          `json:"assignee"`
+	Due       string          `json:"due"`
+	DuePhrase string          `json:"due_phrase"`
+	Priority  string          `json:"priority"`
+	Details   string          `json:"details"`
+	Block     json.RawMessage `json:"block,omitempty"`
 }
 
 // ExtractActionItems proposes the action items in a conversation, a call or
-// pasted text (or a doc), read-only. sourceType is one of channel | dm |
-// group | meeting | text | doc; for text, rawText carries the content, and
-// for meeting, sourceID is the call room name (its transcript is used).
+// pasted text (or a doc, or a board), read-only. sourceType is one of channel
+// | dm | group | meeting | text | doc | board; for text, rawText carries the
+// content, for meeting, sourceID is the call room name (its transcript is
+// used), and for board, sourceID is the board and rawText the outward text of
+// its notes in scope, drafted only for its editors (mayDraftFromBoard, before
+// anything else, as Cluster's gate).
 func ExtractActionItems(ctx context.Context, userInfo *userModels.UserInfo, sourceType, sourceID, rawText string) (*ExtractTasksResult, error) {
 	src := talkSource(userInfo, sourceType, sourceID, rawText)
-	if strings.EqualFold(strings.TrimSpace(sourceType), "doc") {
+	switch strings.ToLower(strings.TrimSpace(sourceType)) {
+	case "doc":
 		src = docTaskSource(userInfo, sourceID, nil)
+	case "board":
+		if err := mayDraftFromBoard(ctx, userInfo, sourceID); err != nil {
+			return nil, err
+		}
+		src = boardTaskSource(rawText)
 	}
 	x, err := extractTasks(ctx, userInfo, src)
 	if err != nil {
@@ -244,7 +259,12 @@ func extractTasks(ctx context.Context, u *userModels.UserInfo, src taskSource) (
 	if err := cb.Allow(); err != nil {
 		return extraction{}, err
 	}
-	user := extractionCalendar(extractionNow().UTC()) + "\n\n" + src.noun + ":\n" + text
+	// The asker's today, where they are (V-1688): UTC's day was a day behind
+	// east of UTC after midnight there, and a day ahead west of it in the
+	// evening. UTC only when their zone isn't known.
+	loc, _ := readerZone(ctx)
+	today := extractionNow().In(loc)
+	user := extractionCalendar(today) + "\n\n" + src.noun + ":\n" + text
 	out, err := chatExtraction(ctx, llm, cb, src.prompt, user, ai.ChatOptions{Temperature: 0.2, MaxTokens: src.maxTokens}, isValidTaskJSON)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/AI/extractTasks model call failed: %v", err)
@@ -253,7 +273,7 @@ func extractTasks(ctx context.Context, u *userModels.UserInfo, src taskSource) (
 	}
 	items, _ := decodeTaskItems(out)
 	for _, it := range items {
-		pt, ok := proposedTaskFrom(ctx, asker, it)
+		pt, ok := proposedTaskFrom(ctx, asker, it, today)
 		if !ok {
 			continue
 		}
@@ -270,10 +290,11 @@ func extractTasks(ctx context.Context, u *userModels.UserInfo, src taskSource) (
 
 // proposedTaskFrom is one item of the model's answer as a proposed task: its
 // title, details and owner's name cleaned and bounded (cleanLabel), its
-// priority and due date normalised, and its owner resolved to a member where
-// one matches; a name that matches nobody is kept as written, for the person
-// to see. ok is false for an item with no title.
-func proposedTaskFrom(ctx context.Context, askerUUID string, rt rawProposedTask) (ProposedTask, bool) {
+// priority and due date normalised (the day counted from today, the asker's,
+// where code can: dueOf), and its owner resolved to a member where one
+// matches; a name that matches nobody is kept as written, for the person to
+// see. ok is false for an item with no title.
+func proposedTaskFrom(ctx context.Context, askerUUID string, rt rawProposedTask, today time.Time) (ProposedTask, bool) {
 	title := cleanLabel(rt.Title, extractMaxTitleLen)
 	if title == "" {
 		return ProposedTask{}, false
@@ -282,7 +303,7 @@ func proposedTaskFrom(ctx context.Context, askerUUID string, rt rawProposedTask)
 		Title:       title,
 		Description: cleanLabel(rt.Details, extractMaxDescLen),
 		Priority:    normalizeTaskPriority(rt.Priority),
-		Due:         normalizeDueDate(rt.Due),
+		Due:         normalizeDueDate(ctx, dueOf(rt, today)),
 	}
 	if name := cleanLabel(rt.Assignee, extractMaxNameLen); name != "" {
 		pt.AssigneeName = name
@@ -402,13 +423,31 @@ func decodeTaskItems(out string) (items []rawProposedTask, ok bool) {
 	return nil, false
 }
 
-// extractionCalendar tells the model today's date and weekday and lists the
-// next seven days. Given only "Today is 2026-09-29", a small model resolved
-// "by Friday" to a Wednesday and "before Thursday" to the day before; with the
-// days written out it looks the date up instead of counting. Pure.
+// extractionCalendar tells the model today's date and weekday where now is
+// (its zone named: "(Asia/Kolkata)", or "(UTC)" when the asker's isn't known)
+// and lists the next seven days. Given only "Today is 2026-09-29", a small
+// model resolved "by Friday" to a Wednesday and "before Thursday" to the day
+// before; with the days written out it looks the date up instead of counting.
+// Pure.
 func extractionCalendar(now time.Time) string {
-	return "Today is " + now.Format("Monday 2006-01-02") + " (UTC). " + UpcomingDays(now, 7) +
-		" A deadline \"by\" or \"before\" a weekday is that day in the coming week."
+	return "Today is " + now.Format("Monday 2006-01-02") + " (" + now.Location().String() + "). " + UpcomingDays(now, 7) +
+		" A deadline \"by\", \"before\", \"this\" or \"next\" a weekday is that day in the coming week."
+}
+
+// dueOf is the day an item is due: the day its due_phrase names ("tomorrow",
+// "by Friday", "next Friday"), counted by code from today
+// (commandBusiness.RelativeDay), else the date the model gave. A model counts
+// the days itself and varies between runs: one gave Wednesday 2 Dec for
+// "Friday" with the calendar in front of it (V-1688), and "next Friday" came
+// back as a Wednesday in most of one walk's asks. A stated date ("3 Dec") and
+// a phrase code doesn't count ("the Friday after next") keep the model's.
+// The calendar states the code's rule for when the model gives no phrase.
+// Pure.
+func dueOf(rt rawProposedTask, today time.Time) string {
+	if day, ok := commandBusiness.RelativeDay(rt.DuePhrase, today); ok {
+		return day.Format(time.DateOnly)
+	}
+	return rt.Due
 }
 
 // UpcomingDays writes out the next n days with their weekdays, so a model looks
@@ -435,10 +474,10 @@ func isValidTaskJSON(out string) bool {
 	return ok
 }
 
-// normalizeDueDate parses a YYYY-MM-DD (or RFC3339) date and returns it as an
-// RFC3339 timestamp at 17:00 UTC (end-of-workday), or "" when unparseable.
-// Pure.
-func normalizeDueDate(s string) string {
+// normalizeDueDate is a due the model read as the RFC3339 instant a task
+// keeps: a time as given, in UTC; a stated day ("2026-11-24") at its midnight
+// where the reader is (readerZone), else noon UTC. "" when it is neither.
+func normalizeDueDate(ctx context.Context, s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
@@ -446,8 +485,28 @@ func normalizeDueDate(s string) string {
 	if t, err := time.Parse(time.RFC3339, s); err == nil {
 		return t.UTC().Format(time.RFC3339)
 	}
-	if t, err := time.Parse("2006-01-02", s); err == nil {
-		return time.Date(t.Year(), t.Month(), t.Day(), 17, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	// A stated day stays that day (V-1545): its midnight where the reader is,
+	// as the app keeps a day someone picks, or noon UTC when their zone isn't
+	// known (provider.Day.At(nil)). The meeting action-item path carries no
+	// reader zone, so it always takes noon UTC.
+	//
+	// The fallback's limit: noon UTC is that day only from UTC−12 to UTC+11.
+	// A reader at UTC+12 or east of it (Fiji, New Zealand, Tonga, Samoa,
+	// Kiribati) whose zone isn't known sees a task due a day late. Accepted:
+	// the world's zones span 26 hours, so no one instant is the same day in
+	// all of them; noon UTC is the app's one choice for a day with no zone
+	// (the import keeps a day the same way) and misses the fewest people; and
+	// the extract and doc paths take their reader's zone (?tz=), so only a
+	// caller that never says one, and the meeting path, meet it. Pinned by
+	// TestAZonelessDueDayIsTheNextDayFromUTCPlus12.
+	if d, ok := provider.ParseDay(s); ok {
+		var at time.Time
+		if loc, known := readerZone(ctx); known {
+			at = d.At(loc)
+		} else {
+			at = d.At(nil)
+		}
+		return at.Format(time.RFC3339)
 	}
 	return ""
 }
@@ -553,7 +612,7 @@ func createProposedTask(ctx context.Context, userInfo *userModels.UserInfo, proj
 	// The due date is a second call: CreateTask does not keep one.
 	if due := strings.TrimSpace(t.Due); due != "" {
 		if dt, terr := time.Parse(time.RFC3339, due); terr == nil {
-			if _, dgTask, lerr := loadTaskForUpdate(ctx, taskUUID.String(), userInfo.UserDgraphInfo.Uuid); lerr == nil {
+			if _, _, dgTask, lerr := loadTaskForUpdate(ctx, taskUUID.String(), userInfo.UserDgraphInfo.Uuid, workAccess.NeedSetDates); lerr == nil {
 				_ = taskBusiness.UpdateTaskDueDateByTaskUUID(ctx, taskUUID, &dt, dgTask, &userInfo.UserDgraphInfo)
 			}
 		}

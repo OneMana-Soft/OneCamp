@@ -260,6 +260,8 @@ type world struct {
 	doc   *fakeDoc
 	ev    *events
 	res   accessBusiness.Resource
+	// told is each person the Inbox's teller told, in order.
+	told []string
 }
 
 func newWorld(t *testing.T) *world {
@@ -275,6 +277,7 @@ func newWorld(t *testing.T) *world {
 	reg := &Registry{byKind: map[string]Resource{}}
 	reg.Register("doc", w.doc)
 	w.svc = newService(w.store, reg)
+	w.svc.tellInbox = func(person, _ string, _ int) { w.told = append(w.told, person) }
 	n := 0
 	var idMu sync.Mutex
 	w.svc.newID = func() string {
@@ -559,5 +562,29 @@ func TestReadingClearsUnreadAndReattachingIsExplicit(t *testing.T) {
 	var inv *Invalid
 	if _, err := w.svc.Reanchor(ctx, who("ann"), v.ID, Anchor{Kind: AnchorYRange}); !errors.As(err, &inv) {
 		t.Errorf("a reattach with no range: %v", err)
+	}
+}
+
+// V-1401: reading a thread can lower its reader's Inbox badge (a reply in it,
+// a mention in its own message), so their own other tabs and devices are told
+// to read it again, theirs alone; a read refused, or of a flat comment (never
+// unread), tells nobody.
+func TestReadingAThreadTellsTheReadersOtherTabs(t *testing.T) {
+	w := newWorld(t)
+	w.doc.comments = []Comment{{ID: "11111111-1111-1111-1111-111111111111", Text: "<p>old one</p>", By: Person{UUID: "bob"}, CreatedAt: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)}}
+	v, _ := w.svc.Create(ctx, who("ann"), w.res, rangeAnchor(), Body{HTML: "<p>hi</p>"})
+	if _, err := w.svc.Reply(ctx, who("bob"), v.ID, Body{HTML: "<p>yo</p>"}); err != nil {
+		t.Fatal(err)
+	}
+	w.told = nil
+	if err := w.svc.MarkRead(ctx, who("ann"), v.ID); err != nil || fmt.Sprint(w.told) != "[ann]" {
+		t.Errorf("ann read the thread: %v, told %v; want ann alone, once", err, w.told)
+	}
+	w.told = nil
+	if err := w.svc.MarkRead(ctx, who("stranger"), v.ID); !errors.Is(err, ErrNotFound) || len(w.told) != 0 {
+		t.Errorf("a stranger's read: %v, told %v; want refused, nobody told", err, w.told)
+	}
+	if err := w.svc.MarkRead(ctx, who("ann"), "11111111-1111-1111-1111-111111111111"); err != nil || len(w.told) != 0 {
+		t.Errorf("a flat comment read: %v, told %v; want nobody told", err, w.told)
 	}
 }

@@ -3,6 +3,8 @@ package provider
 import (
 	"strings"
 	"time"
+
+	"github.com/akashc777/OneCamp/helpers"
 )
 
 // Day is a calendar date with no time of day: how most sources keep a due or
@@ -32,14 +34,15 @@ func ParseDay(s string) (d Day, ok bool) {
 // IsZero says there is no day. Pure.
 func (d Day) IsZero() bool { return d == Day{} }
 
-// At is the day's midnight in loc, as the app writes a picked day. With no
-// zone known it is noon UTC, which is the same day everywhere from UTC−12 to
-// UTC+11. Pure.
+// At is the day's start in loc, as the app writes a picked day: its midnight,
+// or its first time where a clock change skips midnight (helpers.StartOfDay).
+// With no zone known it is noon UTC, which is the same day everywhere from
+// UTC−12 to UTC+11. Pure.
 func (d Day) At(loc *time.Location) time.Time {
 	if loc == nil {
 		return time.Date(d.Year, d.Month, d.Day, 12, 0, 0, 0, time.UTC)
 	}
-	return time.Date(d.Year, d.Month, d.Day, 0, 0, 0, 0, loc)
+	return helpers.StartOfDay(d.Year, d.Month, d.Day, loc)
 }
 
 // String is the day as "2006-01-02", or "" for none. Pure.
@@ -47,5 +50,12 @@ func (d Day) String() string {
 	if d.IsZero() {
 		return ""
 	}
-	return time.Date(d.Year, d.Month, d.Day, 0, 0, 0, 0, time.UTC).Format("2006-01-02")
+	return d.Format("2006-01-02")
+}
+
+// Format is the day as text in layout ("Jan 2", "2006-01-02"), counted as
+// the day itself: never through a zone, so every server writes the same day.
+// Pure.
+func (d Day) Format(layout string) string {
+	return time.Date(d.Year, d.Month, d.Day, 0, 0, 0, 0, time.UTC).Format(layout)
 }

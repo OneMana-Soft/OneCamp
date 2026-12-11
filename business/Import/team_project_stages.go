@@ -3,6 +3,7 @@ package business
 import (
 	"context"
 	"fmt"
+	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	"strings"
 
 	importProvider "github.com/akashc777/OneCamp/business/Import/provider"
@@ -150,24 +151,84 @@ func resolveOneTeam(ctx context.Context, job *importModels.Job,
 // re-running the import picks them up.
 func addTeamMembers(ctx context.Context, job *importModels.Job, teamUUID uuid.UUID, st *importProvider.SourceTeam) {
 	in, err := joiners(ctx, job, importModels.EntityTeam, st.SourceID, st.MemberIds, st.AdminIds)
-	if err != nil {
-		helpers.LogWarnWithContext(ctx,
-			"Import.addTeamMembers lookup failed team=%s err=%+v", teamUUID, err)
+	addJoiners(ctx, job, teamJoins, teamUUID, st.SourceID, in, err)
+}
+
+// joinerAdds is how an import makes someone a member, and an admin, of a team
+// or a project it made (entity): that business's own adds.
+type joinerAdds struct {
+	entity        string
+	add, addAdmin func(ctx context.Context, id uuid.UUID, dgraphUid, userUUID string) error
+}
+
+var (
+	teamJoins = joinerAdds{entity: importModels.EntityTeam, add: teamBusiness.AddMemberToTeam, addAdmin: func(ctx context.Context, id uuid.UUID, dgraphUid, userUUID string) error {
+		return teamBusiness.AddAdminMemberToTeam(ctx, id, &dgraphStruct.DgraphUser{Uid: dgraphUid, Uuid: userUUID})
+	}}
+	projectJoins = joinerAdds{entity: importModels.EntityProject, add: projectBusiness.AddMemberToProject, addAdmin: projectBusiness.AddAdminMemberToProject}
+	// dgraphUidOf is the graph user an import adds; noteImport writes lines
+	// to its report. Tests stand in for both.
+	dgraphUidOf = dgraphUidForUser
+	noteImport  = importModels.LogImportErrors
+)
+
+// addJoiners makes who joins a team or a project the import made (in, from
+// joiners, or the lookup's error) its members, and its admins as the source
+// has them. An add that fails doesn't stop the import: the team or project is
+// made and mapped, and a re-run skips it, so failing the stage would add no
+// one. The import's report says who wasn't added instead, in one error line,
+// for an admin to add them by hand; and if who came across couldn't be read,
+// that none were.
+func addJoiners(ctx context.Context, job *importModels.Job, adds joinerAdds, id uuid.UUID, sourceID string, in []sourceMember, lookupErr error) {
+	what := "team"
+	if adds.entity == importModels.EntityProject {
+		what = "project"
+	}
+	note := func(msg string) {
+		noteImport(ctx, job.Id, []importModels.ImportError{{EntityType: adds.entity, SourceID: sourceID,
+			Severity: importModels.SeverityError, Code: "MEMBER_ADD_FAILED", Message: msg}})
+	}
+	if lookupErr != nil {
+		helpers.LogWarnWithContext(ctx, "Import.addJoiners lookup failed %s=%s err=%+v", what, id, lookupErr)
+		note(fmt.Sprintf("Couldn't read who of this %s's members came across, so none were added to it: add them by hand.", what))
 		return
 	}
+	var missed []string
 	for _, m := range in {
-		dgUid, err := dgraphUidForUser(ctx, m.id)
-		if err != nil || dgUid == "" {
-			continue
-		}
-		// Not principalBusiness.CanBeAssigned: an import copies who was on the
-		// team, as deactivating someone keeps their places, so a deactivated
-		// match keeps their history (their tasks keep them too).
-		_ = teamBusiness.AddMemberToTeam(ctx, teamUUID, dgUid, m.id.String())
-		if m.admin {
-			_ = teamBusiness.AddAdminMemberToTeam(ctx, teamUUID, dgUid, m.id.String())
+		if err := addJoiner(ctx, adds, id, m); err != nil {
+			helpers.LogWarnWithContext(ctx, "Import.addJoiners %s=%s user=%s err=%+v", what, id, m.id, err)
+			name := m.name
+			if name == "" {
+				name = m.id.String()
+			}
+			missed = append(missed, name)
 		}
 	}
+	if len(missed) > 0 {
+		note(fmt.Sprintf("Couldn't add %s to this %s: add them by hand.", strings.Join(missed, ", "), what))
+	}
+}
+
+// addJoiner adds one who joins (addJoiners), as a member and, when the source
+// makes them one, as an admin, and answers the first add that failed. Not
+// principalBusiness.CanBeAssigned: an import copies who was on the team or
+// project, as deactivating someone keeps their places, so a deactivated match
+// keeps their history (their tasks keep them too).
+func addJoiner(ctx context.Context, adds joinerAdds, id uuid.UUID, m sourceMember) error {
+	dgUid, err := dgraphUidOf(ctx, m.id)
+	if err == nil && dgUid == "" {
+		err = fmt.Errorf("no graph user for %s", m.id)
+	}
+	if err != nil {
+		return err
+	}
+	err = adds.add(ctx, id, dgUid, m.id.String())
+	if m.admin {
+		if adminErr := adds.addAdmin(ctx, id, dgUid, m.id.String()); err == nil {
+			err = adminErr
+		}
+	}
+	return err
 }
 
 // runProjectsStage walks every SourceProject and creates a OneCamp
@@ -319,20 +380,7 @@ func addProjectMembers(ctx context.Context, job *importModels.Job,
 	projectUUID uuid.UUID, sp *importProvider.SourceProject) {
 
 	in, err := joiners(ctx, job, importModels.EntityProject, sp.SourceID, sp.MemberIds, sp.AdminIds)
-	if err != nil {
-		return
-	}
-	for _, m := range in {
-		dgUid, err := dgraphUidForUser(ctx, m.id)
-		if err != nil || dgUid == "" {
-			continue
-		}
-		// Copied as the team's are: a deactivated match keeps their history.
-		_ = projectBusiness.AddMemberToProject(ctx, projectUUID, dgUid, m.id.String())
-		if m.admin {
-			_ = projectBusiness.AddAdminMemberToProject(ctx, projectUUID, dgUid, m.id.String())
-		}
-	}
+	addJoiners(ctx, job, projectJoins, projectUUID, sp.SourceID, in, err)
 }
 
 // teamNameFor builds a human-readable team name with a provider tag so

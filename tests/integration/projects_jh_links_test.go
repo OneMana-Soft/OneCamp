@@ -846,6 +846,49 @@ func TestJHWorkHierarchyAndTypedLinks(t *testing.T) {
 		}
 	})
 
+	// One outside the project who names one of its tasks at the dependency
+	// door, a sub-task too (on either end), gets what a task that doesn't
+	// exist gets, the same status and words, so nothing says the task is
+	// there, or what it is; and so does a commenter of the project, who sees
+	// its task but may not change it, naming as the one it waits on a task
+	// of a project they aren't in.
+	t.Run("one who can't see a task finds nothing at the dependency door", func(t *testing.T) {
+		defer jhOn(s, t)()
+		s.person("oz", false)
+		s.person("cy", true)
+		s.exec(`UPDATE project_roles SET role = 'commenter' WHERE project_id = $1 AND user_id = $2`, s.project, s.people["cy"])
+		// A second project, only Ana's, with one task.
+		side, elsewhere, live := uuid.NewString(), uuid.NewString(), "0001-01-01T00:00:00Z"
+		s.exec(`INSERT INTO projects (id, project_name, team_id, created_by) SELECT $1, 'Side', team_id, $3 FROM projects WHERE id = $2`, side, s.project, s.people["ana"])
+		s.dg.Mutate(t, []map[string]any{
+			{"uid": "_:q", "dgraph.type": "Project", "project_uuid": side, "project_name": "Side", "project_deleted_at": live,
+				"project_members": []map[string]any{{"uid": s.uids["ana"]}}, "project_admins": []map[string]any{{"uid": s.uids["ana"]}},
+				"project_created_by": map[string]any{"uid": s.uids["ana"]},
+				"project_tasks": []map[string]any{{"dgraph.type": "Task", "task_uuid": elsewhere, "task_name": "Side work", "task_status": "todo",
+					"task_deleted_at": live, "task_project": map[string]any{"uid": "_:q"}, "task_created_by": map[string]any{"uid": s.uids["ana"]}}}},
+			{"uid": s.uids["ana"], "user_projects": []map[string]any{{"uid": "_:q"}}},
+		})
+		s.exec(`INSERT INTO tasks (id, project_id, created_by) VALUES ($1, $2, $3)`, elsewhere, side, s.people["ana"])
+		add := func(who, task, blocker string) (int, string) {
+			return s.postAs(who, taskController.AddTaskDependency, map[string]string{"task_uuid": task, "blocked_by_uuid": blocker})
+		}
+		for _, c := range []struct{ who, name, task, blocker, noTask, noBlocker string }{
+			{"oz", "a task", s.tasks[7], s.tasks[5], uuid.NewString(), s.tasks[5]},
+			{"oz", "a sub-task", sub, s.tasks[5], uuid.NewString(), s.tasks[5]},
+			{"oz", "a sub-task to wait on", s.tasks[7], sub, s.tasks[7], uuid.NewString()},
+			{"cy", "another project's task to wait on", s.tasks[7], elsewhere, s.tasks[7], uuid.NewString()},
+		} {
+			code, out := add(c.who, c.task, c.blocker)
+			none, nothing := add(c.who, c.noTask, c.noBlocker)
+			if none != 404 {
+				t.Fatalf("%s that doesn't exist: %d %s, want 404", c.name, none, jhCompact(nothing))
+			}
+			if code != none || out != nothing {
+				t.Errorf("%s one can't see: %d %s; one that doesn't exist: %d %s", c.name, code, jhCompact(out), none, jhCompact(nothing))
+			}
+		}
+	})
+
 	// Piece 8: an epic is a container. Its progress (its tasks, and how many
 	// are closed) counts only the tasks the reader may see, on the list, the
 	// board and the timeline; and its own estimate and dates count in no plan

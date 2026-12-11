@@ -73,9 +73,97 @@ STACK_FILE := $(firstword $(wildcard sample-compose.yml compose.yml distribute-c
 COMPOSE = docker compose --env-file .env --project-name onecamp $(LOCAL_AI_PROFILE) $(WEB_PROFILE) $(ANTIVIRUS_PROFILE) $(TRANSCRIPTION_PROFILE) -f $(STACK_FILE)
 IMAGE   = go_service_onecamp_onemana:1.0
 
+# ─── Images pinned by digest alone ────────────────────────────────────────────
+# whisper-server, chainguard/minio and tinyproxy publish only a floating tag, so
+# the compose file pins each by digest, written ${WHISPER_IMAGE:-...@sha256:...}.
+# Their publishers prune the manifests a new tag replaces, so a pin can stop
+# pulling overnight on every server without a copy: stt_up failed that way twice
+# (V-1382, V-1637). `$(call pinned,VARIABLE ...)` goes in front of a compose
+# command that pulls or starts one of them:
+#   - cached, or the pin still pulls: nothing changes and nothing is said;
+#   - the registry says "manifest unknown": it pulls the tag listed below, says
+#     so in one line naming both, and runs the command with the variable set to
+#     that tag (for that command only: nothing is written to .env, so the next
+#     release's pin is used as soon as it is published);
+#   - any other failure (network, TLS, login, disk): docker's reason, and the
+#     command does not run. A network fault is not a pruned image;
+#   - the variable already set, in the environment or .env: the operator's
+#     choice, used as it is, with nothing pulled here.
+#   - a stack file without that line (an older compose.yml): runs as before.
+# The same steps as the repository's scripts/pull-pinned.sh, which the archive
+# does not carry. helpers/shippedPullPinned_test.go keeps this list equal to
+# scripts/floating-only-images.txt and runs stt_up from the archive's layout.
+define FLOATING_ONLY_IMAGES
+hwdsl2/whisper-server latest
+cgr.dev/chainguard/minio latest
+vimagick/tinyproxy latest
+endef
+export FLOATING_ONLY_IMAGES
+
+# usage: sh -c "$PULL_PINNED_SH" pull-pinned <compose file> <VARIABLE> <command> [args...]
+# POSIX sh; every $ is doubled for make.
+define PULL_PINNED_SH
+set -u
+if [ $$# -lt 3 ]; then echo "usage: pull-pinned <compose file> <VARIABLE> <command> [args...]" >&2; exit 2; fi
+compose=$$1; var=$$2; shift 2
+case "$$var" in ""|[0-9]*|*[!A-Za-z0-9_]*) echo "pull-pinned: \"$$var\" is not a variable name" >&2; exit 2;; esac
+envval() {
+	[ -r "$$1" ] || return 0
+	awk -v k="$$var" '
+		{ sub(/^[ \t]+/, ""); sub(/^export[ \t]+/, "") }
+		index($$0, k) == 1 && substr($$0, length(k) + 1) ~ /^[ \t]*=/ {
+			v = substr($$0, length(k) + 1); sub(/^[ \t]*=[ \t]*/, "", v)
+			q = substr(v, 1, 1)
+			if (q == "\"" || q == "\047") { v = substr(v, 2); e = index(v, q); if (e) v = substr(v, 1, e - 1) }
+			else { sub(/[ \t]+#.*$$/, "", v); sub(/[ \t\r]+$$/, "", v) }
+			last = v; seen = 1
+		}
+		END { if (seen) print "=" last }' "$$1"
+}
+eval "isset=\$${$$var+set} chosen=\$${$$var-}"
+if [ -z "$$isset" ]; then
+	chosen=""; named=""; prev=""
+	for a in "$$@"; do
+		f=""
+		case "$$prev" in --env-file) f=$$a;; esac
+		case "$$a" in --env-file=*) f=$${a#--env-file=};; esac
+		prev=$$a
+		[ -n "$$f" ] || continue
+		named=1; out=$$(envval "$$f"); [ -z "$$out" ] || chosen=$${out#=}
+	done
+	if [ -z "$$named" ]; then out=$$(envval "$$(dirname "$$compose")/.env"); [ -z "$$out" ] || chosen=$${out#=}; fi
+fi
+if [ -n "$$chosen" ]; then exec "$$@"; fi
+pin=$$(sed -n "s/.*\$${$$var:-\([^}]*\)}.*/\1/p" "$$compose" | head -n 1)
+# No such line (an older or hand-made compose file), or a tag: nothing to fall back from.
+case "$$pin" in *@sha256:*) ;; *) exec "$$@";; esac
+if docker image inspect "$$pin" >/dev/null 2>&1; then exec "$$@"; fi
+if err=$$(docker pull "$$pin" 2>&1 >/dev/null); then exec "$$@"; fi
+repo=$${pin%@*}; digest=$${pin#*@}
+case "$$err" in *"manifest unknown"*|*"$$digest"*"not found"*) ;; *) printf '%s\n' "$$err" >&2; exit 1;; esac
+tag=$$(printf '%s\n' "$${FLOATING_ONLY_IMAGES-}" | awk -v r="$$repo" '{ sub(/#.*/, "") } NF == 2 && $$1 == r { print $$2; exit }')
+if [ -z "$$tag" ]; then printf '%s\n' "$$err" >&2; exit 1; fi
+if ! err2=$$(docker pull "$$repo:$$tag" 2>&1 >/dev/null); then
+	printf '%s\n' "$$err" >&2
+	printf 'The pinned image %s is no longer published, and %s could not be pulled either: %s\n' "$$pin" "$$repo:$$tag" "$$err2" >&2
+	exit 1
+fi
+printf 'The pinned image %s is no longer published; using %s instead (set %s to choose another).\n' "$$pin" "$$repo:$$tag" "$$var" >&2
+eval "$$var=\$$repo:\$$tag; export $$var"
+exec "$$@"
+endef
+export PULL_PINNED_SH
+
+# pinned runs what follows it through PULL_PINNED_SH once per variable, reading
+# each pin from the stack file. PINNED_IMAGES are the variables of the images
+# $(COMPOSE) starts: MinIO always (go-service needs it, so compose starts and
+# recreates it for go-service too), Whisper while transcription is on.
+pinned = $(foreach v,$(1),sh -c "$$PULL_PINNED_SH" pull-pinned $(STACK_FILE) $(v))
+PINNED_IMAGES = MINIO_IMAGE $(if $(TRANSCRIPTION_PROFILE),WHISPER_IMAGE)
+
 .PHONY: install_run auto-domain-https coding-up coding-smoke coding-down help setup update-admin-email update-server-ip replace-domain \
         create-traefik-password update-traefik-email update-allowed-domains \
-        create-swap configure-livekit create_postgres_db migrate_up migrate_status \
+        create-swap configure-livekit create_postgres_db migrate_up migrate_status check_indexes psql \
         build_restart_all build_restart_service archive-dates console-tunnel doctor verify logs \
         set-flat-domains secrets rotate-livekit-key install mount-dirs wait-ready redis-keep-sign-ins api-ready \
         reset-link reset-password clear-2fa change-email update \
@@ -116,6 +204,8 @@ help:
 	@echo "  make doctor                 check .env for unset placeholders"
 	@echo "  make rotate-livekit-key     give LiveKit a new API secret (calls in progress end)"
 	@echo "  make migrate_status         what the database believes is applied"
+	@echo "  make check_indexes          any index a migration left unusable, and its repair"
+	@echo "  make psql [SQL='...']       psql on the app database (runs SQL when given)"
 	@echo "  make console-tunnel         reach the admin consoles safely"
 	@echo "  make verify                 check a finished install is actually working"
 	@echo "  make logs SERVICE=go-service  a service's recent log (web, traefik, ...; LINES=500 for more)"
@@ -313,7 +403,7 @@ endef
 # install_run is `install` with the domain and password decided. Not meant to be
 # run directly.
 install_run:
-	@if [ ! -f .env ]; then cp ./.sample.env ./.env && echo "  created .env from the template"; fi
+	@if [ ! -f .env ]; then ( umask 077; cp ./.sample.env ./.env ) && echo "  created .env from the template"; fi
 	@if [ ! -f compose.yml ]; then cp ./sample-compose.yml ./compose.yml && echo "  created compose.yml"; fi
 	@$(MAKE) -f $(SELF) --no-print-directory secrets
 	@$(MAKE) -f $(SELF) --no-print-directory update-admin-email EMAIL=$(EMAIL)
@@ -559,18 +649,61 @@ configure-livekit:
 
 # ─── Configuration steps ──────────────────────────────────────────────────────
 #
-# set_env is the one place that edits .env. Doing it in a single function rather
+# ENV_WRITER is the one writer of .env. Every target that sets, fills, clears
+# or puts back a .env line goes through it: set_env and set_env_sh below call
+# it, and helpers/envWriterGuard_test.go fails on a shipped line that writes
+# .env any other way. It defines two shell functions for the recipe line it
+# starts:
+#
+#   env_rewrite PROG [A [B]]  runs the awk program PROG over .env, fields split
+#       at "=", and puts its output in .env's place. A and B reach the program
+#       as ENVIRON["ENVW_A"] and ENVIRON["ENVW_B"]: never on a command line, so
+#       a secret is not in ps, and a |, & or \ in a value is just a character.
+#       It returns 1 (having said why) when it could not.
+#   env_set KEY VALUE  sets KEY to VALUE: every KEY= line becomes KEY=VALUE, or
+#       the line is added at the end when there is none. A VALUE holding a
+#       newline is refused. On a failure it stops the recipe.
+#
+# Where .env is a symlink (kept in a secrets directory or a mounted volume), the
+# file it points at is the one written, so the link stays and that file does
+# not go stale. The new file is made beside it, takes its mode, owner and
+# group, and replaces it in one rename; awk ends every line it prints, so a
+# line added after a last line with no final newline stays a line of its own.
+# When any step fails, .env is left as it was. Before 25 Nov 2026 each target
+# wrote .env itself, through a temp file from mktemp (mode 0600) moved over
+# .env, and sed took the value into its s|..|..| (V-1558, V-1559).
+#
+# What others may do is never kept: .env holds every generated secret, and a
+# .env made with cp under the usual umask 022 is 0644 (install_run makes it
+# under umask 077 for that reason). Only root or the file's owner can give the
+# new file .env's owner; anyone else in .env's group (a second operator) sets
+# the group alone, so the group keeps its read. Where even that is refused, the
+# new file gives no group anything: it never lets in a group the old file
+# didn't name.
+ENV_WRITER = env_rewrite() { \
+	if [ ! -f .env ]; then echo "ERROR: .env not found. Run: cp ./.sample.env ./.env" >&2; return 1; fi; \
+	envw_file=$$(readlink -f .env) && envw_tmp=$$(mktemp "$$envw_file.writing.XXXXXX") \
+		|| { echo "ERROR: could not write beside $${envw_file:-.env}; .env was not changed." >&2; return 1; }; \
+	if ENVW_A="$${2-}" ENVW_B="$${3-}" awk -F= "$$1" "$$envw_file" > "$$envw_tmp" \
+		&& chmod --reference="$$envw_file" "$$envw_tmp" \
+		&& chmod o-rwx "$$envw_tmp" \
+		&& { chown --reference="$$envw_file" "$$envw_tmp" 2>/dev/null \
+			|| chgrp --reference="$$envw_file" "$$envw_tmp" 2>/dev/null || chmod g-rwx "$$envw_tmp"; } \
+		&& mv -f "$$envw_tmp" "$$envw_file"; then return 0; fi; \
+	rm -f "$$envw_tmp"; echo "ERROR: could not write .env; it was not changed." >&2; return 1; \
+}; \
+env_set() { \
+	env_rewrite 'BEGIN { k = ENVIRON["ENVW_A"] "="; v = ENVIRON["ENVW_B"]; n = length(k); if (index(v, "\n")) exit 2 } substr($$0, 1, n) == k { print k v; s = 1; next } { print } END { if (!s) print k v }' "$$1" "$$2" || exit 1; \
+};
+
+# set_env is how a step sets one .env line. Doing it in a single function rather
 # than seven inline seds is what makes the steps consistent: each one appends the
 # key if it is absent and replaces it if it is present, so re-running is safe and
 # a key can never end up declared twice — which in a .env means the LAST one wins
-# and the operator's earlier edit silently does nothing.
+# and the operator's earlier edit silently does nothing. The value is written as
+# given (a quote in it included).
 define set_env
-	@if [ ! -f .env ]; then echo "ERROR: .env not found. Run: cp ./.sample.env ./.env"; exit 1; fi
-	@if grep -qE '^$(1)=' .env; then \
-		tmp=$$(mktemp) && sed 's|^$(1)=.*|$(1)=$(2)|' .env > "$$tmp" && mv "$$tmp" .env; \
-	else \
-		printf '%s=%s\n' '$(1)' '$(2)' >> .env; \
-	fi
+	@$(ENV_WRITER) env_set '$(1)' '$(subst ','\'',$(2))'
 	@echo "  set $(1)"
 endef
 
@@ -664,11 +797,7 @@ logs:
 update-server-ip:
 	@ip=$$(curl -fsS --max-time 10 https://api.ipify.org || curl -fsS --max-time 10 https://ifconfig.me); \
 	if [ -z "$$ip" ]; then echo "ERROR: could not detect the public IP. Set SERVER_IP in .env by hand."; exit 1; fi; \
-	if grep -qE '^SERVER_IP=' .env; then \
-		tmp=$$(mktemp) && sed "s|^SERVER_IP=.*|SERVER_IP=$$ip|" .env > "$$tmp" && mv "$$tmp" .env; \
-	else \
-		printf 'SERVER_IP=%s\n' "$$ip" >> .env; \
-	fi; \
+	$(ENV_WRITER) env_set SERVER_IP "$$ip"; \
 	echo "  set SERVER_IP=$$ip"
 
 # replace-domain rewrites every *_DOMAIN value onto the customer's domain,
@@ -822,12 +951,7 @@ endif
 	@PW="$$PWIN"; \
 	$(bcrypt_hash); \
 	esc=$$(printf '%s' "$$hash" | sed 's/\$$/$$$$/g'); \
-	tmp=$$(mktemp); \
-	if grep -qE '^TRAEFIK_HASHED_PASSWORD=' .env; then \
-		awk -v h="$$esc" 'BEGIN{FS=OFS="="} /^TRAEFIK_HASHED_PASSWORD=/{print "TRAEFIK_HASHED_PASSWORD=" h; next} {print}' .env > "$$tmp" && mv "$$tmp" .env; \
-	else \
-		printf 'TRAEFIK_HASHED_PASSWORD=%s\n' "$$esc" >> .env; \
-	fi; \
+	$(ENV_WRITER) env_set TRAEFIK_HASHED_PASSWORD "$$esc"; \
 	echo "  set TRAEFIK_HASHED_PASSWORD (bcrypt hash of the password you gave)"
 
 update-traefik-email:
@@ -906,6 +1030,10 @@ create-swap:
 # turns it off cleanly until real credentials are entered in the admin panel.
 # doctor still fails on anything left, so a placeholder cannot reach production
 # just because this target does not know how to fill it.
+# ENV_FILL_TOKEN_AWK puts ENVW_B wherever the text ENVW_A appears in .env (the
+# same token can stand in several lines, e.g. a password and a URL holding it).
+ENV_FILL_TOKEN_AWK = BEGIN { a = ENVIRON["ENVW_A"]; b = ENVIRON["ENVW_B"]; n = length(a) } { s = $$0; o = ""; while (n && (i = index(s, a))) { o = o substr(s, 1, i - 1) b; s = substr(s, i + n) } print o s }
+
 secrets:
 	@if [ ! -f .env ]; then echo "ERROR: .env not found. Run: cp ./.sample.env ./.env"; exit 1; fi
 	@gen() { openssl rand -base64 64 | tr -dc 'A-Za-z0-9' | head -c "$$1"; }; \
@@ -916,7 +1044,7 @@ secrets:
 	           __CHANGE_ME_RANDOM_64_CHARS__ __CHANGE_ME_RANDOM_40_CHARS__; do \
 	  if grep -q "$$tok" .env; then \
 	    val=$$(gen 40); \
-	    tmp=$$(mktemp) && sed "s|$$tok|$$val|g" .env > "$$tmp" && mv "$$tmp" .env; \
+	    $(ENV_WRITER) env_rewrite '$(ENV_FILL_TOKEN_AWK)' "$$tok" "$$val" || exit 1; \
 	    echo "  generated $$tok"; changed=$$((changed+1)); \
 	  fi; \
 	done; \
@@ -924,7 +1052,7 @@ secrets:
 	          IMPORT_TOKEN_KEK AI_CONFIG_KEK TOTP_KEK; do \
 	  if grep -qE "^$$var=__[A-Za-z0-9_-]+__$$" .env; then \
 	    val=$$(gen 64); \
-	    tmp=$$(mktemp) && awk -v k="$$var" -v v="$$val" -F= 'BEGIN{OFS="="} $$1==k{print k, v; next} {print}' .env > "$$tmp" && mv "$$tmp" .env; \
+	    $(ENV_WRITER) env_set "$$var" "$$val"; \
 	    echo "  generated $$var"; changed=$$((changed+1)); \
 	  fi; \
 	done; \
@@ -933,7 +1061,7 @@ secrets:
 	: "and leaves an existing one alone, so an install that has dfasd keeps it."; \
 	if grep -qE "^MINIO_ACCESS_KEY_ID=__[A-Za-z0-9_-]+__$$" .env; then \
 	  val=$$(gen 20); \
-	  tmp=$$(mktemp) && awk -v k=MINIO_ACCESS_KEY_ID -v v="$$val" -F= 'BEGIN{OFS="="} $$1==k{print k, v; next} {print}' .env > "$$tmp" && mv "$$tmp" .env; \
+	  $(ENV_WRITER) env_set MINIO_ACCESS_KEY_ID "$$val"; \
 	  echo "  generated MINIO_ACCESS_KEY_ID"; changed=$$((changed+1)); \
 	fi; \
 	: "A REDIS PASSWORD THAT IS EMPTY IS GENERATED. Redis took no password at all"; \
@@ -943,7 +1071,7 @@ secrets:
 	: "and every client read it from .env at the next start, together."; \
 	if grep -qE "^REDIS_PASSWORD=$$" .env; then \
 	  val=$$(gen 40); \
-	  tmp=$$(mktemp) && awk -v k=REDIS_PASSWORD -v v="$$val" -F= 'BEGIN{OFS="="} $$1==k{print k, v; next} {print}' .env > "$$tmp" && mv "$$tmp" .env; \
+	  $(ENV_WRITER) env_set REDIS_PASSWORD "$$val"; \
 	  echo "  generated REDIS_PASSWORD (it was empty)"; changed=$$((changed+1)); \
 	fi; \
 	: "LIVEKIT_API_KEY IS THE NAME:SECRET PAIR LiveKit reads as LIVEKIT_KEYS, the"; \
@@ -957,20 +1085,20 @@ secrets:
 	lk_key=$$(grep -E '^LIVEKIT_API_KEY=' .env | cut -d= -f2-); \
 	case "$$lk_key" in *": "*) ;; *) \
 	  if [ -n "$$lk_name" ] && [ -n "$$lk_pass" ]; then \
-	    tmp=$$(mktemp) && awk -v k=LIVEKIT_API_KEY -v v="$$lk_name: $$lk_pass" -F= 'BEGIN{OFS="="} $$1==k{print k, v; next} {print}' .env > "$$tmp" && mv "$$tmp" .env; \
+	    $(ENV_WRITER) env_set LIVEKIT_API_KEY "$$lk_name: $$lk_pass"; \
 	    echo "  set LIVEKIT_API_KEY from LIVEKIT_API_KEY_NAME and LIVEKIT_API_PASS"; changed=$$((changed+1)); \
 	  fi;; \
 	esac; \
 	for var in RESEND_API_KEY; do \
 	  if grep -qE "^$$var=__[A-Za-z0-9_-]+__$$" .env; then \
-	    tmp=$$(mktemp) && awk -v k="$$var" -F= 'BEGIN{OFS="="} $$1==k{print k, ""; next} {print}' .env > "$$tmp" && mv "$$tmp" .env; \
+	    $(ENV_WRITER) env_set "$$var" ""; \
 	    echo "  cleared $$var (add a real key in the admin panel to enable email)"; changed=$$((changed+1)); \
 	  fi; \
 	done; \
 	for pair in GOOGLE_CLIENT_ID:GOOGLE_CLIENT_SECRET GITHUB_CLIENT_ID:GITHUB_CLIENT_SECRET; do \
 	  id=$${pair%%:*}; sec=$${pair##*:}; \
 	  if grep -qE "^$$sec=__[A-Za-z0-9_-]+__$$" .env; then \
-	    tmp=$$(mktemp) && awk -v a="$$id" -v b="$$sec" -F= 'BEGIN{OFS="="} $$1==a||$$1==b{print $$1, ""; next} {print}' .env > "$$tmp" && mv "$$tmp" .env; \
+	    $(ENV_WRITER) env_rewrite '$$1 == ENVIRON["ENVW_A"] || $$1 == ENVIRON["ENVW_B"] { print $$1 "="; next } { print }' "$$id" "$$sec" || exit 1; \
 	    echo "  cleared $$id and $$sec (set your own in the admin panel to offer this sign-in)"; changed=$$((changed+1)); \
 	  fi; \
 	done; \
@@ -984,9 +1112,10 @@ secrets:
 ROTATE_SUBMAKE := $(MAKE) -f $(SELF) --no-print-directory
 
 # ROTATE_LIVEKIT_AWK writes .env with the new secret in both lines, and adds
-# a line that is missing. The secret and the name come from awk's
-# environment (LK_NEW, LK_NAME), never from its command line.
-ROTATE_LIVEKIT_AWK = BEGIN { OFS = "=" } $$1 == "LIVEKIT_API_PASS" { print "LIVEKIT_API_PASS", ENVIRON["LK_NEW"]; p = 1; next } $$1 == "LIVEKIT_API_KEY" { print "LIVEKIT_API_KEY", ENVIRON["LK_NAME"] ": " ENVIRON["LK_NEW"]; k = 1; next } { print } END { if (!p) print "LIVEKIT_API_PASS=" ENVIRON["LK_NEW"]; if (!k) print "LIVEKIT_API_KEY=" ENVIRON["LK_NAME"] ": " ENVIRON["LK_NEW"] }
+# a line that is missing. ENV_WRITER's env_rewrite runs it: the name and the
+# secret come from awk's environment (ENVW_A, ENVW_B), never from its command
+# line.
+ROTATE_LIVEKIT_AWK = BEGIN { OFS = "=" } $$1 == "LIVEKIT_API_PASS" { print "LIVEKIT_API_PASS", ENVIRON["ENVW_B"]; p = 1; next } $$1 == "LIVEKIT_API_KEY" { print "LIVEKIT_API_KEY", ENVIRON["ENVW_A"] ": " ENVIRON["ENVW_B"]; k = 1; next } { print } END { if (!p) print "LIVEKIT_API_PASS=" ENVIRON["ENVW_B"]; if (!k) print "LIVEKIT_API_KEY=" ENVIRON["ENVW_A"] ": " ENVIRON["ENVW_B"] }
 
 # rotate-livekit-key gives LiveKit a new API secret, for when the old one was
 # seen: before 16 Oct 2026 every install and update printed it in a warning on
@@ -1037,11 +1166,8 @@ rotate-livekit-key:
 	echo "  .env backed up to $$backup (mode 600)"; \
 	new=$$(openssl rand -base64 64 | tr -dc 'A-Za-z0-9' | head -c 64); \
 	if [ $${#new} -ne 64 ]; then echo "ERROR: could not make a new secret (openssl); nothing was changed."; exit 1; fi; \
-	tmp=$$(mktemp .env.rotate.XXXXXX) || { echo "ERROR: could not write beside .env; nothing was changed."; exit 1; }; \
-	if ! LK_NAME="$$name" LK_NEW="$$new" awk -F= '$(ROTATE_LIVEKIT_AWK)' .env > "$$tmp" \
-		|| ! chmod --reference=.env "$$tmp" || ! { chown --reference=.env "$$tmp" 2>/dev/null || true; } \
-		|| ! mv -f "$$tmp" .env; then \
-		rm -f "$$tmp"; echo "ERROR: could not write .env; it is as it was."; exit 1; fi; \
+	$(ENV_WRITER) if ! env_rewrite '$(ROTATE_LIVEKIT_AWK)' "$$name" "$$new"; then \
+		echo "ERROR: could not write .env; it is as it was."; exit 1; fi; \
 	new=""; \
 	echo "  recreating$$svcs"; \
 	ok=1; \
@@ -1054,9 +1180,7 @@ rotate-livekit-key:
 	fi; \
 	if [ $$ok = 1 ]; then echo "LiveKit key changed; calls in progress will end"; exit 0; fi; \
 	echo "  the services didn't come back with the new key; putting .env back"; \
-	tmp=$$(mktemp .env.rotate.XXXXXX) && cat "$$backup" > "$$tmp" && chmod --reference=.env "$$tmp" \
-		&& { chown --reference=.env "$$tmp" 2>/dev/null || true; } && mv -f "$$tmp" .env || { \
-		rm -f "$$tmp"; \
+	$(ENV_WRITER) env_rewrite 'BEGIN { while ((r = (getline l < ENVIRON["ENVW_A"])) > 0) print l; exit (r < 0) }' "$$backup" || { \
 		echo "ERROR: .env could not be put back. Copy the backup over it (cp $$backup .env), then run: make build_restart_all"; exit 1; }; \
 	$(COMPOSE) up -d --force-recreate --no-deps $$svcs > /dev/null 2>&1; \
 	$(ROTATE_SUBMAKE) wait-ready; \
@@ -1719,7 +1843,7 @@ restore:
 	: "four days. A running server that complains about its schema tells you what"; \
 	: "is wrong; a stopped one tells you nothing."; \
 	$(MAKE) -f $(SELF) --no-print-directory migrate_up || echo "    FAIL  migrations did not run; starting anyway so the failure is visible in the logs"; \
-	$(COMPOSE) up -d > /dev/null; \
+	$(call pinned,$(PINNED_IMAGES)) $(COMPOSE) up -d > /dev/null; \
 	$(COMPOSE) restart > /dev/null; \
 	$(MAKE) -f $(SELF) --no-print-directory wait-ready; \
 	$(MAKE) -f $(SELF) --no-print-directory verify || true; \
@@ -1843,7 +1967,7 @@ app-stop:
 	@echo "  app stopped: nothing is written until make app-start"
 
 app-start:
-	@$(COMPOSE) start go-service collaboration-service 2>/dev/null || $(COMPOSE) up -d go-service collaboration-service
+	@$(COMPOSE) start go-service collaboration-service 2>/dev/null || $(call pinned,MINIO_IMAGE) $(COMPOSE) up -d go-service collaboration-service
 	@if $(COMPOSE) ps -a --format '{{.Service}}' 2>/dev/null | grep -qx go-worker; then $(COMPOSE) start go-worker; fi
 	@echo "  app started"
 
@@ -1898,9 +2022,10 @@ tune:
 		echo "        On a server with 8 GB or more, re-run make tune to turn it on."; \
 	fi
 
-# set_env_sh is set_env for use inside a shell recipe line (no leading @).
+# set_env_sh is set_env for use inside a shell recipe line (no leading @); the
+# value may name shell variables ($$v), which the shell expands once.
 define set_env_sh
-if grep -qE '^$(1)=' .env; then tmp=$$(mktemp) && sed "s|^$(1)=.*|$(1)=$(2)|" .env > "$$tmp" && mv "$$tmp" .env; else printf '%s=%s\n' '$(1)' "$(2)" >> .env; fi
+$(ENV_WRITER) env_set '$(1)' "$(2)"
 endef
 
 # ─── Extra storage ────────────────────────────────────────────────────────────
@@ -2006,7 +2131,7 @@ storage-detach:
 	$(call set_env_sh,MINIO_ACCESS_KEY_ID,$$LOCAL_MINIO_ACCESS_KEY_ID); \
 	$(call set_env_sh,MINIO_SECRET_ACCESS_KEY,$$LOCAL_MINIO_SECRET_ACCESS_KEY); \
 	$(call set_env_sh,USER_UPLOAD_BUCKET_NAME,$$LOCAL_USER_UPLOAD_BUCKET_NAME); \
-	tmp=$$(mktemp) && grep -vE '^(STORAGE_ATTACHED_BUCKET|LOCAL_MINIO_HOST|LOCAL_MINIO_SSL|LOCAL_MINIO_ACCESS_KEY_ID|LOCAL_MINIO_SECRET_ACCESS_KEY|LOCAL_USER_UPLOAD_BUCKET_NAME)=' .env > "$$tmp" && mv "$$tmp" .env; \
+	$(ENV_WRITER) env_rewrite '!/^(STORAGE_ATTACHED_BUCKET|LOCAL_MINIO_HOST|LOCAL_MINIO_SSL|LOCAL_MINIO_ACCESS_KEY_ID|LOCAL_MINIO_SECRET_ACCESS_KEY|LOCAL_USER_UPLOAD_BUCKET_NAME)=/' || exit 1; \
 	echo "  storage: switching the workspace back to this machine"; \
 	$(COMPOSE) up -d --force-recreate --no-deps go-service >/dev/null; \
 	if $(COMPOSE) ps --status running go-worker 2>/dev/null | grep -q go-worker; then $(COMPOSE) up -d --force-recreate --no-deps go-worker >/dev/null; fi; \
@@ -2171,6 +2296,31 @@ migrate_up:
 	docker run --rm -e DATABASE_URL -v "$$(pwd)/migrations":/app/migrations:ro -w /app \
 		--network "$$net" \
 		rust:1.99.1-alpine3.24 sh -c "cargo install sqlx-cli --version =0.9.0 --locked --no-default-features --features postgres --quiet && sqlx migrate run"
+	@$(MAKE) -f $(SELF) --no-print-directory check_indexes
+
+# check_indexes stops an install or update on an INVALID index: an index migration
+# (CREATE INDEX CONCURRENTLY) that stopped half way, which a rerun then skips and
+# records as applied, leaving an index no query uses (V-1359). It names the index,
+# the migration that builds it and the repair to run: a `make psql SQL='...'` line,
+# run as printed; then run it again. migrate_up ends in it.
+check_indexes:
+	@PSQL="$(call app_psql,-T)" REPAIR_IN="make psql" RECHECK="make check_indexes" \
+		sh other-services/postgres/invalid_indexes.sh migrations
+
+# app_psql is psql in the postgres container as the app's database user, on the
+# app database, as q() runs it: no URL, no password, nothing mounted, and never
+# echoed. $(1) is exec's terminal flag (-T for none). check_indexes reads through
+# it and make psql is the operator's way in (helpers/migrateUpSecretsGuard_test.go
+# records both command lines).
+app_psql = $(COMPOSE) exec $(1) postgres psql -U $(DB_USER) -d $(DB_NAME)
+
+# psql opens psql on the app database (\q leaves). With SQL set it runs that one
+# statement and exits with psql's code, as the repair line check_indexes prints:
+#   make psql SQL='REINDEX INDEX CONCURRENTLY public.<index>;'
+# Input from a file or a pipe (make psql < fix.sql) gets no terminal, as it needs none.
+psql:
+	@if [ -n "$$SQL" ]; then $(call app_psql,-T) -X -v ON_ERROR_STOP=1 -c "$$SQL"; \
+	else $(call app_psql,$$([ -t 0 ] || echo -T)); fi
 
 # migrate_status reports what the DATABASE believes, against the migrations in
 # this install, so a schema mismatch is diagnosable without reading application
@@ -2410,7 +2560,7 @@ build_restart_all:
 	@: "part way through one ended a first install on a test server; Docker keeps"
 	@: "what it had, so the next try carries on from there."
 	@if $(COMPOSE) pull --help 2>/dev/null | grep -q -- '--policy'; then \
-		try=1; until $(COMPOSE) pull --ignore-buildable --policy missing; do \
+		try=1; until $(call pinned,$(PINNED_IMAGES)) $(COMPOSE) pull --ignore-buildable --policy missing; do \
 			if [ $$try -ge 3 ]; then \
 				echo "  ERROR: an image could not be fetched (above). Nothing was stopped:"; \
 				echo "  whatever was running is still running, as it was."; exit 1; \
@@ -2420,7 +2570,7 @@ build_restart_all:
 	fi
 	$(COMPOSE) down
 	@$(MAKE) -f $(SELF) --no-print-directory redis-keep-sign-ins
-	$(COMPOSE) up -d
+	$(call pinned,$(PINNED_IMAGES)) $(COMPOSE) up -d
 	@: "compose.yml IS KEPT IN STEP with what was just started. A bare docker"
 	@: "compose here reads it (the compose file's comments say to run one for the"
 	@: "workers and the sandbox), and install copied it once, so after an update"
@@ -2538,7 +2688,10 @@ update_apply:
 	@echo "▶ 1/4  backing up before anything changes"
 	@$(MAKE) -f $(SELF) --no-print-directory backup
 	@echo "▶ 2/4  applying migrations, while the current version is still running"
-	@$(MAKE) -f $(SELF) --no-print-directory migrate_up
+	@: "A stop here (sqlx, or the index check migrate_up ends in) has the backup"
+	@: "taken and the schema migrated with the old version still running: only a"
+	@: "rerun of make update builds the new one (helpers/concurrentIndexGuard_test.go)."
+	@$(MAKE) -f $(SELF) --no-print-directory migrate_up || { echo "  The update stopped at 2/4: the new version is not running yet. Fix what is above, then run make update again: it checks again and finishes."; exit 1; }
 	@$(MAKE) -f $(SELF) --no-print-directory tune
 	@: "Fills any placeholder a newer release added and repairs the call key an"
 	@: "older installer wrote unusable; touches nothing already set."
@@ -2905,7 +3058,7 @@ stt_up:
 	$(call set_env,STT_LOCAL,1)
 	@$(MAKE) -f $(SELF) --no-print-directory configure-livekit
 	@$(MAKE) -f $(SELF) --no-print-directory archive-dates
-	@docker compose --env-file .env --project-name onecamp --profile transcription \
+	@$(call pinned,WHISPER_IMAGE) docker compose --env-file .env --project-name onecamp --profile transcription \
 		-f $(STACK_FILE) up -d --build whisper agent
 	@$(COMPOSE) up -d --force-recreate --no-deps livekit
 	@echo ""

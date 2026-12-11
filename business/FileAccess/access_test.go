@@ -47,6 +47,7 @@ func fake() sources {
 	}
 	return sources{
 		readsChannel: yesNo, writesChannel: yesNo, inProject: yesNo, readsBoard: yesNo, editsBoard: yesNo,
+		addsToProject: func(ctx context.Context, userUUID, id string) error { return yes(yesNo(ctx, userUUID, id)) },
 		inGroup: func(_ context.Context, userUUID, groupID string) (bool, bool, error) {
 			if groupID != started {
 				return false, false, nil
@@ -120,6 +121,9 @@ func TestAFileFollowsItsPlacesRule(t *testing.T) {
 		// read from the link's page, and only the link's route serves it, even
 		// to someone in the project.
 		{"a project link's picture, in a project I'm in", me, Place{Kind: postgresStruct.ATTACHMENT_SRC_PROJECT_LINK, ID: mine}, ErrRefused, ErrRefused},
+		// A custom emoji's picture (chat B25b): only POST /emoji stores one and
+		// only GET /emoji/{name}/picture serves it, by its name.
+		{"a custom emoji's picture, served only by its name", me, Place{Kind: postgresStruct.ATTACHMENT_SRC_EMOJI, ID: mine}, ErrRefused, ErrRefused},
 		{"a kind with no rule (an import's task)", me, Place{Kind: postgresStruct.ATTACHMENT_SRC_TASK, ID: mine}, ErrRefused, ErrRefused},
 		{"no kind", me, Place{ID: mine}, ErrRefused, ErrRefused},
 	}

@@ -328,8 +328,8 @@ func GetTaskReleases(w http.ResponseWriter, r *http.Request) {
 }
 
 // SetTaskReleases sets the releases a task is in, the whole set: whoever may
-// change the task (NeedEditTask, as its cycle), a release already out its
-// project's admins only. POST /task/release {task_uuid, release_ids}
+// change the task's planning (NeedSetPlan, as its cycle), a release already
+// out its project's admins only. POST /task/release {task_uuid, release_ids}
 func SetTaskReleases(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Task     string   `json:"task_uuid"`
@@ -338,7 +338,7 @@ func SetTaskReleases(w http.ResponseWriter, r *http.Request) {
 	if !httpx.ReadJSON(w, r, 16<<10, &in) {
 		return
 	}
-	_, task, ok := projectaccess.RequireTask(w, r, in.Task, workAccess.NeedEditTask)
+	_, task, ok := projectaccess.RequireTask(w, r, in.Task, workAccess.NeedSetPlan)
 	if !ok {
 		return
 	}

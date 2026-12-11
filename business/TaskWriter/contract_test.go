@@ -18,6 +18,7 @@ import (
 // calls is what the default asked of today's code.
 type calls struct {
 	checked []workAccess.Need
+	reads   int
 	made    []string
 	refuse  error
 }
@@ -28,8 +29,9 @@ func (c *calls) use(t *testing.T) {
 	t.Cleanup(func() {
 		taskFor, setStatus, setEstimate, deleteTask, restoreTask = oldFor, oldStatus, oldEstimate, oldDelete, oldRestore
 	})
-	taskFor = func(_ context.Context, _ uuid.UUID, _ *userModels.UserInfo, need workAccess.Need) (*dgraphStruct.DgraphTask, workAccess.Standing, error) {
-		c.checked = append(c.checked, need)
+	taskFor = func(_ context.Context, _ uuid.UUID, _ *userModels.UserInfo, needs ...workAccess.Need) (*dgraphStruct.DgraphTask, workAccess.Standing, error) {
+		c.reads++
+		c.checked = append(c.checked, needs...)
 		if c.refuse != nil {
 			return nil, workAccess.Standing{}, c.refuse
 		}
@@ -73,15 +75,18 @@ func TestApplyMakesTodaysChangesAfterTodaysCheck(t *testing.T) {
 	if err != nil || len(changes) != 4 {
 		t.Fatalf("%v %v", changes, err)
 	}
-	if len(c.checked) != 2 || c.checked[0] != workAccess.NeedDeleteTask || c.checked[1] != workAccess.NeedEditTask {
-		t.Errorf("checked %v: for the deletion, then for the changes", c.checked)
+	// Each op asks its own need, all on one read: the status its own, the
+	// estimate the planning group's (asana-14; unset, a change's people:
+	// TestApplyAsksEachOpsOwnNeed), the deletion and the restore a deletion.
+	if c.reads != 1 || len(c.checked) != 3 || c.checked[0] != workAccess.NeedSetStatus || c.checked[1] != workAccess.NeedSetPlan || c.checked[2] != workAccess.NeedDeleteTask {
+		t.Errorf("checked %v on %d reads: each op's own need, on one read", c.checked, c.reads)
 	}
 	if want := "status done,estimate,delete,restore"; strings.Join(c.made, ",") != want {
 		t.Errorf("made %q, want %q", strings.Join(c.made, ","), want)
 	}
 	c.checked = nil
-	if _, _, err := Tasks.Apply(context.Background(), who, uuid.New(), []Op{{Kind: OpStatus, Value: json.RawMessage(`"done"`)}}, 0); err != nil || len(c.checked) != 1 || c.checked[0] != workAccess.NeedEditTask {
-		t.Errorf("a change alone: checked %v, %v", c.checked, err)
+	if _, _, err := Tasks.Apply(context.Background(), who, uuid.New(), []Op{{Kind: OpStatus, Value: json.RawMessage(`"done"`)}}, 0); err != nil || len(c.checked) != 1 || c.checked[0] != workAccess.NeedSetStatus {
+		t.Errorf("a status alone: checked %v, %v", c.checked, err)
 	}
 }
 
@@ -196,4 +201,62 @@ func TestApplyLinksThroughTheOneChange(t *testing.T) {
 	if len(got) != 0 {
 		t.Errorf("a refused relation linked %+v", got)
 	}
+}
+
+// Each op asks Work Access its own need (P1-A): the status, the dates, the
+// assignee and a field's value the assignee's own-task rights; its planning
+// (priority, labels, estimate, cycle) and its content (name, description)
+// their groups' (asana-14), which, unset, allow exactly a change's people;
+// anything else a change; a deletion or a restore a deletion. Each need
+// once, on one read.
+func TestApplyAsksEachOpsOwnNeed(t *testing.T) {
+	for _, c := range []struct {
+		kinds []OpKind
+		want  []workAccess.Need
+	}{
+		{[]OpKind{OpStatus}, []workAccess.Need{workAccess.NeedSetStatus}},
+		{[]OpKind{OpStart, OpDue}, []workAccess.Need{workAccess.NeedSetDates}},
+		{[]OpKind{OpAssignee}, []workAccess.Need{workAccess.NeedSetAssignee}},
+		{[]OpKind{OpField}, []workAccess.Need{workAccess.NeedSetFields}},
+		{[]OpKind{OpName}, []workAccess.Need{workAccess.NeedSetContent}},
+		{[]OpKind{OpDescription}, []workAccess.Need{workAccess.NeedSetContent}},
+		{[]OpKind{OpPriority, OpStatus}, []workAccess.Need{workAccess.NeedSetPlan, workAccess.NeedSetStatus}},
+		{[]OpKind{OpTags, OpEstimate, OpCycle}, []workAccess.Need{workAccess.NeedSetPlan}},
+		{[]OpKind{OpRank}, []workAccess.Need{workAccess.NeedEditTask}},
+		{[]OpKind{OpDelete, OpRestore}, []workAccess.Need{workAccess.NeedDeleteTask}},
+	} {
+		ops := make([]Op, len(c.kinds))
+		for i, k := range c.kinds {
+			ops[i] = Op{Kind: k}
+		}
+		if got := needsOf(ops); !sameNeeds(got, c.want) {
+			t.Errorf("%v: needs %v, want %v", c.kinds, got, c.want)
+		}
+	}
+	// Unset field rules: planning and content allow exactly the people a
+	// change did (306481e76 asked NeedEditTask for them).
+	for _, r := range []workAccess.Role{workAccess.RoleViewer, workAccess.RoleCommenter, workAccess.RoleMember, workAccess.RoleAdmin} {
+		for _, edit := range []string{workAccess.EditMembers, workAccess.EditAssigned, workAccess.EditAdmins} {
+			s := workAccess.Standing{ProjectUUID: "p", Role: r, EditWho: edit}
+			for _, f := range []workAccess.TaskFacts{{}, {Assignee: true}, {Creator: true}} {
+				for _, n := range []workAccess.Need{workAccess.NeedSetPlan, workAccess.NeedSetContent} {
+					if s.CanOnTask(n, f) != s.CanOnTask(workAccess.NeedEditTask, f) {
+						t.Errorf("%s/%s %+v need %d: %v, today %v", r, edit, f, n, s.CanOnTask(n, f), s.CanOnTask(workAccess.NeedEditTask, f))
+					}
+				}
+			}
+		}
+	}
+}
+
+func sameNeeds(a, b []workAccess.Need) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

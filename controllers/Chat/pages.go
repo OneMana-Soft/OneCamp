@@ -147,7 +147,8 @@ func GetNewChatsIncludingChat(w http.ResponseWriter, r *http.Request) {
 }
 
 // GetLatestGroupChats opens a group: its latest page, gated in its read,
-// then marked read (business.OpenGroup).
+// then marked read (business.OpenGroup), unless the web app read it ahead of
+// the open (helpers.IsReadAhead): then the same answer, nothing marked.
 func GetLatestGroupChats(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	userInfo := ctx.Value(helpers.UserInfoContextKey).(userModels.UserInfo)
@@ -156,12 +157,13 @@ func GetLatestGroupChats(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Failed to parse grpId string"})
 		return
 	}
-	chats, err := business.OpenGroup(ctx, userInfo.UserPostgresInfo.Id, userInfo.UserDgraphInfo.Uid, grpIdString)
+	chats, err := business.OpenGroup(ctx, userInfo.UserPostgresInfo.Id, userInfo.UserDgraphInfo.Uid, grpIdString, helpers.IsReadAhead(r))
 	writePage(ctx, w, "GetLatestGroupChats", "Failed to get user info", chats, err)
 }
 
 // GetLatestChats opens a DM: its latest page, the other person asked for
-// only when it is empty, then marked read (business.OpenDM).
+// only when it is empty, then marked read (business.OpenDM), unless read
+// ahead of the open (helpers.IsReadAhead), as a group is.
 func GetLatestChats(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	userInfo := ctx.Value(helpers.UserInfoContextKey).(userModels.UserInfo)
@@ -170,7 +172,7 @@ func GetLatestChats(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Failed to pas userUUID string", "err": err})
 		return
 	}
-	chats, err := business.OpenDM(ctx, userInfo.UserPostgresInfo.Id, secondUserUUIDString)
+	chats, err := business.OpenDM(ctx, userInfo.UserPostgresInfo.Id, secondUserUUIDString, helpers.IsReadAhead(r))
 	writePage(ctx, w, "GetLatestChats", "Failed to get user info", chats, err)
 }
 

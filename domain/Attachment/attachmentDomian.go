@@ -48,6 +48,32 @@ func CreateAttachment(ctx context.Context, attachmentUUID uuid.UUID, objKey stri
 	return
 }
 
+// CreateAttachmentsOfPlace gives one place a row for each of these files, by
+// the new row's id, each on its stored object and made by createdByUUID: one
+// statement however many files there are (a board version's pictures when
+// it is restored into a copy).
+func CreateAttachmentsOfPlace(ctx context.Context, objKeys map[uuid.UUID]string, createdByUUID uuid.UUID, srcKey string, srcValue string) error {
+	if len(objKeys) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(objKeys))
+	keys := make([]string, 0, len(objKeys))
+	for id, key := range objKeys {
+		ids = append(ids, id.String())
+		keys = append(keys, key)
+	}
+	query := `
+		INSERT INTO attachments (id, obj_key, src_key, src_value, created_by)
+		SELECT f.id, f.obj_key, $3, $4, $5
+		FROM unnest($1::uuid[], $2::varchar[]) AS f(id, obj_key)
+	`
+	if err := models.CreateAttachmentsOfPlace(ctx, query, ids, keys, srcKey, srcValue, createdByUUID); err != nil {
+		helpers.LogErrorWithContext(ctx, "domain/CreateAttachmentsOfPlace failed to create %d attachments err: %+v", len(ids), err)
+		return err
+	}
+	return nil
+}
+
 func CreateAttachmentForChannelsAndChats(ctx context.Context, attachmentUUID uuid.UUID, objKey string, createdByUUID uuid.UUID, channelUUIDs []string, chatUUIDs []string) (err error) {
 	if len(channelUUIDs) == 0 && len(chatUUIDs) == 0 {
 		return nil // No attachments to create

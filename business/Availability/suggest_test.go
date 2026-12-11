@@ -7,6 +7,7 @@ import (
 
 	calendarBusiness "github.com/akashc777/OneCamp/business/Calendar"
 	"github.com/akashc777/OneCamp/tests/timing"
+	"github.com/google/uuid"
 )
 
 type iv = calendarBusiness.Interval
@@ -17,6 +18,15 @@ func week(tz string, spans ...calendarBusiness.Span) *calendarBusiness.WorkingHo
 		w[fmt.Sprint(d)] = spans
 	}
 	return &calendarBusiness.WorkingHours{TZ: tz, Week: w}
+}
+
+// keptHours is hours as HoursOf hands the engine people's own saved hours.
+func keptHours(hours map[uuid.UUID]calendarBusiness.WorkingHours) map[uuid.UUID]calendarBusiness.SearchedHours {
+	out := make(map[uuid.UUID]calendarBusiness.SearchedHours, len(hours))
+	for p, h := range hours {
+		out[p] = calendarBusiness.SearchedHours{Hours: h, Source: calendarBusiness.HoursKept}
+	}
+	return out
 }
 
 // The acceptance case: Jonas (London, 09:00–17:00) and Maya (India,

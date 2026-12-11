@@ -19,7 +19,6 @@ import (
 
 	guestBusiness "github.com/akashc777/OneCamp/business/Guest"
 	taskStatusBusiness "github.com/akashc777/OneCamp/business/TaskStatus"
-	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	model "github.com/akashc777/OneCamp/models/postgres/Approvals"
 	guestModel "github.com/akashc777/OneCamp/models/postgres/Guest"
@@ -76,40 +75,54 @@ var (
 	}
 )
 
-// clientVerdict counts a client's verdict ("approved" or "changes", the
-// reviews' words) on the item's open request, when the request names the
-// link it came through.
-func clientVerdict(ctx context.Context, grant uuid.UUID, kind, id, title, decision, name, note string) {
+// openDecided is a request the client's answer settles as it opens. A seam.
+var openDecided = model.OpenDecided
+
+// clientVerdict keeps a client's verdict ("approved" or "changes", the
+// reviews' words) in the one ledger, the approval decisions (store audit
+// F3). On the item's open request it counts when the request names the
+// link it came through; otherwise it is a request of its own, settled by
+// it, made as any request is (insertApproval) and asked by whoever shared
+// the link. project is the task's project (none for a doc).
+func clientVerdict(ctx context.Context, grant *guestModel.GuestGrant, project uuid.UUID, kind, id, title, decision, name, note string) (*model.ClientVerdict, error) {
 	verdict := map[string]string{"approved": model.VerdictApprove, "changes": model.VerdictChanges}[decision]
-	if verdict == "" || grant == uuid.Nil {
-		return
-	}
-	a, err := pendingForItem(ctx, kind, id)
-	if err != nil {
-		if !errors.Is(err, model.ErrNotFound) {
-			helpers.LogErrorWithContext(ctx, "Approvals: a client's verdict on %s %s: %v", kind, id, err)
-		}
-		return
-	}
-	if !slices.Contains(a.ClientGrants, grant.String()) {
-		return
+	if verdict == "" || grant == nil {
+		return nil, ErrBadVerdict
 	}
 	if name == "" {
 		name = "The client"
 	}
-	decided, err := decideAs(ctx, a.ID, model.Decider{Grant: grant, Name: name}, verdict, note)
-	if err != nil {
-		if !errors.Is(err, model.ErrNotFound) {
-			helpers.LogErrorWithContext(ctx, "Approvals: a client's decision on %s: %v", a.ID, err)
+	by := model.Decider{Grant: grant.Id, Name: name}
+	a, err := pendingForItem(ctx, kind, id)
+	if err != nil && !errors.Is(err, model.ErrNotFound) {
+		return nil, err
+	}
+	if err == nil && slices.Contains(a.ClientGrants, grant.Id.String()) {
+		decided, err := decideAs(ctx, a.ID, by, verdict, note)
+		if err == nil {
+			toName := ""
+			if decided.ToStatus != "" {
+				toName = statusName(ctx, decided.ProjectID, decided.ToStatus)
+			}
+			settle(ctx, decided, &dgraphStruct.DgraphTask{Uuid: id, Name: title}, nil, name+" (client)", verdict, toName)
+			for _, d := range decided.Decisions {
+				if d.GrantID == grant.Id {
+					return &model.ClientVerdict{ResourceID: id, Verdict: d.Verdict, Name: d.Name, Comment: d.Comment, DecidedAt: d.DecidedAt}, nil
+				}
+			}
 		}
-		return
+		if err != nil && !errors.Is(err, model.ErrNotFound) {
+			return nil, err
+		}
+		// It closed meanwhile: the answer is a request of its own.
 	}
-	a = decided
-	toName := ""
-	if a.ToStatus != "" {
-		toName = statusName(ctx, a.ProjectID, a.ToStatus)
+	own := &model.Approval{ResourceKind: kind, ResourceID: id, RequestedBy: grant.CreatedBy, ClientGrants: []string{grant.Id.String()},
+		State: map[string]string{model.VerdictApprove: model.Approved, model.VerdictChanges: model.Changes}[verdict]}
+	if kind == model.KindTask {
+		own.TaskID, _ = uuid.Parse(id)
+		own.ProjectID = project
 	}
-	settle(ctx, a, &dgraphStruct.DgraphTask{Uuid: id, Name: title}, nil, name+" (client)", verdict, toName)
+	return openDecided(ctx, own, by, verdict, note)
 }
 
 // Seams for tests: a link's open requests, and a project's status names.

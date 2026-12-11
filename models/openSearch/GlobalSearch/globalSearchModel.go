@@ -125,6 +125,12 @@ func decodeHit(index string, source json.RawMessage) (*openSearchStruct.GlobalSe
 	case openSearchStruct.TRANSCRIPT_INDEX:
 		h.Type, h.Transcript = openSearchStruct.TRANSCRIPT_TYPE, &openSearchStruct.OpenSearchTranscript{}
 		err = json.Unmarshal(source, h.Transcript)
+	case openSearchStruct.TABLE_INDEX:
+		h.Type, h.Table = openSearchStruct.TABLE_TYPE, &openSearchStruct.OpenSearchTable{}
+		err = json.Unmarshal(source, h.Table)
+	case openSearchStruct.TABLE_ROW_INDEX:
+		h.Type, h.Row = openSearchStruct.TABLE_ROW_TYPE, &openSearchStruct.OpenSearchTableRow{}
+		err = json.Unmarshal(source, h.Row)
 	default:
 		return nil, nil
 	}

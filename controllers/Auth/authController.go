@@ -406,12 +406,25 @@ func EmailSignup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if a member already has the address. An external row for it (from
-	// an import or GitHub sync) isn't one: joining below adopts it.
-	err, userExists := domain.CheckIfUserExistByEmail(ctx, invitation.Email)
+	// Check if a member already has the address, and whether that account is
+	// deactivated (the invitation path's one rule, MemberAccountState). An
+	// external row for it (from an import or GitHub sync) isn't one: joining
+	// below adopts it.
+	userExists, deactivated, err := domain.MemberAccountState(ctx, invitation.Email)
 	if err != nil {
 		helpers.WriteJSON(w, http.StatusInternalServerError, helpers.Envolope{
 			"msg":    "internal server error",
+			"status": "failed",
+		})
+		return
+	}
+
+	if userExists && deactivated {
+		// Sign-in refuses a deactivated account, so "sign in instead" would
+		// send them round in a circle. The caller holds a live invitation for
+		// this exact address: this tells them no more than that.
+		helpers.WriteJSON(w, http.StatusConflict, helpers.Envolope{
+			"msg":    "This address belongs to a deactivated account here. Ask a workspace admin to reactivate it.",
 			"status": "failed",
 		})
 		return
@@ -621,6 +634,27 @@ var (
 // validResetToken is the reset token lookup, a seam for tests.
 var validResetToken = passwordResetModels.GetValidResetToken
 
+// endAllSessions signs a person out on every device, endOtherSessions on
+// every device but one: seams for tests.
+var (
+	endAllSessions   = business.EndAllSessions
+	endOtherSessions = business.EndOtherSessions
+)
+
+// refuseResetLink answers a reset link that was used or has expired.
+func refuseResetLink(w http.ResponseWriter) {
+	helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
+		"msg":    "invalid or expired reset token",
+		"status": "failed",
+	})
+}
+
+// writeNothingChanged answers a password reset or change that didn't finish:
+// it rolled back, so the same request can be tried again.
+func writeNothingChanged(w http.ResponseWriter) {
+	helpers.WriteRetryLater(w, "Nothing was changed.")
+}
+
 // CheckResetLink handles POST /auth/reset-password/check {token}: whether a
 // mailed reset link can still be used, asked as the page opens, so a used or
 // expired link says so at once instead of after a new password is typed (QA
@@ -676,10 +710,7 @@ func ResetPassword(w http.ResponseWriter, r *http.Request) {
 	// Validate token
 	resetToken, err := validResetToken(requestBody.Token)
 	if err != nil || resetToken == nil {
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg":    "invalid or expired reset token",
-			"status": "failed",
-		})
+		refuseResetLink(w)
 		return
 	}
 
@@ -687,11 +718,14 @@ func ResetPassword(w http.ResponseWriter, r *http.Request) {
 	// an SSO-managed user can't reset to a local password.
 	resetUser, err := domain.GetUserAuthFlagsByUUID(ctx, resetToken.UserID)
 	if err == nil && resetUser != nil && resetUser.IsSSOManaged {
+		// The link is used up: it can never set a password on this account.
+		if _, _, err := passwordResetModels.ClaimResetToken(ctx, resetToken.ID); err != nil {
+			helpers.LogErrorWithContext(ctx, "controllers/ResetPassword Failed to use up an SSO-managed account's reset link err: %+v", err)
+		}
 		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{
 			"msg":    "this account is managed by your single sign-on provider; local passwords are disabled",
 			"status": "failed",
 		})
-		_ = passwordResetModels.MarkTokenUsed(resetToken.ID)
 		return
 	}
 
@@ -706,25 +740,18 @@ func ResetPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Update password
-	hashStr := string(hashedPassword)
-	err = domain.UpdatePasswordByUserID(ctx, resetToken.UserID, &hashStr)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/ResetPassword Failed to update password err: %+v", err)
-		helpers.WriteJSON(w, http.StatusInternalServerError, helpers.Envolope{
-			"msg":    "failed to update password",
-			"status": "failed",
-		})
+	// The link is used once. A reset is how someone takes their account back:
+	// every device signed in with the old password is signed out, so a stolen
+	// session ends here, or nothing changes and the person is told to retry.
+	err = business.ResetPasswordWithLink(ctx, resetToken.ID, string(hashedPassword), endAllSessions)
+	if errors.Is(err, business.ErrResetLinkUsed) {
+		refuseResetLink(w)
 		return
 	}
-
-	// Mark token as used and invalidate all other tokens for this user
-	_ = passwordResetModels.MarkTokenUsed(resetToken.ID)
-	_ = passwordResetModels.InvalidateAllTokensForUser(resetToken.UserID)
-	// A reset is how someone takes their account back: every device signed
-	// in with the old password is signed out, so a stolen session ends here.
-	if err := business.EndAllSessions(ctx, resetToken.UserID.String()); err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/ResetPassword Failed to end sessions err: %+v", err)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "controllers/ResetPassword Failed to reset password err: %+v", err)
+		writeNothingChanged(w)
+		return
 	}
 
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{
@@ -1281,21 +1308,16 @@ func ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hashStr := string(hashedPassword)
-	err = domain.UpdatePasswordByUserID(ctx, userID, &hashStr)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/ChangePassword Failed to update password err: %+v", err)
-		helpers.WriteJSON(w, http.StatusInternalServerError, helpers.Envolope{
-			"msg":    "failed to update password",
-			"status": "failed",
-		})
-		return
-	}
 	// Every other device is signed out; this one, where the password was
-	// changed, stays signed in.
+	// changed, stays signed in. If they can't be, nothing changes.
 	keep := authcookie.DeviceID(r)
-	if err := business.EndOtherSessions(ctx, userID.String(), keep); err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/ChangePassword Failed to end other sessions err: %+v", err)
+	err = business.SetNewPassword(ctx, userID, string(hashedPassword), func(ctx context.Context, userID string) error {
+		return endOtherSessions(ctx, userID, keep)
+	})
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "controllers/ChangePassword Failed to change password err: %+v", err)
+		writeNothingChanged(w)
+		return
 	}
 
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{

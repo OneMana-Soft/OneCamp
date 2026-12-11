@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	recordingDomain "github.com/akashc777/OneCamp/domain/Recording"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 )
 
@@ -27,7 +28,7 @@ func TestTheRestoreListLeavesOutLiveRows(t *testing.T) {
 		}, 2, nil
 	}
 	docsCouldRead = func(context.Context, []string, string) (map[string]bool, error) { return map[string]bool{}, nil }
-	recentlyArchivedRecordings = func(context.Context, string, int, int) ([]*dgraphStruct.DgraphRecording, int64, error) {
+	recentlyArchivedRecordings = func(context.Context, string, recordingDomain.ArchiveReach, int, int) ([]*dgraphStruct.DgraphRecording, int64, error) {
 		return []*dgraphStruct.DgraphRecording{
 			{EgressId: "EG_gone1234abcd", DeletedAt: &gone},
 			{EgressId: "EG_live4567abcd", DeletedAt: &live},

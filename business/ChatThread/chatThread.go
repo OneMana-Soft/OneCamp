@@ -11,7 +11,8 @@
 //
 // Who follows: a person follows a thread while they take part in it (they
 // wrote its root, replied, or were mentioned in a reply), unless they turned
-// it off; and anyone who can read it may follow it by hand. A reply makes the
+// it off; and anyone who can read it may follow it by hand. The choice is
+// business/Follow's, kind "thread" (follow_chat.go). A reply makes the
 // thread unread for everyone who follows it but its writer.
 //
 // Threads from before this are adopted as they come up: on a reply (the reply
@@ -56,7 +57,7 @@ const (
 
 // Seams for tests.
 var (
-	setFollow   = models.SetFollow
+	setFollow   = setThreadFollow
 	adopt       = threadIndex.Adopt
 	markRead    = models.MarkRead
 	markUnread  = models.MarkUnread

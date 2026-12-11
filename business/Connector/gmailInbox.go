@@ -78,6 +78,11 @@ type InboxThreadDetail struct {
 
 var reThreadID = regexp.MustCompile(`^[A-Za-z0-9]{6,64}$`)
 
+// ValidThreadID is whether id is shaped as a Gmail conversation's id: what
+// Mail opens, and what a customer request quoted from a mail names
+// (business/EntityLink's "mail" kind).
+func ValidThreadID(id string) bool { return reThreadID.MatchString(id) }
+
 func header(hs []*gmail.MessagePartHeader, name string) string {
 	for _, h := range hs {
 		if strings.EqualFold(h.Name, name) {

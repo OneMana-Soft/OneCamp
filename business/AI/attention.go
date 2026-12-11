@@ -285,10 +285,12 @@ func gatherMemoryAttentionItems(ctx context.Context, userInfo *userModels.UserIn
 		return nil
 	}
 	now := time.Now()
+	// The reader is the owner: their zone counts their commitments' days.
+	loc, _ := readerZone(ctx)
 	resolver := newScopeResolver(userInfo)
 	out := make([]adapter.AttentionItem, 0, len(items))
 	for _, m := range items {
-		v := toMemoryView(m)
+		v := toMemoryView(m, loc)
 		resolver.enrich(&v)
 		item := adapter.AttentionItem{
 			Source: "commitment",
@@ -305,7 +307,7 @@ func gatherMemoryAttentionItems(ctx context.Context, userInfo *userModels.UserIn
 			// dated, due before today, overdue for at most 14 days) belongs
 			// here. Upcoming ones live in the briefing, undated ones are
 			// pending, and older ones are stale, asked about on the memory page.
-			if !commitmentNeedsMeNow(m, now) {
+			if !commitmentNeedsMeNow(m, now, loc) {
 				continue
 			}
 			item.Kind = "Overdue commitment"

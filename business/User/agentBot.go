@@ -100,7 +100,7 @@ func ensureBotPrincipal(ctx context.Context, userID uuid.UUID, email, name, avat
 	}
 	dgraphUID, derr := CreateOrUpdateDgraphUser(ctx, dgraphUser)
 	if derr != nil {
-		helpers.LogErrorWithContext(ctx, "business/ensureBotPrincipal dgraph write failed (%s): %+v", email, derr)
+		helpers.LogErrorWithContext(ctx, "business/ensureBotPrincipal dgraph write failed (user %s): %+v", userID, derr)
 	}
 
 	// Reconcile the canonical node to capture the UID (upsert may not return it

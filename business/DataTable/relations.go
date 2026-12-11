@@ -95,6 +95,19 @@ func opens(ctx context.Context, t *model.DataTable, a Actor) bool {
 	return true
 }
 
+// manages is whether a, and the second person ctx names (AlsoFor), each
+// manage t (canManage): an agent asked by someone changes only what both of
+// them may.
+func manages(ctx context.Context, t *model.DataTable, a Actor) bool {
+	if t == nil || !canManage(t, a) {
+		return false
+	}
+	if also, ok := ctx.Value(alsoKey{}).(Actor); ok {
+		return canManage(t, also)
+	}
+	return true
+}
+
 // mayOpen is whether a read's viewer can open table t; own is the table being
 // read.
 func mayOpen(ctx context.Context, t *model.DataTable, own uuid.UUID) bool {
@@ -613,9 +626,12 @@ func ChangeLinks(ctx context.Context, tableID, rowID, fieldID uuid.UUID, add, re
 		return nil, LinksChanged{}, fmt.Errorf("That field doesn't link to a table")
 	}
 	field, ok := l.linkField()
+	// A table that isn't there, or the actor can't open, is refused (403); a
+	// read that failed is ours, the store's failure (V-1286).
 	other, err := model.GetTableByID(ctx, l.table)
-	if !ok || err != nil || !opens(ctx, other, actor) {
-		return nil, LinksChanged{}, errForbidden
+	if err := helpers.RefusedUnless(ctx, "business/DataTable ChangeLinks",
+		ok && err == nil && opens(ctx, other, actor), err, errForbidden); err != nil {
+		return nil, LinksChanged{}, err
 	}
 	row, err := model.GetRowByID(ctx, tableID, rowID)
 	if err != nil {
@@ -636,9 +652,12 @@ func ChangeLinks(ctx context.Context, tableID, rowID, fieldID uuid.UUID, add, re
 	}
 	var done LinksChanged
 	cs := newChangeSet(ctx, tableID, actor, rowLedger.ChangeLinks)
-	if done.Added, done.Removed, err = model.ChangeRowLinks(ctx, rowID, fieldID, change, maxLinks, cs, observe); err != nil {
+	if done.Added, done.Removed, err = model.ChangeRowLinks(ctx, rowID, fieldID, change, maxLinks, cs, ruled(t, actor)); err != nil {
 		if errors.Is(err, model.ErrTooManyLinks) {
 			return nil, LinksChanged{}, errTooManyLinks
+		}
+		if isLocked(err) {
+			return nil, LinksChanged{}, err
 		}
 		return nil, LinksChanged{}, fmt.Errorf("failed to change the links")
 	}

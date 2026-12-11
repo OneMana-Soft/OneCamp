@@ -52,7 +52,7 @@ func TestAQuestionIsNudgedOfOnlyWhileRecentlyStale(t *testing.T) {
 		{"a commitment", &memoryModels.MemoryItem{Kind: memoryModels.KindCommitment, Status: memoryModels.StatusOpen, UpdatedAt: now.AddDate(0, 0, -stale)}, false},
 		{"none", nil, false},
 	} {
-		if got := questionNeedsMeNow(c.it, now); got != c.want {
+		if got := questionNeedsMeNow(c.it, now, time.UTC); got != c.want {
 			t.Errorf("%s: needs me now %v; want %v", c.name, got, c.want)
 		}
 	}

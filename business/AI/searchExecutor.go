@@ -20,6 +20,7 @@ import (
 	openSearchStruct "github.com/akashc777/OneCamp/models/openSearch"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	ai "github.com/akashc777/OneCamp/services/AI"
+	"github.com/google/uuid"
 )
 
 // RegisterSearchExecutors wires the cross-source search tool. Called from
@@ -41,7 +42,16 @@ func executeSearchWorkspace(ctx context.Context, action ai.ProposedAction, userU
 		return "", nil, fmt.Errorf("query is required")
 	}
 
-	userInfo, err := getUserInfoForExecutor(ctx, userUUID)
+	// The asker with the profile /ai/search scopes by (their channels,
+	// projects, teams and conversations), so the tool finds by meaning what
+	// they would find in the app; the executors' lighter actor has no
+	// projects or groups, and a search scoped by it missed a project's tasks
+	// and a group's memory.
+	id, err := uuid.Parse(userUUID)
+	if err != nil {
+		return "", nil, fmt.Errorf("could not resolve the requesting user")
+	}
+	userInfo, err := userDomain.ActorAsSignedIn(ctx, id)
 	if err != nil || userInfo == nil {
 		return "", nil, fmt.Errorf("could not resolve the requesting user")
 	}
@@ -58,18 +68,11 @@ func executeSearchWorkspace(ctx context.Context, action ai.ProposedAction, userU
 }
 
 // namedSearch finds docs, tasks, projects, channels and boards by name through
-// the same permission-scoped global search the search bar uses. A seam; empty
-// on any failure, since semantic results still stand without it.
-//
-// The scope is resolved the way sign-in resolves it (channels, projects AND
-// teams): the executor's lighter user record has no projects or teams, and a
-// search scoped by it missed everything project-bound.
+// the same permission-scoped global search the search bar uses, scoped by
+// userInfo's profile (the signed-in one: channels, projects AND teams). A
+// seam; empty on any failure, since semantic results still stand without it.
 var namedSearch = func(ctx context.Context, userInfo *userModels.UserInfo, query string) []UnifiedHit {
-	scope := &userInfo.UserDgraphInfo
-	if full, err := userDomain.GetActiveDgraphUserInfoByUUID(ctx, scope.Uuid); err == nil && full != nil {
-		scope = full
-	}
-	hits, ok := namedHitsAs(ctx, scope, query)
+	hits, ok := namedHitsAs(ctx, &userInfo.UserDgraphInfo, query)
 	if !ok {
 		return nil
 	}

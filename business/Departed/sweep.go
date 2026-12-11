@@ -31,7 +31,7 @@ func init() {
 // Seams for tests: the admins, telling them, and whether a reader is one.
 var (
 	adminUsers = func(ctx context.Context) ([]*userModel.User, error) {
-		users, _, err := userDomain.GetAllAdminUsers(ctx, 0, 200)
+		users, _, err := userDomain.GetAllAdminUsers(ctx, userDomain.LiveAdmins, 0, 200)
 		return users, err
 	}
 	tell        = notificationBusiness.Tell

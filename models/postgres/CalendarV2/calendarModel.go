@@ -152,23 +152,6 @@ func PeopleIn(ctx context.Context, db DB, ids []uuid.UUID) (map[uuid.UUID]bool, 
 	return out, rows.Err()
 }
 
-// MembersIn is which of these ids are members now: their account isn't
-// deactivated, an outside guest's or a bot's (User.IsMember's rule, on an
-// active account). Only they are fed a calendar, shared one or have theirs
-// laid over another's, and only they see when others are busy.
-func MembersIn(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]bool, error) {
-	if len(ids) == 0 {
-		return map[uuid.UUID]bool{}, nil
-	}
-	out, err := pgexec.Pairs[uuid.UUID, bool](ctx, `SELECT id, true FROM users WHERE id = ANY($1::uuid[])
-		AND deleted_at IS NULL AND is_external IS NOT TRUE AND is_bot IS NOT TRUE`, uuidArray(ids))
-	if err != nil {
-		helpers.LogErrorWithContext(ctx, "models/CalendarV2.MembersIn err: %+v", err)
-		return nil, err
-	}
-	return out, nil
-}
-
 // PeopleByEmail is the accounts these addresses belong to, by address in
 // lower case: someone invited by an address that is a member's is invited as
 // that member. Accounts made for people outside the workspace (a GitHub

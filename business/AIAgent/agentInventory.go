@@ -268,7 +268,9 @@ func parseTokenScopes(raw string) []string {
 	return s
 }
 
-var errNothingToRevoke = errors.New("that credential is already revoked or expired")
+// errNothingToRevoke is the store's not-found for a revoke: a not-found
+// (helpers.ErrNotFound), so it is the one revoke error answered 404.
+var errNothingToRevoke = helpers.NotFound("that credential is already revoked or expired")
 
 // RevokeCredential lets an admin revoke any live credential from the
 // inventory. A member revokes their own from their settings, as before.

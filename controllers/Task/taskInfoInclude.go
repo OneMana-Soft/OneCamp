@@ -74,7 +74,7 @@ func panelParts(r *http.Request, names map[string]bool, taskID uuid.UUID, task *
 		put("recurrence", rec, err)
 	}
 	if names["client_review"] {
-		review, err := guestBusiness.LatestReview(taskID)
+		review, err := guestBusiness.LatestReview(ctx, taskID)
 		put("client_review", review, err)
 	}
 	if names["time_summary"] {

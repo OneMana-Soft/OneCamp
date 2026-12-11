@@ -4,7 +4,7 @@
 // mention and the router's active device.
 //
 // DAY 0. Today's fields, read as today's readers read them: a connected device
-// (Dgraph user_device_connected, kept by the broker's connect events), the
+// (their device set in Redis, kept by the broker's connect events), the
 // status they chose (user_status) and the emoji status they set while it lasts
 // (user_emoji_statuses), and whether their notifications are held and until
 // when (business/Notification HeldStatusOf: a pause, focus time or quiet
@@ -20,6 +20,7 @@ import (
 
 	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
 	userBusiness "github.com/akashc777/OneCamp/business/User"
+	userDomain "github.com/akashc777/OneCamp/domain/User"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	"github.com/google/uuid"
 )
@@ -36,7 +37,8 @@ type State struct {
 	Text    string     `json:"text,omitempty"`
 	ClearAt *time.Time `json:"clear_at,omitempty"`
 	// HeldUntil is when their notifications stop being held, and HeldReason
-	// why ("paused", "focus" or "quiet_hours"); nil when nothing holds them.
+	// why ("paused", "focus", "quiet_hours" or "away"); nil when nothing holds
+	// them, and for time off, whose end never leaves (HeldStatus).
 	HeldUntil  *time.Time `json:"held_until,omitempty"`
 	HeldReason string     `json:"held_reason,omitempty"`
 }
@@ -66,6 +68,7 @@ func (todaysPresence) State(ctx context.Context, userUUID string) (State, error)
 	if user == nil || user.Uuid == "" {
 		return State{}, ErrNotFound
 	}
+	userDomain.DevicesConnectedOf(ctx, user)
 	held, err := notificationBusiness.HeldStatusOf(id, time.Now())
 	if err != nil {
 		return State{}, err
@@ -75,7 +78,8 @@ func (todaysPresence) State(ctx context.Context, userUUID string) (State, error)
 
 // Here is whether someone is here now, as @here reaches (chat P3): a device
 // of theirs connected, and they haven't set themselves offline. The one rule
-// for "here", from the graph's fields of a user as read; A7's "active in the
+// for "here", from a user as read with their live device count filled
+// (userDomain.DevicesConnectedOf); A7's "active in the
 // last 10 minutes" replaces it here, for every caller. Pure.
 func Here(user *dgraphStruct.DgraphUser) bool {
 	return user != nil && user.DevicesConnected != nil && *user.DevicesConnected > 0 &&
@@ -86,6 +90,10 @@ func Here(user *dgraphStruct.DgraphUser) bool {
 // status. Pure.
 func stateOf(user *dgraphStruct.DgraphUser, held notificationBusiness.HeldStatus) State {
 	s := State{Status: user.Status, HeldUntil: held.Until, HeldReason: held.Reason}
+	if held.Reason == "away" {
+		// Time off leaves as HeldStatus's JSON lets it: never when it ends.
+		s.HeldUntil = nil
+	}
 	s.Connected = user.DevicesConnected != nil && *user.DevicesConnected > 0
 	// The query keeps only the status that ends last of those not ended yet.
 	if len(user.StatusEmoji) > 0 && user.StatusEmoji[0] != nil {

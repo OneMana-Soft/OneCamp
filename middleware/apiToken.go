@@ -30,7 +30,17 @@ func uuidNil() uuid.UUID { return uuid.UUID{} }
 // token owner's UserInfo (so existing business functions run AS that user) plus
 // the token's granted scopes, then defers per-route scope checks to
 // RequireScope. Failures answer 401 uniformly (no token-existence oracle).
-func VerifyApiToken(next http.Handler) http.Handler {
+func VerifyApiToken(next http.Handler) http.Handler { return verifyToken(next, unauthorizedJSON) }
+
+// VerifyCalDAVToken is VerifyApiToken for a calendar app on /caldav (gcal-8
+// H5a): the same check of the same token (expiry, revocation, the agent kill
+// switch, the member it acts as), which DropBasicAuth handed on from the
+// app's Basic password. Only its refusal differs: a Basic challenge, which a
+// calendar app answers by asking for the password.
+func VerifyCalDAVToken(next http.Handler) http.Handler { return verifyToken(next, unauthorizedBasic) }
+
+// verifyToken is the one token check, refusing in refuse's words.
+func verifyToken(next http.Handler, refuse func(http.ResponseWriter, string)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
 			next.ServeHTTP(w, r)
@@ -40,18 +50,18 @@ func VerifyApiToken(next http.Handler) http.Handler {
 
 		token := bearerToken(r)
 		if token == "" {
-			unauthorizedJSON(w, "missing or malformed Authorization header")
+			refuse(w, "missing or malformed Authorization header")
 			return
 		}
 
 		auth, err := apiTokenBusiness.Validate(ctx, token)
 		if err != nil {
 			helpers.LogErrorWithContext(ctx, "middleware/VerifyApiToken validate err: %+v", err)
-			unauthorizedJSON(w, "could not validate token")
+			refuse(w, "could not validate token")
 			return
 		}
 		if auth == nil {
-			unauthorizedJSON(w, "invalid or expired token")
+			refuse(w, "invalid or expired token")
 			return
 		}
 		// A credential bound to an agent stops when the agent is paused or
@@ -59,7 +69,7 @@ func VerifyApiToken(next http.Handler) http.Handler {
 		// tool calls and leave the same key working against the REST API.
 		if auth.AgentID != nil {
 			if agent, why := apiTokenBusiness.BoundAgent(ctx, *auth.AgentID); agent == nil {
-				unauthorizedJSON(w, why)
+				refuse(w, why)
 				return
 			}
 		}
@@ -76,12 +86,12 @@ func VerifyApiToken(next http.Handler) http.Handler {
 		// credential a bot holds still acts for nobody.
 		appsOwn := auth.AppID != nil && auth.AppBotUserID != nil && *auth.AppBotUserID == auth.UserID
 		if err != nil || userDBInfo == nil || userDBInfo.Id == emptyUUID || !(userDBInfo.IsMember() || appsOwn) {
-			unauthorizedJSON(w, "token owner is not an active user")
+			refuse(w, "token owner is not an active user")
 			return
 		}
 		dgraphUserInfo, err := domain.GetActiveDgraphUserInfoByUUID(ctx, auth.UserID.String())
 		if err != nil || dgraphUserInfo == nil {
-			unauthorizedJSON(w, "token owner is not an active user")
+			refuse(w, "token owner is not an active user")
 			return
 		}
 		dgraphUserInfo.IsAdmin = userDBInfo.IsAdmin
@@ -167,6 +177,12 @@ func bearerToken(r *http.Request) string {
 		return strings.TrimSpace(h[len(p):])
 	}
 	return ""
+}
+
+// unauthorizedBasic is CalDAV's refusal: a calendar app asks for a password.
+func unauthorizedBasic(w http.ResponseWriter, msg string) {
+	w.Header().Set("WWW-Authenticate", `Basic realm="OneCamp"`)
+	helpers.WriteJSON(w, http.StatusUnauthorized, services.JsonResponse{Error: true, Message: msg})
 }
 
 func unauthorizedJSON(w http.ResponseWriter, msg string) {

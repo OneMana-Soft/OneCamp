@@ -21,9 +21,10 @@ type readCheck struct {
 }
 
 // readChecks are the checks every page goes through, for reach: the
-// transcript lines, docs, boards, events and project files the asker may
-// find now.
-func readChecks(reach Reach) []readCheck {
+// transcript lines, docs, boards, events, tables, table rows and project
+// files the asker may find now. The rows check keeps in rows the names of
+// the rows it kept (nameTableRows gives them to the page).
+func readChecks(reach Reach, rows *pageRows) []readCheck {
 	projects := make([]*dgraphStruct.DgraphProject, 0, len(reach.Projects))
 	for _, p := range reach.Projects {
 		projects = append(projects, &dgraphStruct.DgraphProject{Uuid: p})
@@ -34,6 +35,12 @@ func readChecks(reach Reach) []readCheck {
 		{name: "docs", keep: func(ctx context.Context, h hits) hits { return keepReadableDocHits(ctx, reach.UserUUID, h) }, repair: repairDoc, of: docOfHit},
 		{name: "boards", keep: func(ctx context.Context, h hits) hits { return keepReadableBoardHits(ctx, reach.UserUUID, h) }, repair: repairBoard, of: boardOfHit},
 		{name: "events", keep: func(ctx context.Context, h hits) hits { return keepReadableEventHits(ctx, reach.Who, h) }, repair: repairEvent, of: eventOfHit},
+		{name: "tables", keep: func(ctx context.Context, h hits) hits {
+			return keepReadableTableHits(ctx, reach.Who, h)
+		}, repair: repairTable, of: tableOfHit},
+		{name: "rows", keep: func(ctx context.Context, h hits) hits {
+			return keepReadableRowHits(ctx, reach.Who, h, rows)
+		}, repair: repairRow, of: rowOfHit},
 		{name: "project files", keep: func(ctx context.Context, h hits) hits {
 			return keepReadableProjectFileHits(ctx, reach.UserUUID, projects, h)
 		}},
@@ -41,7 +48,7 @@ func readChecks(reach Reach) []readCheck {
 }
 
 // keepReadable runs every check on the same page at once, one goroutine each
-// (so at most len(checks), five), and keeps a hit only if every check kept
+// (so at most len(checks), seven), and keeps a hit only if every check kept
 // it, in the page's order. Each check fails closed for its own kind, as it
 // did when they ran one after another, and none stops another: the docs
 // check failing leaves the boards, events and the rest as they were. A check

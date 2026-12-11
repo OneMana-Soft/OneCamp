@@ -7,6 +7,7 @@
 package business
 
 import (
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +40,27 @@ type Hours struct {
 	// through SpansFor; Inside and NextOpen don't (the push gate mirrors them
 	// in SQL, and a person's schedule keeps no dates).
 	Dates map[string][]Span `json:"dates,omitempty"`
+}
+
+// DefaultStartHour and DefaultEndHour are the hours searched when none that
+// can be used are known (Default): a day from 09:00 to 18:00, its end
+// exclusive. The calendar, the Availability Engine and the assistant read
+// them from here.
+const (
+	DefaultStartHour = 9
+	DefaultEndHour   = 18
+)
+
+// Weekdays is Monday to Friday, from startHour to endHour (exclusive), in tz.
+// Pure.
+func Weekdays(tz string, startHour, endHour int) Hours {
+	return Hours{Days: []int{1, 2, 3, 4, 5}, Start: fmt.Sprintf("%02d:00", startHour), End: fmt.Sprintf("%02d:00", endHour), TZ: tz}
+}
+
+// Default is the default hours in tz: Monday to Friday, DefaultStartHour to
+// DefaultEndHour. Pure.
+func Default(tz string) Hours {
+	return Weekdays(tz, DefaultStartHour, DefaultEndHour)
 }
 
 // MaxDates is how many dates hours may keep ranges of their own for.

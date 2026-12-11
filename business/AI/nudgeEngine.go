@@ -43,6 +43,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	mqttBusiness "github.com/akashc777/OneCamp/business/Mqtt"
@@ -74,9 +75,21 @@ const (
 	// and after that until its item changes (nudgeHeld).
 	nudgeSuppressAfterTerminal = 3 * 24 * time.Hour
 
-	// Bound rows scanned and nudges generated per user per run.
+	// Bound rows scanned and nudges generated per user per run. nudgeMaxRows
+	// is at most memoryModels.MaxActionableForDigest: past it the read is
+	// cut shorter, and a short read would pass for a whole one.
 	nudgeMaxRows    = 4000
 	nudgeMaxPerUser = 10
+
+	// nudgeReadSlack is how many days past NeedsMeNowDays the read reaches
+	// back: the pass's predicates (commitmentNeedsMeNow, questionNeedsMeNow)
+	// count days in now's time zone, so the read takes a little more than
+	// they nudge of, never less.
+	nudgeReadSlack = 2
+
+	// memoryNudgeSource is the source_type of the engine's own nudges: the
+	// ones its pass raises and closes.
+	memoryNudgeSource = "memory"
 
 	// Terminal nudges older than this are purged.
 	nudgePurgeAfter = 30 * 24 * time.Hour
@@ -166,8 +179,9 @@ func runNudgePass(ctx context.Context) {
 // closes those whose signal no longer holds, one statement per step for
 // everyone (NOTIF M11: each owner was their own read, write and supersede).
 // It closes only what it read as gone: a failed read raises and closes
-// nothing, a read cut off at its cap raises but closes nothing, and an
-// owner's items whose scope couldn't be read keep their nudges as they are.
+// nothing; a read cut off at its cap raises, and closes only for the owners
+// before the one it was cut in; and an owner's items whose scope couldn't be
+// read keep their nudges as they are.
 // Before, a failed read closed every open nudge of everyone, and the next
 // good pass raised them all again as new. It answers how many owners it
 // evaluated and how many nudges it created.
@@ -253,25 +267,34 @@ func applyNudges(ctx context.Context, now time.Time, signals nudgeSignals) (owne
 		}
 	}
 
-	// Close every open nudge, of anyone, whose signal no longer holds
+	// Close every open memory nudge, of anyone, whose signal no longer holds
 	// (resolved, no longer overdue, or every signal of its person resolved),
 	// in one statement. Kept: each owner's signals, and the items whose
-	// scope was unread. Only when the read was whole: one cut off at its cap
-	// left signals unread, and no nudge is closed for a signal not read.
-	var closed map[uuid.UUID][]uuid.UUID
-	if signals.complete {
-		keep := make(map[uuid.UUID][]string, len(signalKeys)+len(signals.held))
-		for u, keys := range signalKeys {
-			keep[u] = keys
-		}
-		for u, keys := range signals.held {
-			keep[u] = slices.Concat(keep[u], keys)
-		}
-		if closed, err = nudgeModels.SupersedeStale(ctx, keep); err != nil {
-			helpers.LogErrorWithContext(ctx, "nudge engine: supersede stale nudges failed: %v", err)
-		}
-	} else {
-		helpers.LogErrorWithContext(ctx, "nudge engine: the actionable items read stopped at its cap (%d): no nudge closed this pass", nudgeMaxRows)
+	// scope was unread. Only the engine's own (memoryNudgeSource): another
+	// writer's nudge, an agent's regression, is not its to close (V-1278).
+	// A read cut off at its cap read whole only the owners before the one it
+	// was cut in (it is ordered by owner): only theirs close (V-1279), and no
+	// nudge is closed for a signal not read.
+	keep := make(map[uuid.UUID][]string, len(signalKeys)+len(signals.held))
+	for u, keys := range signalKeys {
+		keep[u] = keys
+	}
+	for u, keys := range signals.held {
+		keep[u] = slices.Concat(keep[u], keys)
+	}
+	before := uuid.NullUUID{UUID: signals.cutAt, Valid: !signals.complete}
+	switch {
+	case signals.complete:
+	case signals.next != signals.cutAt:
+		helpers.LogWarnWithContext(ctx, "nudge engine: one person's actionable items fill the read (%d items, hashed %s): raised from those, none of theirs closed; the next pass resumes past them", nudgeMaxRows, helpers.HashString(signals.cutAt.String())[:12])
+	default:
+		helpers.LogInfoWithContext(ctx, "nudge engine: the actionable items read stopped at its cap (%d items): nudges closed for the people read whole before the one it was cut in (hashed %s); the next pass resumes there", nudgeMaxRows, helpers.HashString(signals.cutAt.String())[:12])
+	}
+	// The page was acted on: the next pass reads the next one.
+	nudgeWalk.Store(signals.next)
+	closed, err := nudgeModels.SupersedeStale(ctx, memoryNudgeSource, keep, signals.from, before)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "nudge engine: supersede stale nudges failed: %v", err)
 	}
 	tellOwners(ctx, raised, closed)
 	return len(byUser), created
@@ -358,11 +381,16 @@ func settleOpenNudges(ctx context.Context, now time.Time) {
 		if lerr != nil {
 			helpers.LogErrorWithContext(ctx, "nudge engine: read the commitments behind %d nudge(s) failed: %v", len(ids), lerr)
 		} else {
+			owners := make([]uuid.UUID, 0, len(open))
+			for _, n := range open {
+				owners = append(owners, n.UserID)
+			}
+			zones := ownerZonesOf(ctx, owners)
 			var settle []uuid.UUID
 			for _, n := range open {
 				id, _ := uuid.Parse(n.SourceID)
 				it := live[id]
-				if it == nil || it.OwnerID == nil || *it.OwnerID != n.UserID || !commitmentNeedsMeNow(it, now) {
+				if it == nil || it.OwnerID == nil || *it.OwnerID != n.UserID || !commitmentNeedsMeNow(it, now, zones.zoneOf(n.UserID)) {
 					settle = append(settle, n.ID)
 				}
 			}
@@ -410,9 +438,77 @@ func nudgeHeld(handledAt, changedAt, now time.Time) bool {
 	return !handledAt.IsZero() && (now.Sub(handledAt) < nudgeSuppressAfterTerminal || !changedAt.After(handledAt))
 }
 
-// listActionable is the pass's read of the actionable memory items: a seam,
-// so a test can make the read fail.
+// listActionable is the read of the actionable memory items, the nudge
+// pass's and the digest's: a seam, so a test can make the read fail or see
+// what a read asks for.
 var listActionable = memoryModels.ListActionableForDigest
+
+// nudgeWalk is where this process's next pass starts its read, in owner uuid
+// order (uuid.Nil, or nothing stored: at the first). A workspace over the
+// read's cap is read a page a pass, each resuming where the last was cut
+// (nextActionablePage), so a walk of passes reaches every owner. It lives in the
+// process: with several instances the hourly lock (AINudgeRunLock) runs one
+// pass at a time and each instance walks the owners over the passes it
+// runs, so everyone is still reached; a restart starts the walk again. A
+// page read twice is harmless: raising is an upsert by dedup key, and
+// closing goes by the keys kept.
+var nudgeWalk atomic.Value
+
+// nudgeWalkFrom is the owner the next pass's read starts at.
+func nudgeWalkFrom() uuid.UUID {
+	from, _ := nudgeWalk.Load().(uuid.UUID)
+	return from
+}
+
+// actionableRead is the pass's read at now, of the owners from `from` on,
+// bounded to what its predicates may nudge of: commitments due before today
+// by up to NeedsMeNowDays (commitmentNeedsMeNow), and questions stale for up
+// to NeedsMeNowDays (questionNeedsMeNow), each reaching nudgeReadSlack days
+// further back. Older items are never nudged of, nor is a commitment by its
+// age (undated or not yet due, however stale), so they never fill the read.
+func actionableRead(now time.Time, from uuid.UUID) memoryModels.ActionableRead {
+	reach := time.Duration(NeedsMeNowDays+nudgeReadSlack) * 24 * time.Hour
+	staleBefore := now.Add(-nudgeStaleAfter)
+	return memoryModels.ActionableRead{
+		OverdueFrom:   now.Add(-reach),
+		OverdueBefore: now,
+		StaleFrom:     staleBefore.Add(-reach),
+		StaleBefore:   staleBefore,
+		StaleKinds:    []string{memoryModels.KindQuestion},
+		FromOwner:     from,
+		Limit:         nudgeMaxRows,
+	}
+}
+
+// nextActionablePage reads how a page of the actionable read ended, for the
+// nudge pass (a page a pass) and the digest (every page in its run). Shorter
+// than limit, it reached the last owner: whole, and the walk starts over.
+// Full, it was cut in its last owner (cutAt), whom the next page reads
+// again, whole; but when the page is that owner's alone, the next resumes
+// past them, or the walk would stop there (the nudge pass raises from what
+// was read and closes none of theirs; the digest sends what was read).
+func nextActionablePage(items []memoryModels.DigestItem, limit int) (cutAt uuid.UUID, complete bool, next uuid.UUID) {
+	if len(items) == 0 || len(items) < limit {
+		return uuid.Nil, true, uuid.Nil
+	}
+	cutAt = items[len(items)-1].OwnerID
+	if items[0].OwnerID != cutAt {
+		return cutAt, false, cutAt
+	}
+	return cutAt, false, uuidAfter(cutAt)
+}
+
+// uuidAfter is the uuid just after u in uuid order (Postgres compares uuids
+// byte by byte, as here); after the last one, the first.
+func uuidAfter(u uuid.UUID) uuid.UUID {
+	for i := len(u) - 1; i >= 0; i-- {
+		u[i]++
+		if u[i] != 0 {
+			return u
+		}
+	}
+	return uuid.Nil
+}
 
 // ownerProfileNow is the read of an owner's current profile (where they are):
 // a seam, so a test can make the lookup fail.
@@ -420,27 +516,33 @@ var ownerProfileNow = userDomain.GetActiveDgraphUserInfoByUUID
 
 // nudgeSignals is what a pass read: its candidate nudges; each owner's dedup
 // keys of the items whose scope couldn't be read (held: their nudges stay as
-// they are, neither raised nor closed); and whether the read was whole, not
-// cut off at nudgeMaxRows.
+// they are, neither raised nor closed); the owner the read started at
+// (from); whether it was whole to the last owner, not cut off at
+// nudgeMaxRows; when it was cut off, the owner it was cut in (the read is
+// ordered by owner, so everyone from `from` up to cutAt was read whole); and
+// where the next pass's read starts (nextActionablePage).
 type nudgeSignals struct {
 	candidates []candidateNudge
 	held       map[uuid.UUID][]string
+	from       uuid.UUID
 	complete   bool
+	cutAt      uuid.UUID
+	next       uuid.UUID
 }
 
 // gatherMemoryNudges turns actionable memory items (overdue commitments + stale
 // open questions) into candidate nudges. This is the first rule source; more
 // (blocked tasks, unreviewed PRs) can be appended here following the same shape.
-// It errs when the items are unread: then the pass knows nothing.
+// It reads one page, from where the walk is (nudgeWalk). It errs when the
+// items are unread: then the pass knows nothing.
 func gatherMemoryNudges(ctx context.Context, now time.Time) (nudgeSignals, error) {
-	overdueBefore := now
-	staleBefore := now.Add(-nudgeStaleAfter)
-
-	items, err := listActionable(ctx, overdueBefore, staleBefore, nudgeMaxRows)
+	from := nudgeWalkFrom()
+	items, err := listActionable(ctx, actionableRead(now, from))
 	if err != nil {
 		return nudgeSignals{}, err
 	}
-	out := nudgeSignals{held: map[uuid.UUID][]string{}, complete: len(items) < nudgeMaxRows}
+	out := nudgeSignals{held: map[uuid.UUID][]string{}, from: from}
+	out.cutAt, out.complete, out.next = nextActionablePage(items, nudgeMaxRows)
 
 	// PRIVACY GATE: ListActionableForDigest selects on owner_user_id only — an
 	// item's owner was a scope member when it was captured, but membership
@@ -458,6 +560,11 @@ func gatherMemoryNudges(ctx context.Context, now time.Time) (nudgeSignals, error
 			helpers.LogErrorWithContext(ctx, "nudge engine: clear %d stale owners failed: %v", len(stale), cerr)
 		}
 	}()
+	owners := make([]uuid.UUID, 0, len(items))
+	for _, di := range items {
+		owners = append(owners, di.OwnerID)
+	}
+	zones := ownerZonesOf(ctx, owners)
 	for _, di := range items {
 		it := di.Item
 		dedupKey := "memory:" + it.ID.String()
@@ -482,16 +589,16 @@ func gatherMemoryNudges(ctx context.Context, now time.Time) (nudgeSignals, error
 		// A commitment is nudged of only while it needs its person now: never
 		// undated, due today or later, or stale (commitmentNeedsMeNow). It is
 		// checked after the scope, so an owner who left is still detached.
-		if it.Kind == memoryModels.KindCommitment && !commitmentNeedsMeNow(it, now) {
+		if it.Kind == memoryModels.KindCommitment && !commitmentNeedsMeNow(it, now, zones.zoneOf(di.OwnerID)) {
 			continue
 		}
 		// A question likewise only while recently stale (questionNeedsMeNow).
-		if it.Kind == memoryModels.KindQuestion && !questionNeedsMeNow(it, now) {
+		if it.Kind == memoryModels.KindQuestion && !questionNeedsMeNow(it, now, zones.zoneOf(di.OwnerID)) {
 			continue
 		}
 		c := candidateNudge{
 			userID:     di.OwnerID,
-			sourceType: "memory",
+			sourceType: memoryNudgeSource,
 			sourceID:   it.ID.String(),
 			// Deep-link straight to THIS item (the panel reads ?item= to switch
 			// to the open view, scroll to, and highlight it) — not the generic
@@ -507,7 +614,7 @@ func gatherMemoryNudges(ctx context.Context, now time.Time) (nudgeSignals, error
 			c.priority = 1
 			due := ""
 			if it.DueAt != nil {
-				due = " (was due " + it.DueAt.Format("Jan 2") + ")"
+				due = " (was due " + memoryDueDay(*it.DueAt).Format("Jan 2") + ")"
 			}
 			c.title = "Overdue commitment"
 			c.body = templateNudge(ctx, fmt.Sprintf("You committed to: %s%s.", trimOneLine(it.Content, 200), due))

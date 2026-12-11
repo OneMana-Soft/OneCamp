@@ -30,6 +30,7 @@ import (
 	calendarBusiness "github.com/akashc777/OneCamp/business/Calendar"
 	_ "github.com/akashc777/OneCamp/business/CallRoom"  // hands the calendar its event calls
 	_ "github.com/akashc777/OneCamp/business/CallState" // hands business/LiveKit the event of a room's call
+	entityLinkBusiness "github.com/akashc777/OneCamp/business/EntityLink"
 	liveKitBusiness "github.com/akashc777/OneCamp/business/LiveKit"
 	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
 	settingsBusiness "github.com/akashc777/OneCamp/business/Settings"
@@ -129,7 +130,7 @@ func TestAnEventsCallRecapOnTheEventAndItsTasks(t *testing.T) {
 	if err := liveKitBusiness.EnsureCallSessionNode(ctx, key, room); err != nil {
 		t.Fatal(err)
 	}
-	liveKitBusiness.EndCallSession(ctx, key, time.Now().Add(-20*time.Minute))
+	liveKitBusiness.EndCallSession(ctx, key, time.Now().Add(-20*time.Minute), time.Now())
 
 	// The recap writes its words and items on the call's node, notes or none.
 	recap := recordingDomain.CallRecap{Text: "**📝 Summary**\n- We ship Friday.", Items: []recordingDomain.ActionItem{
@@ -178,7 +179,7 @@ func TestAnEventsCallRecapOnTheEventAndItsTasks(t *testing.T) {
 	if err := liveKitBusiness.EnsureCallSessionNode(ctx, otherKey, otherRoom); err != nil {
 		t.Fatal(err)
 	}
-	liveKitBusiness.EndCallSession(ctx, otherKey, time.Now().Add(-10*time.Minute))
+	liveKitBusiness.EndCallSession(ctx, otherKey, time.Now().Add(-10*time.Minute), time.Now())
 	if err := recordingDomain.RecordCallArtefacts(ctx, otherKey, "", "", recordingDomain.CallRecap{Text: "- Salaries rise 4%.",
 		Items: []recordingDomain.ActionItem{{Text: "Tell finance the new salaries"}}}); err != nil {
 		t.Fatal(err)
@@ -244,8 +245,13 @@ func TestAnEventsCallRecapOnTheEventAndItsTasks(t *testing.T) {
 		t.Errorf("the task's row, made as Sam: %d, %v", mine, err)
 	}
 	var linked int
-	if err := env.PG.QueryRow(`SELECT count(*) FROM calendar_event_files WHERE event_id = $1 AND ref_kind = 'task' AND ref_uuid = $2 AND deleted_at IS NULL`,
-		e.ID, made.TaskUUID).Scan(&linked); err != nil || linked != 1 {
+	links, err := entityLinkBusiness.EventLinks(context.Background(), []string{e.ID})
+	for _, l := range links[e.ID] {
+		if l.Kind == "task" && l.ID == made.TaskUUID {
+			linked++
+		}
+	}
+	if err != nil || linked != 1 {
 		t.Errorf("the task on the event: %d, %v; want its one link", linked, err)
 	}
 	if _, got := artefacts(maya); len(got) != 1 || got[0].ActionItems[0].Task != made.TaskUUID || got[0].ActionItems[1].Task != "" {

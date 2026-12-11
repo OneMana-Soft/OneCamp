@@ -42,6 +42,8 @@ func TestAFormulaIsCheckedAgainstItsFields(t *testing.T) {
 		{double, "Double", "{Quad} * 2", "its own value"},
 		{nil, "Loop", "{Loop} + 1", "its own value"},
 		{nil, "Bad", "{Nothing} + 1", "Nothing"},
+		// A table's column totals (claude-sheets-03) aren't a task's.
+		{nil, "Share", "{Hours} / SUM(ALL({Hours}))", "can't add up a column"},
 	} {
 		self := uuid.Nil
 		if c.self != nil {

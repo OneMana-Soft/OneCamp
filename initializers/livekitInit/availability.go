@@ -31,11 +31,13 @@ const (
 	// shorter than the 8s used at startup: this runs while a user waits for a page,
 	// whereas startup can afford to be patient.
 	probeTimeout = 2 * time.Second
-	// cacheKey — one subsystem, one entry.
-	cacheKey = "livekit-reachable"
 )
 
-// reachable caches the last probe result.
+// reachable caches the last probe result, by the host it probed (V-1304): an
+// answer is that host's own. Under one key for every host, the answer cached
+// for one LiveKit stood for another pointed at after it, so a host that was
+// down kept a working one dark for the TTL, and a working one vouched for a
+// host never asked. A server talks to one host, so it holds one entry.
 //
 // TTL-cached rather than a boolean set once at startup, and that matters for a case the
 // simple version gets wrong: OneMana's own deployment DOES run LiveKit, and if the
@@ -55,12 +57,13 @@ func Available() bool {
 	if LiveKitService.LiveKitClient == nil {
 		return false
 	}
-	if cached, ok := reachable.Get(cacheKey); ok {
+	host := LiveKitService.Config.HostURL
+	if cached, ok := reachable.Get(host); ok {
 		return cached
 	}
 
 	ok := probeReachable()
-	reachable.Set(cacheKey, ok)
+	reachable.Set(host, ok)
 	return ok
 }
 
@@ -80,7 +83,7 @@ func probeReachable() bool {
 // noteReachability seeds the cache from a result already obtained, so a successful startup
 // probe is not immediately repeated by the first config request.
 func noteReachability(ok bool) {
-	reachable.Set(cacheKey, ok)
+	reachable.Set(LiveKitService.Config.HostURL, ok)
 }
 
 // init announces calling to the feature registry that /config/client reports.

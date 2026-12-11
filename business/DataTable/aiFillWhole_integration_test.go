@@ -72,8 +72,15 @@ func (s *fillScene) withRows(n int) {
 // the person's: those their undo can name.
 func (s *fillScene) fillSets() []uuid.UUID {
 	s.t.Helper()
+	return s.fillSetsOf(s.w.me.UserID)
+}
+
+// fillSetsOf is the change sets of AI writes on the scene's table that are
+// actor's.
+func (s *fillScene) fillSetsOf(actor uuid.UUID) []uuid.UUID {
+	s.t.Helper()
 	rs, err := postgresInit.DBConn.SqlDB.QueryContext(s.w.ctx, `SELECT id FROM data_table_change_sets
-		WHERE table_id = $1 AND kind = 'ai' AND actor = $2 ORDER BY at`, s.tb.Id, s.w.me.UserID)
+		WHERE table_id = $1 AND kind = 'ai' AND actor = $2 ORDER BY at`, s.tb.Id, actor)
 	if err != nil {
 		s.t.Fatal(err)
 	}

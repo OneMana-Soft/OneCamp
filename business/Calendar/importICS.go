@@ -181,6 +181,13 @@ type icsGroup struct {
 	overrides []ics.Event
 	// file is the calendar file it first appears in.
 	file int
+	// davName is the name a CalDAV app gives it in a PUT (gcal-8 H6), kept
+	// on the row it is written to; "" for an import.
+	davName string
+	// guests, when set, is a CalDAV organiser's guest rule for the new row
+	// (davCreate: the edit's, members as members); else the import's
+	// (importedGuests).
+	guests func(series *models.Event, now time.Time) ([]models.Attendee, error)
 }
 
 // groupByUID gathers each file's events by UID, in the order they first
@@ -467,6 +474,7 @@ func (s *service) importGroup(ctx context.Context, me, calendar uuid.UUID, zone,
 	}
 	series.ID, series.CalendarID, series.CreatedBy = s.newID(), calendar, me
 	series.ICalUID, series.Source, series.Sequence = uid, sourceICS, 0
+	series.DAVName = g.davName
 	if subscribed {
 		series.Source, series.Transparency = sourceSubscribed, transparencyTransparent
 	}
@@ -478,6 +486,9 @@ func (s *service) importGroup(ctx context.Context, me, calendar uuid.UUID, zone,
 	b := batch{inserts: []*models.Event{series}, now: now, by: &me}
 	if !subscribed {
 		guests, err := importedGuests(series.ID, *ev, mine, now)
+		if g.guests != nil {
+			guests, err = g.guests(series, now)
+		}
 		if err != nil {
 			return nil, "Its guests couldn't be kept."
 		}
@@ -506,6 +517,9 @@ func (s *service) importGroup(ctx context.Context, me, calendar uuid.UUID, zone,
 		}
 	}
 	if err := s.store.apply(ctx, b); err != nil {
+		if g.davName != "" && helpers.IsUniqueViolationOn(err, "events_calendar_dav_name_key") {
+			return nil, whyDAVNameTaken // another app's create took the name first
+		}
 		helpers.LogErrorWithContext(ctx, "business/Calendar: an imported event couldn't be written: %v", err)
 		return nil, "It couldn't be saved."
 	}
@@ -692,5 +706,8 @@ func (s *service) overrideFromRemote(row, series *models.Event, rid, now time.Ti
 		row.Source, row.Transparency = sourceSubscribed, transparencyTransparent // never busy (calendar B8)
 	}
 	row.Changed = changesOf(inst.Event, row)
+	// Moved from its series' time, its guests are asked again: the one
+	// verdict an in-app move writes by (timesSetFor, V-816).
+	row.TimesSetAt = timesSetFor(inst.Event, row, now)
 	return len(row.Changed) > 0
 }

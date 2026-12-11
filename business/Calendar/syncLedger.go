@@ -51,6 +51,9 @@ type SyncLedgerRow struct {
 	ErrorClass   string     `json:"error_class,omitempty"`
 	Refusals     int        `json:"refusals"`
 	DeadSends    int        `json:"dead_sends"`
+	// OpenConflicts is how many of the link's sync conflicts its person
+	// hasn't kept or dismissed: a count, never a conflict's fields.
+	OpenConflicts int `json:"open_conflicts"`
 }
 
 // SyncLedger is a page of the workspace's links, and the next page's cursor.
@@ -118,7 +121,7 @@ func ledgerRowOf(r models.SyncLedgerRow, names map[string]*dgraphStruct.DgraphUs
 	st := statusOf(r.Link.Provider, &r.Link, now)
 	return SyncLedgerRow{ID: r.Link.ID.String(), Person: personNamed(r.Link.PersonID, names), Provider: st.Provider, Account: st.Account,
 		State: st.State, LastSyncedAt: st.LastSyncedAt, StaleSince: st.StaleSince, ErrorClass: syncErrorClass(st),
-		Refusals: r.Refusals, DeadSends: r.DeadSends}
+		Refusals: r.Refusals, DeadSends: r.DeadSends, OpenConflicts: r.OpenConflicts}
 }
 
 // SyncLedger is a page of the workspace's Google and Outlook links, for a

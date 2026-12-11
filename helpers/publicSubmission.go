@@ -45,3 +45,32 @@ func SubmissionDoor(ctx context.Context) string {
 	v, _ := ctx.Value(publicSubmissionKey{}).(string)
 	return v
 }
+
+// arrivalDoorKey marks work that files what a member sent in by a door other
+// than the board (the chat door: a message sent to a project's triage). Unlike
+// a public submission, a person the workspace knows asked for it, so nothing
+// downstream treats the words as a stranger's; only where it came from is
+// told (an SLA rule can name the door).
+type arrivalDoorKey struct{}
+
+// WithArrivalDoor marks ctx as filing what a member sent in through door
+// ("chat"). An empty door marks nothing.
+func WithArrivalDoor(ctx context.Context, door string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if door == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, arrivalDoorKey{}, door)
+}
+
+// ArrivalDoor is the door the work this ctx files came in by: a public
+// submission's (SubmissionDoor), else a member's (WithArrivalDoor), else "".
+func ArrivalDoor(ctx context.Context) string {
+	if door := SubmissionDoor(ctx); door != "" || ctx == nil {
+		return door
+	}
+	v, _ := ctx.Value(arrivalDoorKey{}).(string)
+	return v
+}

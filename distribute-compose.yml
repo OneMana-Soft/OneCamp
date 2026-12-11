@@ -174,7 +174,9 @@ services:
     # the old release wrote. Its free tier publishes only `latest`, so a digest, as for
     # tinyproxy and whisper. This manifest-list digest covers amd64 and arm64: the `latest`
     # built 2026-10-11, the one the integration tests pin. Bump the two together, deliberately.
-    image: cgr.dev/chainguard/minio@sha256:dc455cdd4db6e390b1b26514f15ff37681a777bf8dab41aac445a0259f751e56
+    # When the publisher prunes this pin, make falls back to :latest and says
+    # so in one line; MINIO_IMAGE (in .env) names another image instead.
+    image: ${MINIO_IMAGE:-cgr.dev/chainguard/minio@sha256:dc455cdd4db6e390b1b26514f15ff37681a777bf8dab41aac445a0259f751e56}
     # ROOT, AS BEFORE. The old image ran as root, so ./data/minio is root's on every
     # install. This image would run as uid 65532, which can't write there, and MinIO
     # refuses to start. Root keeps the files exactly as they are, with nothing to migrate.
@@ -243,7 +245,7 @@ services:
     logging: *default-logging
     # The MinIO image, for the mc it ships. Its own user, not root: this only
     # talks to MinIO over the network.
-    image: cgr.dev/chainguard/minio@sha256:dc455cdd4db6e390b1b26514f15ff37681a777bf8dab41aac445a0259f751e56
+    image: ${MINIO_IMAGE:-cgr.dev/chainguard/minio@sha256:dc455cdd4db6e390b1b26514f15ff37681a777bf8dab41aac445a0259f751e56}
     restart: "no"
     entrypoint: ["/bin/bash", "/minio-init.sh"]
     volumes:
@@ -689,7 +691,9 @@ services:
     # deliberately, which is the point. Upstream prunes the manifests it
     # replaces, so the 2026-08-31 pin (V-1382), the 2026-11-15 pin (30 Nov)
     # and the 2026-11-30 pin (2 Dec) stopped pulling.
-    image: hwdsl2/whisper-server@sha256:f6fdb19158c6cecd508f4530b2467fb017c24a5d09148652dae2bbc7198a7bae
+    # When the publisher prunes this pin, make falls back to :latest and says
+    # so in one line; WHISPER_IMAGE (in .env) names another image instead.
+    image: ${WHISPER_IMAGE:-hwdsl2/whisper-server@sha256:f6fdb19158c6cecd508f4530b2467fb017c24a5d09148652dae2bbc7198a7bae}
     restart: unless-stopped
     environment:
       # tiny | base | small | medium | large-v3-turbo | large-v3

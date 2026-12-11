@@ -112,11 +112,12 @@ func GetBriefing(ctx context.Context, userInfo *userModels.UserInfo) (*adapter.B
 
 	// Collect both, each bounded by the shared deadline.
 	resolver := newScopeResolver(userInfo)
+	loc, _ := readerZone(ctx)
 	for i := 0; i < 2; i++ {
 		select {
 		case it := <-itemsCh:
 			for _, m := range it.items {
-				v := toMemoryView(m)
+				v := toMemoryView(m, loc)
 				resolver.enrich(&v)
 				resp.OpenItems = append(resp.OpenItems, v)
 			}

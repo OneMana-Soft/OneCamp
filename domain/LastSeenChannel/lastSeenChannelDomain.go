@@ -64,11 +64,6 @@ func GetLastSeenChannel(ctx context.Context, userID, channelID uuid.UUID) (time.
 	return models.GetLastSeenChannel(ctx, userID, channelID)
 }
 
-// GetAllLastSeenChannelsForUser returns channel_id → last-seen for the user.
-func GetAllLastSeenChannelsForUser(ctx context.Context, userID uuid.UUID) (map[string]time.Time, error) {
-	return models.GetAllLastSeenChannelsForUser(ctx, userID)
-}
-
 // UnreadBoundaryInChannel is where the `unread` newest posts by others in a
 // channel start: the time of the oldest of them, the messages the reader's
 // unread count counted (GetLatestPostInChannelCountByUserID's rules: others'

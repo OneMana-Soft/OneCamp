@@ -321,3 +321,30 @@ func TestByOfSplitsWhoIsToldByHowTheyHeard(t *testing.T) {
 		t.Errorf("nobody decided: of %v rest %v, want none", of, rest)
 	}
 }
+
+// A call's ring is loud for whom its plan pushes to now, not for whom its
+// record newly told (CR-586 F1), as a DM's ring again is (business/Chat
+// loudNow): a second invite under the call's ring id records nothing new and
+// pushes nobody again, yet its ring is loud for Ann.
+func TestACallsRingIsLoudByItsPlanNotItsRecord(t *testing.T) {
+	rows, p := withFakes(t)
+	old := Notices
+	Notices = routerOn(&fakeInputs{levels: map[string]string{"me": "all", annID: "mention", boID: "mention"}, members: []string{"me", annID, boID}})
+	t.Cleanup(func() { Notices = old })
+	deliverThrough = func(_ context.Context, to []string, _ map[string]string, _ string) error {
+		p.through = append(p.through, slices.Clone(to))
+		return nil
+	}
+	ev := Event{ID: "call:ring", Cause: CauseCall, Actor: "me", Place: channel, Mentions: []string{annID},
+		Push: map[string]string{firebaseInit.FIREBASE_PUSH_DATA_TYPE: firebaseInit.FIREBASE_PUSH_DATA_TYPE_CHANNEL_CALL}}
+	told, loud := TellLoud(context.Background(), ev)
+	if !slices.Equal(Told(told), []string{annID}) || !slices.Equal(loud, []string{annID}) {
+		t.Fatalf("the first invite told %v, loud for %v; want Ann, loud", Told(told), loud)
+	}
+	n, pushes := len(rows.rows), len(p.through)
+	told, loud = TellLoud(context.Background(), ev)
+	if len(told) != 0 || !slices.Equal(loud, []string{annID}) || len(rows.rows) != n || len(p.through) != pushes {
+		t.Errorf("the second invite told %v, loud for %v (%d rows, %d pushes; were %d, %d); want nobody told or pushed again, Ann loud",
+			Told(told), loud, len(rows.rows), len(p.through), n, pushes)
+	}
+}

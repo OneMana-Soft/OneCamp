@@ -1,0 +1,20 @@
+-- no-transaction
+-- Migration 641 (airtable-16, V-521): the find's trigram index on
+-- data_table_row_text (migration 639), which answers a find's LIKE
+-- '%word%' for words of three letters or more (business/RowQuery
+-- searchSQL).
+--
+-- fastupdate is off: a row's write updates the index at once rather than
+-- adding to a pending list that every find reads through, and that only a
+-- vacuum empties (Postgres 12 never vacuums a table rows are only added
+-- to).
+--
+-- CONCURRENTLY: built without blocking the rows' writes; one statement per
+-- file, outside a transaction (sqlx reads the first line). A build that
+-- fails leaves an INVALID index, and finds read the rows until it is made
+-- (business/RowQuery find.go says so at start). A rerun skips it (IF NOT
+-- EXISTS) and records 641 as applied, so running the migrations again never
+-- mends it: make check_indexes names it and prints its repair (REINDEX
+-- INDEX CONCURRENTLY public.idx_table_rows_find;).
+-- store-choice: an index on data_table_rows, which is Postgres (STORE-OWNERSHIP.md: data_table_rows, class J), for a view's find over its own rows: no table, no column, no copy | dgraph-checked: connectDgraphDB.go types and predicates for DataTable, data_table, table_row, row, cell, find, search: no type for tables or rows (a row's page is a Doc whose doc_host_kind/doc_host_uuid name the row by id, docs D-18; untouched)
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_table_rows_find ON data_table_rows USING GIN (data_table_row_text("values") gin_trgm_ops) WITH (fastupdate = off);

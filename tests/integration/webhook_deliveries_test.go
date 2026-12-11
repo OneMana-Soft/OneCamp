@@ -20,6 +20,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -189,7 +190,14 @@ func TestAWebhookDeliveryArrivesThroughAFailureKeepsItsIDAndWaitsWhilePaused(t *
 		t.Fatalf("the webhook's log has %d tries, %d failed", logs, failures)
 	}
 
-	// 3. A replay sends the same delivery again.
+	// 3. A replay sends the same delivery again: one that failed, since one
+	// that arrived is never sent again (webhook_send_again_once_test.go).
+	if err := hooksBusiness.Replay(ctx, hook.Id, first.id); !errors.Is(err, hooksBusiness.ErrNotFailed) {
+		t.Fatalf("a delivery that arrived was sent again: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE webhook_deliveries SET state = 'dead', finished_at = NOW() WHERE id = $1`, first.id); err != nil {
+		t.Fatal(err)
+	}
 	if err := hooksBusiness.Replay(ctx, hook.Id, first.id); err != nil {
 		t.Fatal(err)
 	}

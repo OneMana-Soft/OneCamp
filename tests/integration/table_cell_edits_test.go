@@ -104,12 +104,13 @@ func (w *tableWorld) stored(tb *dataTableModel.DataTable, row uuid.UUID) map[str
 }
 
 // asMember serves h as who would reach it: signed in, with their account in
-// the request's context, as the auth middleware puts it.
+// the request's context, as the auth middleware puts it (a workspace admin's
+// account says so, as w.people has it).
 func (w *tableWorld) asMember(who string, method, path string, h http.HandlerFunc) *chi.Mux {
 	r := chi.NewRouter()
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-			info := userModels.UserInfo{UserPostgresInfo: userModels.User{Id: w.people[who].UserID}}
+			info := userModels.UserInfo{UserPostgresInfo: userModels.User{Id: w.people[who].UserID, IsAdmin: w.people[who].IsAdmin}}
 			next.ServeHTTP(rw, req.WithContext(context.WithValue(req.Context(), helpers.UserInfoContextKey, info)))
 		})
 	})

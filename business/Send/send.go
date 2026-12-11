@@ -20,9 +20,11 @@ import (
 	lastseenBusiness "github.com/akashc777/OneCamp/business/LastSeenChannel"
 	postBusiness "github.com/akashc777/OneCamp/business/Post"
 	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
+	v1api "github.com/akashc777/OneCamp/business/PublicAPI"
 	userBusiness "github.com/akashc777/OneCamp/business/User"
 	userDomain "github.com/akashc777/OneCamp/domain/User"
 	"github.com/akashc777/OneCamp/helpers"
+	"github.com/akashc777/OneCamp/models/dgexec"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	postgresStruct "github.com/akashc777/OneCamp/models/postgres"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
@@ -35,6 +37,13 @@ type Rejection struct {
 	Status int
 	Msg    string
 	Err    error
+	// Sight, for a no about the channel or person written to, is what the
+	// sender may know of them: Unseen for a channel they can't read
+	// (channelBusiness.CanRead) or no one they can write to (an id that names
+	// no one, a deactivated account), Seen for one they may know of. The app
+	// answers Status and Msg as it always has; the public API answers Sight
+	// (APIRefusal).
+	Sight v1api.Sight
 }
 
 func (r *Rejection) Error() string {
@@ -49,6 +58,21 @@ func AsRejection(err error) (*Rejection, bool) {
 	var r *Rejection
 	ok := errors.As(err, &r)
 	return r, ok
+}
+
+// APIRefusal is the rejection as the public API's one refusal, by its
+// Sight (a 403 is always about something the sender may know of), with its
+// words as the hint of a Seen one; nil for the rest (a request to fix: the
+// API answers it as the app does).
+func (r *Rejection) APIRefusal() *v1api.Error {
+	s := r.Sight
+	if s == 0 && r.Status == http.StatusForbidden {
+		s = v1api.Seen
+	}
+	if s == 0 {
+		return nil
+	}
+	return v1api.Refuse(s, r.Msg)
 }
 
 func reject(status int, msg string, err error) error {
@@ -138,10 +162,10 @@ func prepareChannelPost(ctx context.Context, user *userModels.UserInfo, in *post
 // its own way (a forward), so the rule has one copy.
 func MayPostIn(channel *dgraphStruct.DgraphChannel) *Rejection {
 	if channel == nil || helpers.IsSoftDeleted(channel.DeletedAt) {
-		return &Rejection{Status: http.StatusBadRequest, Msg: "Failed to get dgraph channel info"}
+		return &Rejection{Status: http.StatusBadRequest, Msg: "Failed to get dgraph channel info", Sight: v1api.Unseen}
 	}
 	if channel.IsMember == 0 {
-		return &Rejection{Status: http.StatusForbidden, Msg: "Not Authorised"}
+		return &Rejection{Status: http.StatusForbidden, Msg: "Not Authorised", Sight: v1api.SightOf(channelBusiness.CanRead(channel))}
 	}
 	// Announcement channels: only channel admins post; everyone reads.
 	if channel.PostPolicy == "admins_only" && channel.IsAdmin == 0 {
@@ -234,7 +258,13 @@ func PrepareDirectMessage(ctx context.Context, user *userModels.UserInfo, in *ch
 	}
 	to, err := userDomain.GetDgraphRecipientByUUID(ctx, in.ToUuid)
 	if err != nil || to == nil {
-		return nil, reject(http.StatusBadRequest, "Failed to info of  toUUID in req", err)
+		// An id that names no one is no one to write to; a read that failed
+		// is the server's, not the sender's to know.
+		rj := &Rejection{Status: http.StatusBadRequest, Msg: "Failed to info of  toUUID in req", Err: err}
+		if to == nil && (err == nil || errors.Is(err, dgexec.ErrNotFound)) {
+			rj.Sight = v1api.Unseen
+		}
+		return nil, rj
 	}
 	if rj := MayMessage(to); rj != nil {
 		return nil, rj
@@ -265,11 +295,14 @@ var TooManyForwardPlaces = fmt.Sprintf("A message can be forwarded to at most %d
 // carries no deletion time. PrepareDirectMessage asks it, and so does anything
 // that writes to a person its own way (a forward).
 func MayMessage(to *dgraphStruct.DgraphUser) *Rejection {
+	// No one, or an account no one signs into, is no one to write to
+	// (Unseen); an outside author is someone the sender may know of.
+	sight := v1api.SightOf(to != nil && !helpers.IsSoftDeleted(to.DeletedAt))
 	if e := principalBusiness.CanReceiveDirectMessage(to); !e.Allowed {
-		return &Rejection{Status: http.StatusBadRequest, Msg: "Cannot start a direct message with this user", Err: errors.New(e.Reason)}
+		return &Rejection{Status: http.StatusBadRequest, Msg: "Cannot start a direct message with this user", Err: errors.New(e.Reason), Sight: sight}
 	}
 	if to.DeletedAt != nil && !to.DeletedAt.IsZero() {
-		return &Rejection{Status: http.StatusBadRequest, Msg: "Failed to info of  toUUID in req"}
+		return &Rejection{Status: http.StatusBadRequest, Msg: "Failed to info of  toUUID in req", Sight: v1api.Unseen}
 	}
 	return nil
 }

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	userDomain "github.com/akashc777/OneCamp/domain/User"
+	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/helpers/safefetch"
 	model "github.com/akashc777/OneCamp/models/postgres/AIMCP"
 	ai "github.com/akashc777/OneCamp/services/AI"
@@ -87,6 +88,11 @@ type Client struct {
 	http       *http.Client
 	sessionID  string
 	nextID     int
+	// addedByAdmin is the reach it connects with, and adminReadErr the read
+	// of it that failed (then a member's reach), so a refusal as it connects
+	// is worded for whoever added the server (connectFailed).
+	addedByAdmin bool
+	adminReadErr error
 }
 
 // ErrAuthSecretUnreadable is returned when a server's stored auth secret cannot be decrypted.
@@ -106,7 +112,11 @@ var ErrAuthSecretUnreadable = errors.New(
 // wrong cause; if the remote does not refuse it, the auth was never enforced.
 //
 // What it may reach is decided as it connects: this server's own network only
-// when the server's creator is an admin now (safefetch.EndpointPolicy).
+// when the server's creator is an admin now (safefetch.EndpointPolicy). On a
+// read of that which failed, nothing is sent where the reach hangs on it, or
+// where no one may reach (helpers.ReachRefusedUnless); an address out of the
+// reach the read answered gets no client either, in the words whoever added
+// it sees. A name the check lets through is still checked as it connects.
 func NewClient(ctx context.Context, s *model.McpServer) (*Client, error) {
 	if s.AuthSecretUnreadable {
 		return nil, ErrAuthSecretUnreadable
@@ -115,13 +125,41 @@ func NewClient(ctx context.Context, s *model.McpServer) (*Client, error) {
 	if s.AuthHeaderName != nil {
 		authHeader = *s.AuthHeaderName
 	}
+	admin, readErr := creatorIsAdmin(ctx, s.CreatedBy)
+	admin, err := helpers.ReachRefusedUnless(ctx, "business/AIMCP NewClient", admin, readErr, func(admin bool) error {
+		if err := urlRefusal(s.URL, admin); err != nil {
+			return fmt.Errorf("could not connect: %s", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
 	return &Client{
-		url:        s.URL,
-		authType:   s.AuthType,
-		authHeader: authHeader,
-		authSecret: s.AuthSecret,
-		http:       newMCPHTTPClient(safefetch.EndpointPolicy(creatorIsAdmin(ctx, s.CreatedBy))),
+		url:          s.URL,
+		authType:     s.AuthType,
+		authHeader:   authHeader,
+		authSecret:   s.AuthSecret,
+		http:         newMCPHTTPClient(safefetch.EndpointPolicy(admin)),
+		addedByAdmin: admin,
+		adminReadErr: readErr,
 	}, nil
+}
+
+// connectFailed is a call that failed, in words. A refusal of where it tried
+// to connect is worded for whoever added the server, under the one address
+// rule (helpers.ConnectRefusedUnless): a name the address check let through
+// can still point inside the network as it connects. Where this call ran under
+// a member's reach because the admin read failed, a refusal an admin's reach
+// would lift hangs on that read (ours); one no one reaches is everyone's.
+func (c *Client) connectFailed(ctx context.Context, err error) error {
+	rerr := helpers.ConnectRefusedUnless(ctx, "business/AIMCP introspect", c.addedByAdmin, c.adminReadErr, err, func(words string) error {
+		return fmt.Errorf("could not connect: %s", words)
+	})
+	if rerr != nil {
+		return rerr
+	}
+	return fmt.Errorf("could not connect: %w", err)
 }
 
 // newMCPHTTPClient builds the outbound HTTP client for every MCP call. An MCP
@@ -136,8 +174,9 @@ var newMCPHTTPClient = func(p safefetch.Policy) *http.Client {
 	return safefetch.NewClient(p, requestTimeout)
 }
 
-// creatorIsAdmin reports whether a server's creator is an admin now. A seam.
-var creatorIsAdmin = userDomain.IsActiveAdmin
+// creatorIsAdmin reports whether a server's creator is an admin now, and a
+// read that failed (userDomain.ActiveAdmin). A seam.
+var creatorIsAdmin = userDomain.ActiveAdmin
 
 // jsonRPCRequest is a JSON-RPC 2.0 request envelope.
 type jsonRPCRequest struct {

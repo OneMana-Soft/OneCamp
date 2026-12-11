@@ -19,4 +19,7 @@ func TestContentLeavesARefusedReadAnswersItsOwnStatus(t *testing.T) {
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"label_forbids"`) || !strings.Contains(rec.Body.String(), "labelled Confidential") {
 		t.Fatalf("a refused read answered %d %s; want 403 with code label_forbids and its words", rec.Code, strings.TrimSpace(rec.Body.String()))
 	}
+	if body := rec.Body.String(); !strings.Contains(body, `"error":{"code":"forbidden"`) || !strings.Contains(body, `"hint":"This doc is labelled Confidential`) {
+		t.Fatalf("a refused read answered %s; want the one error shape, its words as the hint", strings.TrimSpace(body))
+	}
 }

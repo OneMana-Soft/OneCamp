@@ -116,6 +116,14 @@ func CreateResourceGrant(ctx context.Context, creatorUUID uuid.UUID, resourceTyp
 // board's (miro-33), under the docs' rule and hash (boardLinks.go). The link
 // is written with its password, never without it.
 func CreateLink(ctx context.Context, creatorUUID uuid.UUID, resourceType, resourceID, capability string, ttl time.Duration, neverExpires bool, password string) (*ResourceGrant, error) {
+	return createLink(ctx, creatorUUID, resourceType, resourceID, capability, ttl, neverExpires, password, "")
+}
+
+// createLink is CreateLink, and a board invite's grant when invitee is the
+// address it is for (InviteToBoard): every rule a link answers to, then the
+// invite's one write (guestModel.CreateInvite), which refuses a second live
+// invite to that address with ErrInviteLive.
+func createLink(ctx context.Context, creatorUUID uuid.UUID, resourceType, resourceID, capability string, ttl time.Duration, neverExpires bool, password, invitee string) (*ResourceGrant, error) {
 	if !settingsBusiness.GuestAccessEnabled() {
 		return nil, ErrGuestDisabled
 	}
@@ -156,7 +164,16 @@ func CreateLink(ctx context.Context, creatorUUID uuid.UUID, resourceType, resour
 	// workspace's cap to every link: permanence is only reachable by asking
 	// for it explicitly, and only while there is no cap (kinds.go).
 	expiresAt := linkLifetime(ctx, KindLink, time.Now(), ttl, neverExpires)
-	grantID, err := guestModel.CreateLockedGrant(ctx, hashToken(raw), resourceType, resourceID, cap, creatorUUID, expiresAt, passwordHash)
+	var grantID uuid.UUID
+	if invitee == "" {
+		grantID, err = guestModel.CreateLockedGrant(ctx, hashToken(raw), resourceType, resourceID, cap, creatorUUID, expiresAt, passwordHash)
+	} else {
+		var made bool
+		grantID, made, err = guestModel.CreateInvite(ctx, hashToken(raw), resourceType, resourceID, cap, creatorUUID, expiresAt, passwordHash, invitee)
+		if err == nil && !made {
+			err = ErrInviteLive
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

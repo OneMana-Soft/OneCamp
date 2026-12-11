@@ -9,7 +9,9 @@ import (
 
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
+	"github.com/akashc777/OneCamp/models/pgexec"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
+	"github.com/akashc777/OneCamp/models/taskread/generation"
 	"github.com/google/uuid"
 )
 
@@ -403,5 +405,51 @@ func TestAListThatCantSayWhatWaitsFails(t *testing.T) {
 	withWaiting(t, func(context.Context) (map[string]bool, error) { return nil, down })
 	if _, err := From(context.Background()); !errors.Is(err, down) {
 		t.Fatalf("a list read went on without knowing what waits: %v", err)
+	}
+}
+
+// A request with reads of its own sends its reader's decision reads with them
+// (Planned), and the decision takes what they read (Ahead): planned once, for
+// the request's own reader, never once its filter is asked for, never for a
+// system read or one with no place to keep it, and never seen by work
+// Detached from a read.
+func TestARequestPlansItsReadersDecisionReadsOnce(t *testing.T) {
+	withDecide(t, func(context.Context, string) (map[string]bool, error) { return nil, nil })
+	planned := map[string]int{}
+	was := Plan
+	Plan = func(_ context.Context, reader string) (any, pgexec.Planned) {
+		planned[reader]++
+		return "rows of " + reader, pgexec.Planned{Then: func() {}}
+	}
+	t.Cleanup(func() { Plan = was })
+	me := uuid.MustParse("5a5c00a8-0000-4000-8000-0000000000ab")
+	user := userModels.UserInfo{}
+	user.UserPostgresInfo.Id = me
+	signedIn := context.WithValue(context.Background(), helpers.UserInfoContextKey, user)
+	ctx := Install(signedIn)
+
+	if p := Planned(ctx); p.Then == nil || planned[me.String()] != 1 {
+		t.Fatalf("the reader's decision reads weren't planned: %d", planned[me.String()])
+	}
+	if a := Ahead(ctx); a != "rows of "+me.String() {
+		t.Fatalf("the decision doesn't take what was read ahead: %v", a)
+	}
+	if Ahead(ActingFor(ctx, other)) != nil {
+		t.Fatal("another reader took the request's reader's rows")
+	}
+	if Ahead(Detached(generation.Cacheable(ctx))) != nil {
+		t.Fatal("work detached from a read took the read's rows")
+	}
+	if _, err := From(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if p := Planned(ctx); p.Then != nil || planned[me.String()] != 1 {
+		t.Fatal("planned again once the request asked for its reader's filter")
+	}
+	if p := Planned(WithSystem(Install(signedIn))); p.Then != nil {
+		t.Fatal("planned a system read's decision")
+	}
+	if p := Planned(signedIn); p.Then != nil || Ahead(signedIn) != nil {
+		t.Fatal("planned with no place to keep what it read")
 	}
 }

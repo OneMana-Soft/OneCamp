@@ -20,7 +20,13 @@ const Over = `JOIN tasks t ON t.id = r.task_id
 func KeptOut(who string) string {
 	return `t.created_by IS DISTINCT FROM ` + who + `
 		AND (r.via_task_id IS NULL OR v.created_by IS DISTINCT FROM ` + who + `)
-		AND NOT EXISTS (SELECT 1 FROM task_restriction_grants g
+		AND NOT ` + NamedIn(who)
+}
+
+// NamedIn is whether who is let into a restricted task by name, over r (its
+// row): granted on it, or, for one restricted with another, on that one.
+func NamedIn(who string) string {
+	return `EXISTS (SELECT 1 FROM task_restriction_grants g
 		                WHERE g.task_id = COALESCE(r.via_task_id, r.task_id) AND g.user_id = ` + who + `
 		                AND ` + softDelete.Live("g") + `)`
 }

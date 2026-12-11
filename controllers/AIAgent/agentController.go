@@ -34,8 +34,11 @@ func actorFrom(r *http.Request) business.Actor {
 	}
 }
 
+// writeManageErr says why an agent change didn't happen. A check whose read
+// failed is ours: 500, its cause logged at the check (V-1285).
 func writeManageErr(w http.ResponseWriter, err error) {
 	switch {
+	case helpers.WriteCheckFailed(w, err, "agent"):
 	case business.IsForbidden(err):
 		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": "you can only manage agents you created"})
 	case business.IsNotFound(err):
@@ -218,7 +221,9 @@ func CreateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	a, err := business.CreateAgent(ctx, in, userInfo.UserPostgresInfo.Id)
 	if err != nil {
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": ai.ClientWords(ctx, err)})
+		if !helpers.WriteCheckFailed(w, err, "agent") {
+			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": ai.ClientWords(ctx, err)})
+		}
 		return
 	}
 	auditBusiness.Record(r, "agent.create", auditBusiness.CategorySettings,
@@ -631,6 +636,9 @@ func GetAgentInventory(w http.ResponseWriter, r *http.Request) {
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": inv})
 }
 
+// Seam for tests: the revoke, so its answers can be tested without a database.
+var revokeCredentialFn = business.RevokeCredential
+
 // RevokeInventoryCredential POST /agents/inventory/credentials/{id}/revoke
 //
 // An admin revoking someone else's credential is exactly the kind of change the
@@ -642,13 +650,20 @@ func RevokeInventoryCredential(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "invalid credential id"})
 		return
 	}
-	t, err := business.RevokeCredential(ctx, id, actorFrom(r))
+	t, err := revokeCredentialFn(ctx, id, actorFrom(r))
 	switch {
 	case business.IsForbidden(err):
 		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": "only an admin can revoke someone else's credential"})
 		return
-	case err != nil:
+	case errors.Is(err, helpers.ErrNotFound):
+		// Nothing live by that id: already revoked, expired or never there.
 		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": err.Error()})
+		return
+	case err != nil:
+		// The store failed, so the credential may still work: never "already
+		// gone" (CR-738 F2). The error goes to the log, never the body.
+		helpers.LogErrorWithContext(ctx, "controllers/RevokeInventoryCredential %s: %+v", id, err)
+		helpers.WriteRetryLater(w, "Couldn't revoke the credential.")
 		return
 	}
 	meta := map[string]interface{}{

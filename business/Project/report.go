@@ -85,14 +85,15 @@ type ReportProjectRef struct {
 }
 
 // Report is what the reports view draws. The weekly lists line up with weeks
-// (each week's Monday in the reader's zone, oldest first). hours is nil when
-// the time logged couldn't be read; on_time_percent is left out when nothing
-// done in the weeks shown had a due date.
+// (each week's Monday in the reader's zone, oldest first). hours is left out
+// when the time logged couldn't be read (omitzero, so WriteJSON's
+// nil-list-as-[] pass doesn't draw it as zero hours); on_time_percent is left
+// out when nothing done in the weeks shown had a due date.
 type Report struct {
 	Weeks       []string            `json:"weeks"`
 	Done        []int               `json:"done"`
 	Added       []int               `json:"added"`
-	Hours       []float64           `json:"hours"`
+	Hours       []float64           `json:"hours,omitzero"` // null = does not apply: the time logged couldn't be read
 	Open        int                 `json:"open"`
 	Overdue     int                 `json:"overdue"`
 	DueThisWeek int                 `json:"due_this_week"`

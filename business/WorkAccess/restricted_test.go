@@ -3,6 +3,7 @@ package business
 import (
 	"context"
 	"errors"
+	roleModel "github.com/akashc777/OneCamp/models/postgres/ProjectRole"
 	"testing"
 	"time"
 
@@ -122,7 +123,9 @@ func TestTheFilterHidesWhatTheRuleKeepsFromEachReader(t *testing.T) {
 			member(kept), member(underMine), member(underKept), member(underGranted), member(granted),
 		}, nil
 	}
-	rolesIn = func(context.Context, uuid.UUID, []uuid.UUID) (map[uuid.UUID]string, error) { return nil, nil }
+	rolesIn = func(context.Context, uuid.UUID, []uuid.UUID) (map[uuid.UUID]roleModel.Held, bool, error) {
+		return rolesOnly(nil), false, nil
+	}
 	editWho = func(context.Context, string) string { return EditMembers }
 	viaToken = func(context.Context) bool { return false }
 

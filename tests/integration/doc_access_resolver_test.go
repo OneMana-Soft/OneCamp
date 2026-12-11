@@ -485,6 +485,28 @@ func TestDocAccessResolver(t *testing.T) {
 		expect(t, secret, map[string]string{"zed": "none", "olu": "none"})
 	})
 
+	t.Run("S2 a doc is handed only to a member", func(t *testing.T) {
+		gone, bot := uuid.New(), uuid.New()
+		if _, err := env.PG.Exec(`INSERT INTO users (id, email_id, username, display_name, deleted_at, is_bot, is_external, created_at, updated_at) VALUES
+			($1, $3, 'gone-s2', 'gone', NOW(), false, false, NOW(), NOW()),
+			($2, $4, 'an-app-s2', 'An app', NULL, true, true, NOW(), NOW())`, gone, bot, gone.String()+"@example.test", bot.String()+"@bots.test"); err != nil {
+			t.Fatal(err)
+		}
+		dg.Mutate(t, []map[string]any{
+			{"uid": "_:gone", "dgraph.type": "User", "user_uuid": gone.String(), "user_name": "gone", "user_deleted_at": time.Now().UTC().Format(time.RFC3339)},
+			{"uid": "_:bot", "dgraph.type": "User", "user_uuid": bot.String(), "user_name": "An app", "is_bot": true, "is_external": true},
+		})
+		for name, to := range map[string]uuid.UUID{"a deactivated member": gone, "an app's bot": bot} {
+			handed := create("olu", "Kept", "", nil)
+			if got := call("olu", "POST", "/doc/access/transfer", docController.TransferDoc, map[string]any{"doc_uuid": handed, "to_user_uuid": to.String()}, nil); got.code != 400 {
+				t.Errorf("handing it to %s: %d %v, want 400", name, got.code, got.body)
+			}
+			if a := access("olu", handed).data(); a["owner"] != true {
+				t.Errorf("after handing it to %s, olu: %v, want still its owner", name, a)
+			}
+		}
+	})
+
 	t.Run("a doc is handed on, and its owner before keeps full access", func(t *testing.T) {
 		handed := create("olu", "Handed", "", nil)
 		if got := call("olu", "POST", "/doc/access/transfer", docController.TransferDoc, map[string]any{"doc_uuid": handed, "to_user_uuid": people["bea"].String()}, nil); got.code != 200 {

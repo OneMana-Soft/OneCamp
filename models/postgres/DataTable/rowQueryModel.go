@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	tableDomain "github.com/akashc777/OneCamp/domain/DataTable"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	"github.com/akashc777/OneCamp/models/pgexec"
@@ -131,6 +132,50 @@ func QueryRowWalk(ctx context.Context, table uuid.UUID, joins, where string, key
 	return out, err
 }
 
+// ErrLadderTooLong is a ladder's read that ran past its budget
+// (QueryRowLadder).
+var ErrLadderTooLong = errors.New("the ladder ran past its budget")
+
+// QueryRowLadder is the id of every every-th row of table's live rows that
+// meet where, in order (a view's order, as the one query sorts it): the
+// rungs a jump walks from (business/RowQuery ladder.go). One read of the
+// order's keys, without workers, within budget.
+func QueryRowLadder(ctx context.Context, table uuid.UUID, joins, where, order string, args []interface{}, every int, budget time.Duration) ([]uuid.UUID, error) {
+	q := tableDomain.RowLadderSQL(joins, where, order, every)
+	var out []uuid.UUID
+	stopped, err := inBudget(ctx, []string{pgexec.WithoutWorkers}, budget, func(ctx context.Context) (err error) {
+		out, err = pgexec.Query(ctx, q, func(r pgexec.Row) (id uuid.UUID, err error) {
+			err = r.Scan(&id)
+			return id, err
+		}, append([]interface{}{table}, args...)...)
+		return err
+	})
+	if stopped {
+		return nil, ErrLadderTooLong
+	}
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "models/QueryRowLadder err: %+v", err)
+	}
+	return out, err
+}
+
+// plannedForItsFind is a read's arguments, planned for its own run when
+// where holds a view's find (tableDomain.RowFindSQL). A find's statement
+// text is the same for every table and every word, and the pool prepares it
+// once a session; after five runs Postgres may keep the generic plan, which
+// reads the find's trigram index over every table's rows: after five counted
+// finds on a 100,000-row table, a 300-row table's count went from 5.5 ms to
+// 1,259 ms and read 100,030 index entries (CODE-REVIEWER-875). Planned for
+// its run, a find reads its own table's rows the way its words and its table
+// call for, as pgexec does inside a transaction that ran WithoutWorkers. A
+// read without a find keeps its session's plan.
+func plannedForItsFind(where string, args []interface{}) []interface{} {
+	if !strings.Contains(where, tableDomain.RowFindSQL) {
+		return args
+	}
+	return pgexec.PlannedEachRun(args...)
+}
+
 // keyedRows runs a window's query, offset rows in, in the transaction ctx
 // carries if any.
 func keyedRows(ctx context.Context, table uuid.UUID, joins, where string, keys []string, order string, args []interface{}, offset, limit int) ([]KeyedRow, error) {
@@ -159,7 +204,7 @@ func keyedRows(ctx context.Context, table uuid.UUID, joins, where string, keys [
 			}
 		}
 		return kr, nil
-	}, append([]interface{}{table}, args...)...)
+	}, plannedForItsFind(where, append([]interface{}{table}, args...))...)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "models/QueryRowWindow err: %+v", err)
 	}
@@ -171,7 +216,7 @@ func keyedRows(ctx context.Context, table uuid.UUID, joins, where string, keys [
 func CountRowsWhere(ctx context.Context, table uuid.UUID, where string, args []interface{}, limit int) (int, error) {
 	q := fmt.Sprintf(`SELECT COUNT(*) FROM (SELECT 1 FROM data_table_rows r
 		WHERE r.table_id = $1 AND r.deleted_at IS NULL AND (%s) LIMIT %d) n`, where, limit+1)
-	n, err := pgexec.Scalar[int](ctx, q, append([]interface{}{table}, args...)...)
+	n, err := pgexec.Scalar[int](ctx, q, plannedForItsFind(where, append([]interface{}{table}, args...))...)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "models/CountRowsWhere err: %+v", err)
 		return 0, err
@@ -206,7 +251,7 @@ func SummarizeRowsWhere(ctx context.Context, table uuid.UUID, joins, selects, wh
 	stopped, err := inBudget(ctx, nil, budget, func(ctx context.Context) error {
 		_, err := pgexec.Query(ctx, q, func(r pgexec.Row) (struct{}, error) {
 			return struct{}{}, scan(r)
-		}, append([]interface{}{table}, args...)...)
+		}, plannedForItsFind(where, append([]interface{}{table}, args...))...)
 		return err
 	})
 	if stopped {

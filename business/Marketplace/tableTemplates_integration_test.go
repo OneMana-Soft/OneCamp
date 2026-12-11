@@ -163,6 +163,13 @@ func TestBuiltinTableTemplatesInstallWhole(t *testing.T) {
 			if n := countOf(t, ctx, `SELECT count(*) FROM data_tables WHERE created_by = $1 AND deleted_at IS NULL`, who.UserPostgresInfo.Id); n != len(b.Tables) {
 				t.Fatalf("%s made %d tables for the member, want %d", b.Name, n, len(b.Tables))
 			}
+			// Its tables are in a base of the template's name, the member's
+			// own and private (airtable-17).
+			if n := countOf(t, ctx, `SELECT count(*) FROM data_tables d JOIN bases b ON b.id = d.base_id
+				WHERE d.created_by = $1 AND d.deleted_at IS NULL AND b.id::text = $2 AND b.name = $3 AND b.created_by = $1 AND b.visibility = 'private'`,
+				who.UserPostgresInfo.Id, res.BaseID, b.Name); n != len(b.Tables) {
+				t.Fatalf("%s put %d of its %d tables in the member's own private base %q", b.Name, n, len(b.Tables), res.BaseID)
+			}
 			tables := map[string]readTable{}
 			ids := map[string]uuid.UUID{}
 			for _, tb := range b.Tables {
@@ -358,6 +365,9 @@ func TestBuiltinTableTemplatesFailingInstallLeavesNothing(t *testing.T) {
 	}
 	if n := countOf(t, ctx, `SELECT count(*) FROM data_tables WHERE created_by = $1 AND deleted_at IS NULL`, id); n != 0 {
 		t.Errorf("a failed install left %d tables live", n)
+	}
+	if n := countOf(t, ctx, `SELECT count(*) FROM bases WHERE created_by = $1 AND deleted_at IS NULL`, id); n != 0 {
+		t.Errorf("a failed install left %d bases live", n)
 	}
 	for _, kind := range []string{"data_table_fields", "data_table_rows", "data_table_views"} {
 		if n := countOf(t, ctx, `SELECT count(*) FROM `+kind+` x JOIN data_tables t ON t.id = x.table_id

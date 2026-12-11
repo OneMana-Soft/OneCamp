@@ -241,7 +241,15 @@ func baseNotice(e resourceEventBusiness.Event, doc *dgraphStruct.DgraphDoc, c ca
 		Actor:         c.actor,
 		Agent:         c.agent,
 		Path:          "/app/doc/" + doc.Uuid,
+		About:         docAbout(doc),
 	}
+}
+
+// docAbout is what a notice that names doc is about, for its email to be
+// asked again at the send (business/Notification recheck.go): the doc, by
+// the person it is for. Whoever can't read it by then isn't emailed it.
+func docAbout(doc *dgraphStruct.DgraphDoc) *notificationBusiness.About {
+	return &notificationBusiness.About{Kind: notificationBusiness.AboutDoc, Item: doc.Uuid, Heard: notifylevel.Named}
 }
 
 // tellMentioned tells readers newly mentioned, and asks the mention's author
@@ -264,7 +272,6 @@ func tellMentioned(ctx context.Context, e resourceEventBusiness.Event, doc *dgra
 	n.DedupKey = "doc.mentioned|" + doc.Uuid + "|" + day(e.At)
 	n.Email = notificationBusiness.EventDocMention
 	// Its email is asked again at the send: the doc, as someone it names.
-	n.About = &notificationBusiness.About{Kind: notificationBusiness.AboutDoc, Item: doc.Uuid, Heard: notifylevel.Named}
 	if c.actor != nil {
 		n.Title = c.who() + " mentioned you in " + titleOf(doc)
 	} else {
@@ -581,11 +588,11 @@ func tellAnswered(ctx context.Context, e resourceEventBusiness.Event, doc *dgrap
 	}
 	switch {
 	case approved && readable:
-		n.ResourceTitle, n.Actor, n.Agent = doc.Title, c.actor, c.agent
+		n.ResourceTitle, n.Actor, n.Agent, n.About = doc.Title, c.actor, c.agent, docAbout(doc)
 		n.Title = c.who() + " approved your request for ‘" + titleOf(doc) + "’" + c.forWhom()
 		n.Body = levelLine(level)
 	case readable:
-		n.ResourceTitle = doc.Title
+		n.ResourceTitle, n.About = doc.Title, docAbout(doc)
 		n.Title = "Your request to " + askVerb(level) + " ‘" + titleOf(doc) + "’ wasn't approved"
 		n.Body = "You can ask again, with a note that says why you need it."
 	case approved:

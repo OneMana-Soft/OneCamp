@@ -14,7 +14,6 @@ package docController
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -31,8 +30,8 @@ import (
 	business "github.com/akashc777/OneCamp/business/Doc"
 	guestBusiness "github.com/akashc777/OneCamp/business/Guest"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
+	"github.com/akashc777/OneCamp/controllers/httpx"
 	domain "github.com/akashc777/OneCamp/domain/Doc"
-	userDomain "github.com/akashc777/OneCamp/domain/User"
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	accessModels "github.com/akashc777/OneCamp/models/postgres/Access"
@@ -100,37 +99,32 @@ func decideFor(ctx context.Context, w http.ResponseWriter, who accessBusiness.Su
 	return d, true
 }
 
-// demoAccessMsg is why the demo keeps who may open its own docs, and their
-// owners and locks, from its shared visitor.
-const demoAccessMsg = "Everyone who opens the demo shares this doc, so who can open it can't be changed here. " +
-	"Anything you make yourself, you can share."
-
 // demoRequestMsg is why the demo's shared visitor can't ask for access.
 const demoRequestMsg = "Everyone who opens the demo shares this account, so it can't ask for access to anyone's doc. " +
 	"Install OneCamp free to try sharing with your own team."
 
-// demoKeepsDoc says whether the demo keeps a doc's sharing from the person:
-// they are the demo's shared visitor, and it is one of the demo's own docs
-// (business/DemoGuard), which every visitor after them opens.
+// docCreated is when the doc was made, as the demo's lock asks it: nil when
+// it can't be read, which the lock counts as the demo's.
+func docCreated(ctx context.Context, user userModels.UserInfo, docUUID string) func() *time.Time {
+	return func() *time.Time {
+		if rows, err := business.DocRows(ctx, []string{docUUID}, user.UserDgraphInfo.Uid); err == nil && len(rows) > 0 {
+			return rows[0].CreatedAt
+		}
+		return nil
+	}
+}
+
+// demoKeepsDoc says whether the demo keeps a doc's sharing from the person
+// (httpx.DemoKeepsSharing): one of its own docs, which every visitor after
+// them opens.
 func demoKeepsDoc(ctx context.Context, user userModels.UserInfo, docUUID string) bool {
-	if !helpers.IsDemoVisitor(user.UserPostgresInfo.EmailID) {
-		return false
-	}
-	var created *time.Time
-	if rows, err := business.DocRows(ctx, []string{docUUID}, user.UserDgraphInfo.Uid); err == nil && len(rows) > 0 {
-		created = rows[0].CreatedAt
-	}
-	return demoGuard.KeepsFromVisitor(user.UserPostgresInfo.EmailID, created)
+	return httpx.DemoKeepsSharing(user, docCreated(ctx, user, docUUID))
 }
 
 // refuseDemo answers, and reports, a change to one of the demo's own docs by
-// its shared visitor.
+// its shared visitor (httpx.RefuseDemoSharing).
 func refuseDemo(ctx context.Context, w http.ResponseWriter, user userModels.UserInfo, docUUID string) bool {
-	if !demoKeepsDoc(ctx, user, docUUID) {
-		return false
-	}
-	helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"code": "demo", "msg": demoAccessMsg})
-	return true
+	return httpx.RefuseDemoSharing(w, user, docCreated(ctx, user, docUUID))
 }
 
 // canRequest says whether a request from the person for more access to a
@@ -534,23 +528,6 @@ func revokeGuestLinks(ctx context.Context, docUUID string) int {
 	return len(guestBusiness.RevokeGrants(ctx, ids))
 }
 
-// activeMember says whether a person is someone in the workspace a doc can be
-// handed to: an active member, not a guest or a bot.
-func activeMember(ctx context.Context, userUUID string) (bool, error) {
-	id, err := uuid.Parse(userUUID)
-	if err != nil {
-		return false, nil
-	}
-	u, err := userDomain.GetActiveUserWithAdminFlagByUserUUID(ctx, id)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		return false, err
-	}
-	return u != nil && u.Id == id && u.IsMember(), nil
-}
-
 // TransferDoc hands a doc to someone else in the workspace (POST
 // /doc/access/transfer {doc_uuid, to_user_uuid}): for its owner, who keeps
 // full access.
@@ -571,16 +548,11 @@ func TransferDoc(w http.ResponseWriter, r *http.Request) {
 	if refuseDemo(ctx, w, user, in.DocUUID) {
 		return
 	}
-	member, err := activeMember(ctx, in.ToUserUUID)
-	if err != nil {
-		accessFailed(ctx, w, "TransferDoc", err)
-		return
-	}
-	if !member {
-		badRequest(w, "A doc can be handed only to someone in this workspace.")
-		return
-	}
 	if err := accessBusiness.Rules.Transfer(ctx, who, docRes(in.DocUUID), strings.ToLower(in.ToUserUUID)); err != nil {
+		if errors.Is(err, accessBusiness.ErrNoSuchPrincipal) {
+			badRequest(w, "A doc can be handed only to someone in this workspace.")
+			return
+		}
 		accessFailed(ctx, w, "TransferDoc", err)
 		return
 	}
@@ -942,12 +914,9 @@ func RemoveDocComment(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, "Say which comment to remove.")
 		return
 	}
+	// Nothing by that id is the 404 below; a read that failed, one to try again.
 	c, err := commentBusiness.GetDgraphDocCommentInfoByUUID(ctx, commentUUID.String(), who.UserUID)
-	if err != nil {
-		// The read says the same for a comment that isn't there and a graph
-		// that didn't answer, so this answers as the route always has.
-		helpers.LogErrorWithContext(ctx, "controllers/RemoveDocComment %s: %+v", commentUUID, err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Couldn't remove the comment. Try again."})
+	if helpers.WriteFailedRead(w, r, err, "comment", "controllers/RemoveDocComment") {
 		return
 	}
 	if c == nil || c.Doc == nil || c.Doc.Uuid == "" || c.CommentBy == nil {
@@ -978,7 +947,7 @@ func RemoveDocComment(w http.ResponseWriter, r *http.Request) {
 	}
 	// The demo's own comments stay for every visitor after this one.
 	if !author && demoGuard.KeepsFromVisitor(user.UserPostgresInfo.EmailID, c.CreatedAt) {
-		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"code": "demo", "msg": demoAccessMsg})
+		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"code": "demo", "msg": helpers.DemoSharingMsg})
 		return
 	}
 	if err := business.DeleteDocComment(ctx, commentUUID, c.Doc.Uuid, c); err != nil {

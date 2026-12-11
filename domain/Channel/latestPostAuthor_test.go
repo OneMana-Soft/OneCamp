@@ -1,7 +1,6 @@
 package domain
 
 import (
-	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -15,12 +14,11 @@ import (
 // instead of "Guests: [Priya (Acme) (guest)]text". Every latest-post query
 // must select them, or that list falls back to the bot's name and the label.
 func TestChannelListLatestPostNamesItsAuthor(t *testing.T) {
-	src, err := os.ReadFile("channelDomain.go")
-	if err != nil {
-		t.Fatal(err)
-	}
 	latest := regexp.MustCompile(`(?s)ch_posts @filter\(not gt\(post_deleted_at, "1970-01-01T00:00:00Z"\)\) \(orderdesc: post_created_at, first: 1\) \{.*?post_by \{(.*?)\}`)
-	blocks := latest.FindAllStringSubmatch(string(src), -1)
+	var blocks [][]string
+	for _, src := range packageSources(t) { // channelDomain.go, and ChannelList's channelList.go
+		blocks = append(blocks, latest.FindAllStringSubmatch(src, -1)...)
+	}
 	if len(blocks) == 0 {
 		t.Fatal("no latest-post query found; has the channel list moved?")
 	}

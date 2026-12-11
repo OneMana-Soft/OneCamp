@@ -16,6 +16,9 @@ func TestVerifyRunClaims(t *testing.T) {
 		{"failed write + 'successfully' → correct", "Successfully assigned the task to Sam.", []string{"assign_task"}, true},
 		{"empty draft → no correction", "", []string{"create_task"}, false},
 		{"failed write + acknowledges partial → no correction", "Updated the doc, but assigning failed — please retry.", []string{"assign_task"}, false},
+		// The one claim check of services/AI, plus the run's completion words.
+		{"failed create + 'I've booked' → correct", "I've booked the review for Thursday at 10:00.", []string{"calendar_create_event"}, true},
+		{"failed create + a teammate's work → no correction", "Kai scheduled it yesterday.", []string{"calendar_create_event"}, false},
 	}
 	for _, c := range cases {
 		got := verifyRunClaims(c.draft, c.failedWr)

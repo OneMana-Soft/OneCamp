@@ -74,7 +74,7 @@ func ConnectLiveKit(config *LiveKitConfigStruct) (err error) {
 		return
 	}
 
-	_, err = LiveKitService.EgressClient.ListEgress(ctx, &livekit.ListEgressRequest{})
+	_, err = LiveKitService.ListEgresses(ctx, &livekit.ListEgressRequest{})
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "liveKitInit/ConnectLiveKit: Failed to connect to LiveKit Egress service")
 		noteReachability(false)
@@ -235,7 +235,7 @@ func (s *LiveKitServiceStruct) startRecording(ctx context.Context, roomName, use
 	}
 
 	// 2. Check if already recording
-	running, err := s.runningEgresses(ctx, roomName)
+	running, err := s.ListEgresses(ctx, &livekit.ListEgressRequest{RoomName: roomName, Active: true})
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to check active recordings: %w", err)
 	}
@@ -308,7 +308,7 @@ func (s *LiveKitServiceStruct) StopRecording(ctx context.Context, roomName strin
 	// RecorderEntrance).
 	forgetStageTicket(ctx, roomName)
 
-	running, err := s.runningEgresses(ctx, roomName)
+	running, err := s.ListEgresses(ctx, &livekit.ListEgressRequest{RoomName: roomName, Active: true})
 	if err != nil {
 		return nil, fmt.Errorf("failed to list egress for room: %w", err)
 	}
@@ -426,7 +426,7 @@ func (s *LiveKitServiceStruct) ClearStaleRecording(ctx context.Context, room, en
 			return nil, nil
 		}
 		if ended == "" || named != ended {
-			running, err := s.runningEgresses(ctx, room)
+			running, err := s.ListEgresses(ctx, &livekit.ListEgressRequest{RoomName: room, Active: true})
 			if err != nil || len(running) > 0 {
 				return nil, err
 			}
@@ -436,10 +436,19 @@ func (s *LiveKitServiceStruct) ClearStaleRecording(ctx context.Context, room, en
 	return cleared, err
 }
 
-// runningEgresses answers the recordings running in a room: starting, active
-// or ending, as LiveKit lists them.
-func (s *LiveKitServiceStruct) runningEgresses(ctx context.Context, room string) ([]*livekit.EgressInfo, error) {
-	list, err := s.EgressClient.ListEgress(ctx, &livekit.ListEgressRequest{RoomName: room, Active: true})
+// ErrNoEgressClient is a server with no egress service to ask.
+var ErrNoEgressClient = errors.New("livekit: no egress client")
+
+// ListEgresses answers what LiveKit lists of its egresses for req: the one of
+// an id, a room's, or with Active only those still running (starting, active
+// or ending). Every listing of egresses goes through here. An egress id
+// LiveKit doesn't know, never ran or forgot a day after it ended, is an error
+// (NotFound), as LiveKit answers it: the caller decides nothing from it.
+func (s *LiveKitServiceStruct) ListEgresses(ctx context.Context, req *livekit.ListEgressRequest) ([]*livekit.EgressInfo, error) {
+	if s.EgressClient == nil {
+		return nil, ErrNoEgressClient
+	}
+	list, err := s.EgressClient.ListEgress(ctx, req)
 	if err != nil {
 		return nil, err
 	}

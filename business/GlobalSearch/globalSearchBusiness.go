@@ -26,6 +26,25 @@ type GlobalSearchPagination struct {
 	Total  int            `json:"total"`
 }
 
+// CountedPage is a page of exactly hits, counted from them alone: Totals by
+// the kind each is, Total how many there are, and no page after it. It is
+// how a search page cut for a narrower reader answers (an app held to the
+// places it was added to, controllers/V1): the page it was cut from was
+// counted, and paged, over what the token's owner reaches, so its counts and
+// its "more" would tell the reader how much it can't see.
+func CountedPage(hits []*openSearchStruct.GlobalSearchOpenSearchResp) GlobalSearchPagination {
+	totals := map[string]int{}
+	for _, h := range hits {
+		if h == nil {
+			continue
+		}
+		if kind := kindOfHit(h); kind != "" {
+			totals[kind]++
+		}
+	}
+	return GlobalSearchPagination{Page: hits, Totals: totals, Total: len(hits)}
+}
+
 // GetUnifiedGlobalSearch is the first page of the unified search.
 func GetUnifiedGlobalSearch(ctx context.Context, who accessBusiness.Subject, userEmail string, userChannels []*dgraphStruct.DgraphChannel, userProjects []*dgraphStruct.DgraphProject, userTeams []*dgraphStruct.DgraphTeam, searchText string) (searchPage GlobalSearchPagination, err error) {
 	return GetUnifiedGlobalSearchPage(ctx, who, userEmail, userChannels, userProjects, userTeams, searchText, "", Within{})

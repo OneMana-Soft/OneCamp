@@ -22,7 +22,9 @@ import (
 // way the operator needs the real reason.
 //
 // What it may reach is decided now: this server's own network only when the
-// person who set the agent up is an admin (safefetch.EndpointPolicy).
+// person who set the agent up is an admin (safefetch.EndpointPolicy), under
+// the one rule (remoteReach): on an admin read that failed it runs under a
+// member's reach, or not at all where the answer hangs on that read (V-1431).
 func remoteProvider(ctx context.Context, agent *model.AiAgent, runID string) (ai.RemoteBrain, error) {
 	if agent.AGUIAuthUnreadable {
 		return nil, fmt.Errorf("the remote agent's secret cannot be read (usually an AI_CONFIG_KEK change); re-enter it in the agent's settings")
@@ -37,18 +39,30 @@ func remoteProvider(ctx context.Context, agent *model.AiAgent, runID string) (ai
 		if err := ai.CardKeepsSecretHome(agent.AGUIEndpoint, card.Endpoint, agent.AGUIAuthSecret); err != nil {
 			return nil, fmt.Errorf("%s", unwrapDialError(err.Error()))
 		}
-		return ai.NewA2AProvider(card.Endpoint, agent.AGUIAuthHeader, agent.AGUIAuthSecret, runID, card.ProtocolVersion, remotePolicy(ctx, agent)), nil
+		admin, err := runReach(ctx, agent, card.Endpoint)
+		if err != nil {
+			return nil, err
+		}
+		return ai.NewA2AProvider(card.Endpoint, agent.AGUIAuthHeader, agent.AGUIAuthSecret, runID, card.ProtocolVersion, safefetch.EndpointPolicy(admin)), nil
 	}
-	return ai.NewAGUIProvider(agent.AGUIEndpoint, agent.AGUIAuthHeader, agent.AGUIAuthSecret, runID, remotePolicy(ctx, agent)), nil
+	admin, err := runReach(ctx, agent, agent.AGUIEndpoint)
+	if err != nil {
+		return nil, err
+	}
+	return ai.NewAGUIProvider(agent.AGUIEndpoint, agent.AGUIAuthHeader, agent.AGUIAuthSecret, runID, safefetch.EndpointPolicy(admin)), nil
 }
 
 // creatorIsAdmin reports whether the person who set an agent up is an admin
-// now. A seam.
-var creatorIsAdmin = userDomain.IsActiveAdmin
+// now, or that the read failed (userDomain.ActiveAdmin). A seam.
+var creatorIsAdmin = userDomain.ActiveAdmin
 
-// remotePolicy is what an agent's remote may reach (safefetch.EndpointPolicy).
-func remotePolicy(ctx context.Context, agent *model.AiAgent) safefetch.Policy {
-	return safefetch.EndpointPolicy(creatorIsAdmin(ctx, &agent.CreatedBy))
+// runReach is what a run of agent may reach at endpoint (remoteReach): the
+// reach it answers already holds the read's error, a member's on a failed
+// read. The error itself is for wording a refusal as a save or a check
+// connects; a run reports its own transport errors as the run's.
+func runReach(ctx context.Context, agent *model.AiAgent, endpoint string) (bool, error) {
+	admin, _, err := remoteReach(ctx, agent.CreatedBy, endpoint)
+	return admin, err
 }
 
 // remoteLabel is how a run and the audit log name a remote brain: the protocol

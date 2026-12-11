@@ -21,9 +21,11 @@ import (
 	mqttBusiness "github.com/akashc777/OneCamp/business/Mqtt"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	rowLedger "github.com/akashc777/OneCamp/business/RowLedger"
+	rowQuery "github.com/akashc777/OneCamp/business/RowQuery"
 	position "github.com/akashc777/OneCamp/business/Tree/position"
 	webhookBusiness "github.com/akashc777/OneCamp/business/Webhook"
 	"github.com/akashc777/OneCamp/helpers"
+	"github.com/akashc777/OneCamp/models/pgexec"
 	model "github.com/akashc777/OneCamp/models/postgres/DataTable"
 	"github.com/google/uuid"
 )
@@ -55,6 +57,35 @@ func newChangeSet(ctx context.Context, table uuid.UUID, actor Actor, kind rowLed
 		cs.Agent = agent
 	}
 	return cs
+}
+
+// ruled is the Committing every write to t's rows passes, as a: its edit
+// rules (editRules, every read in the write's transaction), the rules of the
+// tables at the far end of the links it changed (linksEditRules), then the
+// ledger's observers (observe). A refusal undoes the write. The rules take
+// t's fields from the write when it read them for its cells
+// (rowQuery.FieldsRead: a new row's defaults, and which field shows a link
+// where), and read them in its transaction only when it didn't.
+func ruled(t *model.DataTable, a Actor) model.Committing {
+	return func(ctx context.Context, tx *sql.Tx, cs *model.ChangeSet) error {
+		read := editReads{
+			rules: func(tables []uuid.UUID) (map[uuid.UUID]*model.EditRules, error) {
+				return model.EditRulesOfTables(ctx, tx, tables)
+			},
+			owners: func(asked []model.RowsAsked) (map[uuid.UUID]map[uuid.UUID]model.RowOwner, error) {
+				return model.RowOwnersOfTables(ctx, tx, asked)
+			},
+		}
+		fields, _ := rowQuery.FieldsRead(ctx, t.Id, rowLedger.ChangeKind(cs.Kind))
+		inTx := pgexec.WithTx(ctx, tx) // the fields and tables the rules read, too
+		if err := tablesEditRules(inTx, read, a, []tableCells{{t: t, changes: cs.Changes, fields: fields}}); err != nil {
+			return err
+		}
+		if err := linksEditRules(inTx, read, t, fields, a, cs); err != nil {
+			return err
+		}
+		return observe(ctx, tx, cs)
+	}
 }
 
 // observe runs the ledger's observers in a write's transaction, once its
@@ -238,6 +269,11 @@ func rowsByEvent(cs *model.ChangeSet) (created, updated, deleted, restored []uui
 // import, form or system, as Airtable's fromSources) and who made it
 // (actor_id, and agent_id when an agent acted for them), so a sync tells
 // its own writes from everyone else's; a change by no one names no one.
+// source keeps the values it has always had: an edit OneCamp's AI made in
+// the app for the person who asked, recorded as ai since claude-sheets-02,
+// still says agent, as it did before the ledger told the two apart, and
+// says ai in source_detail, a key of its own that only it sends
+// (webhookSource).
 // Only webhooks whose owners can open the table are sent it (V-457,
 // business/Webhook reach.go). A field's change (an option renamed, a
 // type changed) may change every row: it names at most maxBatch, and
@@ -281,7 +317,11 @@ func rowsChanged(t *model.DataTable, cs *model.ChangeSet) map[string]interface{}
 		"row_field_ids":    rowFields,
 	}
 	if cs.ActorKind != "" {
-		out["source"] = cs.ActorKind
+		source, detail := webhookSource(cs.ActorKind)
+		out["source"] = source
+		if detail != "" {
+			out["source_detail"] = detail
+		}
 	}
 	if cs.Actor != uuid.Nil {
 		out["actor_id"] = cs.Actor.String()
@@ -290,6 +330,18 @@ func rowsChanged(t *model.DataTable, cs *model.ChangeSet) map[string]interface{}
 		out["agent_id"] = cs.Agent.String()
 	}
 	return out
+}
+
+// webhookSource is what a table's webhook says a change came from, for a
+// change set's actor kind: the kind itself, but agent for OneCamp's AI in
+// the app (ai), which the webhook's source said before the ledger recorded
+// it apart from an agent; detail is ai then, and "" for every other kind.
+// A consumer matching on source sees no value it hasn't seen before. Pure.
+func webhookSource(kind string) (source, detail string) {
+	if kind == string(rowLedger.ActorAI) {
+		return string(rowLedger.ActorAgent), kind
+	}
+	return kind, ""
 }
 
 // liveChanged is the one live message a change set of many rows sends on its
@@ -376,11 +428,20 @@ func cellsChanged(cs *model.ChangeSet, row uuid.UUID) []string {
 }
 
 // changedIn is the fields whose cells a change set changed: what a row's AI
-// columns that read them refill for.
+// columns that read them refill for. A row it made changed every cell it was
+// made with, as CreateRow's new row did (differentCells from no cells), so a
+// batch's new rows are filled with its changed rows, in its one autofill; a
+// row it deleted or brought back (CreatedCells nil) changed none.
 func changedIn(cs *model.ChangeSet, row uuid.UUID) map[string]bool {
 	out := map[string]bool{}
 	for _, c := range cs.Changes {
-		if c.Row == row && c.Field != model.WholeRow && c.Field != model.FieldPosition && !strings.HasPrefix(c.Field, model.LinksPrefix) {
+		switch {
+		case c.Row != row || c.Field == model.FieldPosition || strings.HasPrefix(c.Field, model.LinksPrefix):
+		case c.Field == model.WholeRow:
+			for f := range differentCells(nil, c.CreatedCells()) {
+				out[f] = true
+			}
+		default:
 			out[c.Field] = true
 		}
 	}

@@ -29,6 +29,26 @@ var openChat = `WITH before AS (
 	)
 	SELECT unread FROM before`
 
+// unreadChat is how many messages are unread in a conversation for its
+// reader, by the read state's one rule, without marking anything: openChat's
+// count (its "before"), which a read made ahead of the open says (UnreadChat).
+// It is written out, not spliced into openChat, so the soft-delete guard
+// (helpers/softDeleteReadGuard_test.go) still reads the rule's deletion
+// filter through openChat: one splice deeper and it stops reading. A test
+// holds the two the same (TestAReadAheadCountsAsAnOpenDoes).
+var unreadChat = `
+		SELECT COUNT(m.id) AS unread
+		FROM last_seen_chat lsc
+		JOIN chats m ON ` + readStateModels.Chat.Unread() + `
+		WHERE lsc.user_id = $1::uuid AND lsc.grp_id = $2::varchar`
+
+// UnreadChat says how many messages are unread in grouping for who, as
+// OpenChat would, and marks nothing: a read made ahead of the open
+// (helpers.IsReadAhead) leaves the marker where it is.
+func UnreadChat(ctx context.Context, who uuid.UUID, grouping string) (int, error) {
+	return pgexec.Scalar[int](ctx, unreadChat, who, grouping)
+}
+
 // OpenChat marks grouping read for who as of at, and says how many messages
 // were unread there just before: one statement.
 func OpenChat(ctx context.Context, who uuid.UUID, grouping string, at time.Time) (int, error) {

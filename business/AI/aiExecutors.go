@@ -566,36 +566,42 @@ func peopleByNameAndHandle(people []*dgraphStruct.DgraphUser) string {
 }
 
 // loadTaskForUpdate loads a task as the acting user and enforces the check
-// the task-update HTTP endpoints use (Work Access), so an agent action can
-// never do more than the user could do by hand.
-func loadTaskForUpdate(ctx context.Context, taskUUIDStr, userUUID string) (*userModels.UserInfo, *dgraphStruct.DgraphTask, error) {
+// the task-update HTTP endpoints use (Work Access) for the action's own need,
+// so an agent action can never do more than the user could do by hand. Its
+// ctx is the one to write with: for a hand-over (NeedSetAssignee), one by the
+// assignee's own-task right goes only to someone who may read the task
+// already (HandOverAs).
+func loadTaskForUpdate(ctx context.Context, taskUUIDStr, userUUID string, need workAccess.Need) (context.Context, *userModels.UserInfo, *dgraphStruct.DgraphTask, error) {
 	if strings.TrimSpace(taskUUIDStr) == "" {
-		return nil, nil, fmt.Errorf("task_uuid is required")
+		return ctx, nil, nil, fmt.Errorf("task_uuid is required")
 	}
 	// The task's id, or its key ("Q4-12").
 	taskID, err := taskKeys.Ref(ctx, taskUUIDStr)
 	if errors.Is(err, taskKeys.ErrNoTask) {
-		return nil, nil, ai.ForPeople(http.StatusNotFound, "task not found or you don't have access")
+		return ctx, nil, nil, ai.ForPeople(http.StatusNotFound, "task not found or you don't have access")
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("couldn't look the task up: %w", err)
+		return ctx, nil, nil, fmt.Errorf("couldn't look the task up: %w", err)
 	}
 	userInfo, err := getUserInfoForExecutor(ctx, userUUID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to look up user: %w", err)
+		return ctx, nil, nil, fmt.Errorf("failed to look up user: %w", err)
 	}
 	dgraphTask, err := taskBusiness.GetDgraphBasicTaskInfo(ctx, taskID.String(), userInfo.UserDgraphInfo.Uid)
 	if err != nil || dgraphTask == nil {
-		return nil, nil, ai.ForPeople(http.StatusNotFound, "task not found or you don't have access")
+		return ctx, nil, nil, ai.ForPeople(http.StatusNotFound, "task not found or you don't have access")
 	}
 	standing, facts, err := workAccess.OfTask(ctx, userInfo.UserDgraphInfo.Uuid, userInfo.UserDgraphInfo.Uid, dgraphTask)
 	if err != nil {
-		return nil, nil, fmt.Errorf("couldn't check what you can do with this task: %w", err)
+		return ctx, nil, nil, fmt.Errorf("couldn't check what you can do with this task: %w", err)
 	}
-	if err := standing.CheckTask(workAccess.NeedEditTask, facts); err != nil {
-		return nil, nil, err
+	if err := standing.CheckTaskOn(ctx, need, facts, dgraphTask.Uuid); err != nil {
+		return ctx, nil, nil, err
 	}
-	return userInfo, dgraphTask, nil
+	if need == workAccess.NeedSetAssignee {
+		ctx = taskBusiness.HandOverAs(ctx, standing, facts)
+	}
+	return ctx, userInfo, dgraphTask, nil
 }
 
 // taskCalled is how a tool's answer names the task it acted on, with its key
@@ -621,7 +627,7 @@ func executeUpdateTaskStatus(ctx context.Context, action ai.ProposedAction, user
 	if status == "" {
 		return "", nil, fmt.Errorf("status is required")
 	}
-	userInfo, dgraphTask, err := loadTaskForUpdate(ctx, taskUUIDStr, userUUID)
+	ctx, userInfo, dgraphTask, err := loadTaskForUpdate(ctx, taskUUIDStr, userUUID, workAccess.NeedSetStatus)
 	if err != nil {
 		return "", nil, err
 	}
@@ -654,7 +660,7 @@ func executeUpdateTaskStatus(ctx context.Context, action ai.ProposedAction, user
 func executeAssignTask(ctx context.Context, action ai.ProposedAction, userUUID string) (string, map[string]string, error) {
 	taskUUIDStr := action.Params["task_uuid"]
 
-	userInfo, dgraphTask, err := loadTaskForUpdate(ctx, taskUUIDStr, userUUID)
+	ctx, userInfo, dgraphTask, err := loadTaskForUpdate(ctx, taskUUIDStr, userUUID, workAccess.NeedSetAssignee)
 	if err != nil {
 		return "", nil, err
 	}
@@ -707,7 +713,7 @@ func executeSetTaskDueDate(ctx context.Context, action ai.ProposedAction, userUU
 		due = t
 	}
 
-	userInfo, dgraphTask, err := loadTaskForUpdate(ctx, taskUUIDStr, userUUID)
+	ctx, userInfo, dgraphTask, err := loadTaskForUpdate(ctx, taskUUIDStr, userUUID, workAccess.NeedSetDates)
 	if err != nil {
 		return "", nil, err
 	}

@@ -127,7 +127,7 @@ func TestAFreshFormulaSortedViewAnswersAtOnce(t *testing.T) {
 	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	statementsGetAMinute(t)
+	integration.StatementsGetAMinute(t)
 	integration.SetupDgraph(t)
 	db := postgresInit.DBConn.SqlDB
 	// The autovacuum's look is what this server mustn't wait for.
@@ -244,7 +244,7 @@ func TestAFilledTableIsWholeForThePlanner(t *testing.T) {
 	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	statementsGetAMinute(t)
+	integration.StatementsGetAMinute(t)
 	integration.SetupDgraph(t)
 	db := postgresInit.DBConn.SqlDB
 	// Only the server's count may mark the pages whole here.

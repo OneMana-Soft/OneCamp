@@ -19,9 +19,9 @@ import (
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
 	auditBusiness "github.com/akashc777/OneCamp/business/AdminAudit"
 	mqttBusiness "github.com/akashc777/OneCamp/business/Mqtt"
+	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	rowLedger "github.com/akashc777/OneCamp/business/RowLedger"
 	model "github.com/akashc777/OneCamp/models/postgres/DataTable"
-	userModel "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/google/uuid"
 )
 
@@ -155,22 +155,40 @@ func allEditable(ctx context.Context, tables []*model.DataTable, a Actor) error 
 }
 
 // decideTables is the Access Resolver's decision on each of tables for a:
-// tableDecision's, with ONE read of a's grants for every table whose rows a
-// edits only when chosen. The one decider behind the "table" and "row" kinds.
+// decideTablesForEach's, for a alone. The one decider behind the "table" and
+// "row" kinds.
 func decideTables(ctx context.Context, tables []*model.DataTable, a Actor) (map[uuid.UUID]accessBusiness.Decision, error) {
-	var asks []uuid.UUID
-	for _, t := range tables {
-		if needsGrant(t, a) {
-			asks = append(asks, t.Id)
-		}
-	}
-	chosen, err := model.EditGrantedAmong(ctx, a.UserID, asks)
+	each, err := decideTablesForEach(ctx, tables, []Actor{a})
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[uuid.UUID]accessBusiness.Decision, len(tables))
-	for _, t := range tables {
-		out[t.Id] = tableDecision(t, a, chosen[t.Id])
+	return each[a.UserID], nil
+}
+
+// decideTablesForEach is the Access Resolver's decision on each of tables for
+// each of actors, by the actor's user id then the table's: tableDecision's,
+// with ONE read of the grants for every (actor, table) whose rows the actor
+// edits only when chosen, however many actors and tables.
+func decideTablesForEach(ctx context.Context, tables []*model.DataTable, actors []Actor) (map[uuid.UUID]map[uuid.UUID]accessBusiness.Decision, error) {
+	var users, asks []uuid.UUID
+	for _, a := range actors {
+		for _, t := range tables {
+			if needsGrant(t, a) {
+				users, asks = append(users, a.UserID), append(asks, t.Id)
+			}
+		}
+	}
+	chosen, err := editGrantsAmong(ctx, users, asks)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[uuid.UUID]map[uuid.UUID]accessBusiness.Decision, len(actors))
+	for _, a := range actors {
+		mine := make(map[uuid.UUID]accessBusiness.Decision, len(tables))
+		for _, t := range tables {
+			mine[t.Id] = tableDecision(t, a, chosen[a.UserID][t.Id])
+		}
+		out[a.UserID] = mine
 	}
 	return out, nil
 }
@@ -183,6 +201,13 @@ func withEditing(ctx context.Context, b *TableBundle, actor Actor) error {
 		return fmt.Errorf("failed to load table")
 	}
 	b.CanEdit = ok
+	rules, err := model.EditRulesOf(ctx, b.Table.Id)
+	if err != nil {
+		return fmt.Errorf("failed to load table")
+	}
+	if !rules.Empty() {
+		b.EditRules = rules
+	}
 	if !b.CanManage {
 		return nil
 	}
@@ -282,14 +307,16 @@ func checkEditingChange(ctx context.Context, t *model.DataTable, in EditingChang
 			return model.EditChange{}, errEditingBoth
 		}
 	}
-	members, err := userModel.MembersAmong(ctx, add)
+	given := make([]string, len(add))
+	for i, id := range add {
+		given[i] = id.String()
+	}
+	ok, err := principalBusiness.OnlyMembers(ctx, given)
 	if err != nil {
 		return model.EditChange{}, fmt.Errorf("failed to check who to add")
 	}
-	for _, id := range add {
-		if !members[id] {
-			return model.EditChange{}, errEditingNotMembers
-		}
+	if !ok {
+		return model.EditChange{}, errEditingNotMembers
 	}
 	return model.EditChange{General: in.General, Add: add, Remove: remove}, nil
 }
@@ -334,9 +361,10 @@ func editingAudit(t *model.DataTable, before, after model.EditAccess) map[string
 	}
 }
 
-// auditKind is who acted, in the audit log's words: an agent, or a person.
+// auditKind is who acted, in the audit log's words: an agent (OneCamp's AI
+// for the person who asked is one there too), or a person.
 func auditKind(a Actor) string {
-	if a.Kind == rowLedger.ActorAgent {
+	if a.Kind == rowLedger.ActorAgent || a.Kind == rowLedger.ActorAI {
 		return auditBusiness.ActorAgent
 	}
 	return auditBusiness.ActorHuman

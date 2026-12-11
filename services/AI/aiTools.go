@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/akashc777/OneCamp/models/taskread"
 )
@@ -369,6 +371,20 @@ var ToolRegistry = []ToolDef{
 		ReadOnly:    true,
 		Parameters: []ToolParam{
 			{Name: "days", Type: "string", Required: false, Description: "How many days to list, starting today (default 7, at most 31)"},
+		},
+	},
+	{
+		Name:        "calendar_find_time",
+		Description: "Suggest times when the user and the teammates named are all free, each in their own working hours, best first: up to 5, each with who is free. Use when the user asks when people can meet, to find a time, or who is free ('when can Maya and Jonas meet', 'find a time for the team next week'). When the user asks to move a meeting some guests can't make, call it with that meeting's guests. It only suggests: never make an event without the user confirming a time; calendar_create_event makes it, and asks the user to confirm. Shows only free or busy, never what anyone's events are. Read-only.",
+		// It runs the calendar API's find_time (business/Availability's
+		// engine) as the member asking, and writes nothing.
+		ReadOnly: true,
+		Parameters: []ToolParam{
+			{Name: "participants", Type: "string", Required: true, Description: "Teammates to find a time with, comma-separated: their names, @handles or user ids (the user is always counted)"},
+			{Name: "duration_minutes", Type: "string", Required: true, Description: "How long the meeting is, in minutes (15 to 480)"},
+			{Name: "from", Type: "string", Required: false, Description: "Earliest start in RFC3339 with the user's UTC offset (default now)"},
+			{Name: "to", Type: "string", Required: false, Description: "Latest end in RFC3339 (default: from plus days)"},
+			{Name: "days", Type: "string", Required: false, Description: "How many days to look through when to isn't given (default 7, at most 14)"},
 		},
 	},
 	{
@@ -1305,8 +1321,12 @@ var toolGroups = []toolGroup{
 		tools:    []string{"summarize_channel", "summarize_dm", "summarize_group_chat"},
 	},
 	{
-		keywords: []string{"remind", "reminder", "schedule", "event", "meeting", "calendar", "invite", "appointment"},
-		tools:    []string{"set_reminder", "calendar_list_events", "calendar_create_event"},
+		// Phrases, not a bare "free" or "when can": routing is exclusive, so those would send "the free plan" or
+		// "when can we ship" only these tools.
+		keywords: []string{"remind", "reminder", "schedule", "event", "meeting", "calendar", "invite", "appointment", "meet",
+			"find a time", "who's free", "who’s free", "who is free", "free time", "free slot", "free slots", "free today", "free tomorrow",
+			"free on monday", "free on tuesday", "free on wednesday", "free on thursday", "free on friday", "free on saturday", "free on sunday"},
+		tools: []string{"set_reminder", "calendar_list_events", "calendar_find_time", "calendar_create_event"},
 	},
 	{
 		keywords: []string{"email", "emails", "gmail", "inbox", "mail"},
@@ -1640,19 +1660,136 @@ func mentionsToolEntity(text string) bool {
 	return containsWholeWord(text, toolEntityNouns)
 }
 
+// changeActionVerbs ask for a change in the workspace: something sent,
+// posted, created, scheduled or assigned.
+var changeActionVerbs = []string{
+	"send", "post", "create", "dm", "message", "remind",
+	"add", "set", "schedule",
+	"assign", "share",
+}
+
+// shapeActionVerbs ask for a change on their own ("make a task"), but in an
+// ask for text they shape the text ("make it short"), so they never make
+// such an ask a change.
+var shapeActionVerbs = []string{"make"}
+
+// composeActionVerbs ask for text: the member's standup, a reply, a story.
+// The text may then be posted, so they count as write verbs too.
+var composeActionVerbs = []string{"write", "draft"}
+
 // writeActionVerbs are verbs that imply a side-effecting action (a write),
 // as opposed to read verbs like "summarize"/"recap" which are already in
 // actionVerbs. Used by ShouldIncludeTools so a combined "read then act"
 // request still exposes the tools needed for the write step.
-var writeActionVerbs = []string{
-	"send", "post", "create", "dm", "message", "remind",
-	"write", "draft", "make", "add", "set", "schedule",
-	"assign", "share",
-}
+var writeActionVerbs = append(append(append([]string{}, changeActionVerbs...), shapeActionVerbs...), composeActionVerbs...)
 
 // containsWriteVerb reports whether the text contains a whole-word write verb.
 func containsWriteVerb(text string) bool {
 	return containsWholeWord(text, writeActionVerbs)
+}
+
+// AsksOnlyForText reports whether an ask asks the assistant to write text for
+// the member ("write my standup", "draft a message to Sam", "write a post for
+// #general") and names no change to make. The answer is then the member's
+// text, in their voice: its "I updated" or "I moved" is not the assistant
+// saying it made a change. An ask that names a change is not text only, and
+// the test fails closed: a change word names the text only when the words
+// around it show that it is a noun (namesAChange: "a message to Sam", "the
+// post", "a blog post about ...", "Sam's message saying ..."); anywhere else
+// it is read as the ask's verb ("draft a reply and send it", "can you
+// schedule ...", "and immediately send it", "a note Sam can post in ...").
+// So an ask the test cannot read for sure is a change ask, and that includes
+// text that only describes the thing to write ("a short story set in
+// Lisbon"). A false hold costs at least one corrective round, and the whole
+// draft when the model then gives it again unquoted; a false exemption would
+// let the model's untrue "I've scheduled ..." out.
+func AsksOnlyForText(question string) bool {
+	return containsWholeWord(question, composeActionVerbs) && !anyWholeWord(question, changeActionVerbs, namesAChange)
+}
+
+// textDeterminers are the words after which a change word is a noun: "a
+// message", "the post", "your DM". A word that may also stand before a verb
+// ("her": "let her post it") is not one of them.
+var textDeterminers = []string{
+	"a", "an", "the", "my", "your", "our", "his", "their", "its",
+	"this", "that", "these", "those", "each", "every", "any", "another",
+}
+
+// textPrepositions are the words that may follow a change word that names
+// the text: "a blog post about ...", "my standup post for today", "Sam's
+// message saying yes".
+var textPrepositions = []string{"to", "for", "about", "on", "with", "from", "saying", "in"}
+
+// clauseWords are the pronouns, modals and openers that stand before an
+// ask's verb ("can you post to", "Sam can post in", "and post in"). Between
+// a determiner and a change word, one of them shows that the change word is
+// the verb. Words with "'s" that are not possessives ("let's") are here, so
+// they are never read as one.
+var clauseWords = []string{
+	"i", "me", "you", "he", "him", "she", "her", "it", "we", "us", "they", "them", "who", "which",
+	"i'll", "you'll", "he'll", "she'll", "we'll", "they'll", "i'd", "you'd", "we'd", "they'd",
+	"let's", "it's", "that's", "he's", "she's", "who's", "what's", "here's", "there's",
+	"can", "could", "will", "would", "shall", "should", "may", "might", "must",
+	"can't", "cannot", "won't", "don't", "do", "let",
+	"and", "then", "or", "but", "so", "to", "please", "also", "just", "maybe", "now",
+}
+
+// textChangeNouns are the change words that can name the text itself: "a
+// blog post about ...", "Sam's message saying ...", "a DM to Sam". Only these
+// are read as a noun before a preposition; any other change word there is
+// the verb ("the notes send to Sam"). "set" gets no noun reading: it is the
+// only change word whose past participle is the word itself, so after a noun
+// it may name the change as done ("a reminder set for 9am", "a story set in
+// Lisbon"), and a preposition after it is no sign that it is a noun. Such
+// asks are judged as change asks.
+var textChangeNouns = []string{"post", "message", "dm"}
+
+// namesAChange reports whether the change word at offset at in lower is the
+// ask's verb. It is, unless the words around it show that it is a noun:
+//   - the word right before it is one of textDeterminers ("a message"), or
+//   - it is one of textChangeNouns, the word right after it is one of
+//     textPrepositions, and between it and the nearest determiner or
+//     possessive ('s) before it on its own line stand only words that
+//     describe the text: no clauseWords and no punctuation ("a blog post
+//     about", "my standup post for", "Sam's message saying").
+//
+// A word with punctuation on it ("this:", "post,") is no determiner,
+// possessive, preposition or text noun.
+func namesAChange(lower string, at int) bool {
+	// Words split where anyWholeWord's boundaries are: space, newline, tab.
+	space := func(r rune) bool { return r == ' ' || r == '\n' || r == '\t' }
+	after := strings.FieldsFunc(lower[at:], space)
+	beforePreposition := len(after) > 1 &&
+		slices.Contains(textChangeNouns, after[0]) && slices.Contains(textPrepositions, after[1])
+	// The walk reads only the change word's own line: a line break ends a
+	// clause, as punctuation does ("the update for the team\npost in ...").
+	before := strings.FieldsFunc(lower[strings.LastIndexByte(lower[:at], '\n')+1:at], space)
+	for i := len(before) - 1; i >= 0; i-- {
+		w := strings.ReplaceAll(before[i], "’", "'")
+		if slices.Contains(textDeterminers, w) {
+			return false
+		}
+		if !beforePreposition || slices.Contains(clauseWords, w) || !isPlainWord(w) {
+			return true
+		}
+		if strings.HasSuffix(w, "'s") {
+			return false
+		}
+	}
+	return true
+}
+
+// isPlainWord reports whether w is a word with no punctuation on it: letters
+// and digits, with apostrophes and hyphens inside ("sam's", "follow-up",
+// "q3").
+func isPlainWord(w string) bool {
+	for i, r := range w {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || (i > 0 && (r == '\'' || r == '-')) {
+			continue
+		}
+		return false
+	}
+	return w != ""
 }
 
 // RegisterExecutor registers an execution function for a tool. The tool reads
@@ -1692,25 +1829,40 @@ var greetingPatterns = []string{
 
 // containsWholeWord reports whether any of words appears in text as a whole
 // word — bounded by start/whitespace before and whitespace or sentence
-// punctuation after. Case-insensitive. This is the single matcher shared by
-// every verb/keyword check so the boundary semantics stay consistent.
+// punctuation after. Case-insensitive. Every occurrence is checked, so "dm"
+// inside "admin" does not hide a later "dm".
 func containsWholeWord(text string, words []string) bool {
+	return anyWholeWord(text, words, nil)
+}
+
+// anyWholeWord is the single matcher shared by every verb/keyword check, so
+// the boundary semantics stay consistent: containsWholeWord, where counts is
+// nil and every whole-word occurrence counts; otherwise an occurrence counts
+// only when counts, given the lowercased text and the word's offset in it,
+// says so (AsksOnlyForText: namesAChange).
+func anyWholeWord(text string, words []string, counts func(lower string, at int) bool) bool {
 	lower := strings.ToLower(text)
 	for _, w := range words {
-		idx := strings.Index(lower, w)
-		if idx == -1 {
-			continue
+		for from := 0; from < len(lower); {
+			i := strings.Index(lower[from:], w)
+			if i == -1 {
+				break
+			}
+			idx := from + i
+			from = idx + 1
+			// Boundary before: start of string or whitespace.
+			if idx > 0 && lower[idx-1] != ' ' && lower[idx-1] != '\n' && lower[idx-1] != '\t' {
+				continue
+			}
+			// Boundary after: end of string, whitespace, or sentence punctuation.
+			end := idx + len(w)
+			if end < len(lower) && lower[end] != ' ' && lower[end] != '\n' && lower[end] != '\t' && lower[end] != '.' && lower[end] != ',' && lower[end] != '!' && lower[end] != '?' {
+				continue
+			}
+			if counts == nil || counts(lower, idx) {
+				return true
+			}
 		}
-		// Boundary before: start of string or whitespace.
-		if idx > 0 && lower[idx-1] != ' ' && lower[idx-1] != '\n' && lower[idx-1] != '\t' {
-			continue
-		}
-		// Boundary after: end of string, whitespace, or sentence punctuation.
-		end := idx + len(w)
-		if end < len(lower) && lower[end] != ' ' && lower[end] != '\n' && lower[end] != '\t' && lower[end] != '.' && lower[end] != ',' && lower[end] != '!' && lower[end] != '?' {
-			continue
-		}
-		return true
 	}
 	return false
 }

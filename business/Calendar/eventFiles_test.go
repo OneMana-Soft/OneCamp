@@ -411,10 +411,11 @@ func TestAnInstanceThatComesBackOnItsOwnKeepsTheSeriesFiles(t *testing.T) {
 	}
 }
 
-// A meeting's node links the docs it carries as files, beside those its
-// notes link, so a doc's backlinks show the meeting; an event of one person
-// alone with a doc on it is a node for that doc. A board isn't a node's link
-// (workGraph.RefTargets), and a file taken off leaves the node.
+// A meeting's node refers to the docs its notes link, never to the files it
+// carries: those are the node's EntityLink edges (store audit D3), kept by
+// the projection, so a doc's backlinks show the meeting once. An event of
+// one person alone with a doc on it is a node while it carries the doc, and
+// the file taken off leaves the node.
 func TestAMeetingsNodeLinksTheDocsItCarries(t *testing.T) {
 	h := withFiles(newHarness(t))
 	ctx := context.Background()
@@ -437,7 +438,7 @@ func TestAMeetingsNodeLinksTheDocsItCarries(t *testing.T) {
 	}
 	links := slices.Clone(p.Edges[workGraph.RefersTo])
 	slices.SortFunc(links, func(a, b workGraph.Ref) int { return strings.Compare(a.UUID, b.UUID) })
-	if want := []workGraph.Ref{{Kind: workGraph.KindDoc, UUID: planDoc}, {Kind: workGraph.KindDoc, UUID: briefDoc}}; !slices.Equal(links, want) {
+	if want := []workGraph.Ref{{Kind: workGraph.KindDoc, UUID: planDoc}}; !slices.Equal(links, want) {
 		t.Errorf("links %v, want %v", links, want)
 	}
 
@@ -448,7 +449,7 @@ func TestAMeetingsNodeLinksTheDocsItCarries(t *testing.T) {
 	if _, err := h.s.AddFile(ctx, sam, alone.ID.String(), doc(briefDoc)); err != nil {
 		t.Fatal(err)
 	}
-	if p, ok := h.nodes(alone.ID)[alone.ID.String()]; !ok || len(p.Edges[workGraph.RefersTo]) != 1 {
+	if p, ok := h.nodes(alone.ID)[alone.ID.String()]; !ok || len(p.Edges[workGraph.RefersTo]) != 0 {
 		t.Errorf("with a doc on it: %+v %v", p, ok)
 	}
 	if _, err := h.s.RemoveFile(ctx, sam, alone.ID.String(), doc(briefDoc)); err != nil {

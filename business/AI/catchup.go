@@ -370,7 +370,7 @@ func catchUpOwnedItems(ctx context.Context, userInfo *userModels.UserInfo, req a
 		sb.WriteString(line)
 		if it.DueAt != nil {
 			sb.WriteString(" (due ")
-			sb.WriteString(it.DueAt.Format("2006-01-02"))
+			sb.WriteString(memoryDueDay(*it.DueAt).String())
 			sb.WriteString(")")
 		}
 		sb.WriteString("\n")

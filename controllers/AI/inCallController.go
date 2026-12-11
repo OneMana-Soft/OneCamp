@@ -239,14 +239,14 @@ func InCallAskStream(w http.ResponseWriter, r *http.Request) {
 	if err := svc.Resiliency.CB.Allow(); err != nil {
 		// The stream's first frame: no header has gone yet, so the breaker's minute can still be said.
 		ai.SetRetryAfter(w.Header(), err, "AI is busy, try again in a moment")
-		writeSSEError(w, flusher, "AI is busy, try again in a moment")
+		writeSSEError(w, "AI is busy, try again in a moment")
 		broadcastInCallAnswer(ctx, req, asker, "", "AI is busy, try again in a moment")
 		return
 	}
 	stream, err := svc.StreamChat(ctx, messages, ai.ChatOptions{Temperature: 0.3, MaxTokens: 600})
 	if err != nil {
 		svc.Resiliency.CB.RecordResult(err)
-		writeSSEError(w, flusher, ai.ClientWords(ctx, err))
+		writeSSEError(w, ai.ClientWords(ctx, err))
 		broadcastInCallAnswer(ctx, req, asker, "", "The answer couldn't be generated.")
 		return
 	}
@@ -255,19 +255,13 @@ func InCallAskStream(w http.ResponseWriter, r *http.Request) {
 	for chunk := range stream {
 		if chunk.Error != nil {
 			svc.Resiliency.CB.RecordResult(chunk.Error)
-			writeSSEError(w, flusher, ai.ClientWords(ctx, chunk.Error))
+			writeSSEError(w, ai.ClientWords(ctx, chunk.Error))
 			broadcastInCallAnswer(ctx, req, asker, "", "The answer couldn't be generated.")
 			return
 		}
 		if chunk.Content != "" {
 			acc.WriteString(chunk.Content)
-			// json.Marshal handles ALL escaping (backslash, CR, tab, control
-			// chars, unicode) — the prior hand-rolled \n/" replace dropped
-			// those and produced frames the FE silently discarded.
-			if b, mErr := json.Marshal(map[string]string{"content": chunk.Content}); mErr == nil {
-				fmt.Fprintf(w, "data: %s\n\n", string(b))
-				flusher.Flush()
-			}
+			helpers.WriteSSEFrame(w, map[string]string{"content": chunk.Content})
 		}
 		if chunk.Done {
 			break
@@ -281,15 +275,9 @@ func InCallAskStream(w http.ResponseWriter, r *http.Request) {
 	// everything), send a graceful fallback so the bubble never hangs blank.
 	if strings.TrimSpace(sanitized) == "" {
 		sanitized = "I couldn't generate an answer for that. Try rephrasing, or ask once more people have spoken."
-		if b, mErr := json.Marshal(map[string]string{"replace": sanitized}); mErr == nil {
-			fmt.Fprintf(w, "data: %s\n\n", string(b))
-			flusher.Flush()
-		}
+		helpers.WriteSSEFrame(w, map[string]string{"replace": sanitized})
 	} else if sanitized != acc.String() {
-		if b, mErr := json.Marshal(map[string]string{"replace": sanitized}); mErr == nil {
-			fmt.Fprintf(w, "data: %s\n\n", string(b))
-			flusher.Flush()
-		}
+		helpers.WriteSSEFrame(w, map[string]string{"replace": sanitized})
 	}
 
 	fmt.Fprintf(w, "data: {\"done\": true}\n\n")
@@ -299,9 +287,8 @@ func InCallAskStream(w http.ResponseWriter, r *http.Request) {
 }
 
 // writeSSEError emits a single SSE error frame.
-func writeSSEError(w http.ResponseWriter, flusher http.Flusher, msg string) {
-	writeSSE(w, map[string]string{"error": msg})
-	flusher.Flush()
+func writeSSEError(w http.ResponseWriter, msg string) {
+	helpers.WriteSSEFrame(w, map[string]string{"error": msg})
 }
 
 // clampTranscriptTail bounds the transcript to maxBytes, keeping the TAIL (the

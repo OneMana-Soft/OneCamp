@@ -93,6 +93,12 @@ func fakeRooms(t *testing.T, rooms map[string][]*livekit.ParticipantInfo) *asked
 		LiveKitClient: lksdk.NewRoomServiceClient(server.URL, key, secret),
 		Config:        &livekitInit.LiveKitConfigStruct{HostURL: server.URL, ApiKey: key, ApiSecret: secret},
 	}
+	// Calling is offered, as livekitInit's probe found it: the probe's room
+	// listing is the availability check's, made once per TTL, not the dot's.
+	if !livekitInit.Available() {
+		t.Fatal("the fake LiveKit failed the availability probe")
+	}
+	asked.reset()
 	// Another call server has other calls: nothing kept from the last one.
 	CallRoomsChanged()
 	t.Cleanup(CallRoomsChanged)
@@ -164,6 +170,12 @@ func (a *askedOf) failing(request string, fails bool) {
 	a.fails[request] = fails
 }
 
+func (a *askedOf) reset() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	clear(a.n)
+}
+
 func (a *askedOf) counts() map[string]int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -217,8 +229,8 @@ func TestOnlyAPersonLightsACall(t *testing.T) {
 		t.Fatalf("the sidebar's dots: %v", err)
 	}
 	for name, c := range cases {
-		if got, err := IsCallActive(ctx, name); err != nil || got != c.want {
-			t.Errorf("a room holding %s: its dot lit %v (%v), want %v", name, got, err, c.want)
+		if got := IsCallActive(ctx, name); got != c.want {
+			t.Errorf("a room holding %s: its dot lit %v, want %v", name, got, c.want)
 		}
 		if lit[name] != c.want {
 			t.Errorf("a room holding %s: its sidebar dot lit %v, want %v", name, lit[name], c.want)
@@ -246,8 +258,8 @@ func TestACallIsLitWhileAPersonIsInAnyOfItsRooms(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			fakeRooms(t, c.rooms)
-			if got, err := IsCallActive(context.Background(), own); err != nil || got != c.want {
-				t.Errorf("the call's dot lit %v (%v), want %v", got, err, c.want)
+			if got := IsCallActive(context.Background(), own); got != c.want {
+				t.Errorf("the call's dot lit %v, want %v", got, c.want)
 			}
 		})
 	}
@@ -273,8 +285,8 @@ func TestACallsBreakoutRoomsAreReadAtOnce(t *testing.T) {
 	rooms[personIn] = []*livekit.ParticipantInfo{aPerson}
 	roomsOfCalls(t, map[string][]string{own: call})
 	asked := fakeRooms(t, rooms)
-	if lit, err := IsCallActive(context.Background(), own); err != nil || !lit {
-		t.Fatalf("the call's dot lit %v (%v), want lit", lit, err)
+	if !IsCallActive(context.Background(), own) {
+		t.Fatal("the call's dot is out, want lit")
 	}
 	want := map[string]int{
 		"ListParticipants " + own:      1, // its own room first
@@ -306,8 +318,8 @@ func TestACallsDotStopsAtTheFirstPersonInItsBreakoutRooms(t *testing.T) {
 	}
 	roomsOfCalls(t, map[string][]string{own: call})
 	asked := fakeRooms(t, rooms)
-	if lit, err := IsCallActive(context.Background(), own); err != nil || !lit {
-		t.Fatalf("the call's dot lit %v (%v), want lit", lit, err)
+	if !IsCallActive(context.Background(), own) {
+		t.Fatal("the call's dot is out, want lit")
 	}
 	got, breakouts := asked.counts(), 0
 	for request, n := range got {
@@ -393,8 +405,8 @@ func TestTheJoinPathAsksLiveKitEveryTime(t *testing.T) {
 	// The call ends, and its webhook hasn't come.
 	asked.set(map[string][]*livekit.ParticipantInfo{})
 	for try := 1; try <= 2; try++ {
-		if active, err := IsCallActive(ctx, "a"); err != nil || active {
-			t.Errorf("try %d: the ended call is going on %v (%v), want over", try, active, err)
+		if active := IsCallActive(ctx, "a"); active {
+			t.Errorf("try %d: the ended call is going on, want over", try)
 		}
 		if exists, err := CheckRoomExists(ctx, "a"); err != nil || exists {
 			t.Errorf("try %d: the ended call's room is there %v (%v), want gone", try, exists, err)

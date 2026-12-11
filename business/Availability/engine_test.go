@@ -21,16 +21,16 @@ func TestSuggestionsReadEachPersonsOwnHours(t *testing.T) {
 	sam, jonas, maya := uuid.New(), uuid.New(), uuid.New()
 	oldB, oldH, oldP, oldS := busyFor, hoursOf, peopleOf, peopleSeenBy
 	t.Cleanup(func() { busyFor, hoursOf, peopleOf, peopleSeenBy = oldB, oldH, oldP, oldS })
-	busyFor = func(context.Context, string, time.Time, time.Time) (calendarBusiness.Busy, error) {
+	busyFor = func(context.Context, string, time.Time, time.Time, calendarBusiness.BusyOptions) (calendarBusiness.Busy, error) {
 		return calendarBusiness.Busy{}, nil
 	}
 	peopleSeenBy = func(_ context.Context, _ string, people []string) ([]string, []string, error) {
 		return people, nil, nil
 	}
-	hoursOf = func(context.Context, []uuid.UUID) (map[uuid.UUID]calendarBusiness.WorkingHours, error) {
-		return map[uuid.UUID]calendarBusiness.WorkingHours{
-			jonas: *week("Europe/London", calendarBusiness.Span{Start: "09:00", End: "17:00"}),
-			maya:  *week("Asia/Kolkata", calendarBusiness.Span{Start: "10:00", End: "18:30"}),
+	hoursOf = func(context.Context, []uuid.UUID) (map[uuid.UUID]calendarBusiness.SearchedHours, error) {
+		return map[uuid.UUID]calendarBusiness.SearchedHours{
+			jonas: {Hours: *week("Europe/London", calendarBusiness.Span{Start: "09:00", End: "17:00"}), Source: calendarBusiness.HoursKept},
+			maya:  {Hours: *week("Asia/Kolkata", calendarBusiness.Span{Start: "10:00", End: "18:30"}), Source: calendarBusiness.HoursKept},
 		}, nil
 	}
 	peopleOf = func(context.Context, []string) ([]*dgraphStruct.DgraphUser, error) {
@@ -86,16 +86,16 @@ func TestSuggestionsLeaveOutWhoseBusyTimesAreKeptPrivate(t *testing.T) {
 	me, maya := uuid.New(), uuid.New()
 	var read []string
 	var mu sync.Mutex
-	busyFor = func(_ context.Context, person string, _, _ time.Time) (calendarBusiness.Busy, error) {
+	busyFor = func(_ context.Context, person string, _, _ time.Time, _ calendarBusiness.BusyOptions) (calendarBusiness.Busy, error) {
 		mu.Lock()
 		read = append(read, person)
 		mu.Unlock()
 		return calendarBusiness.Busy{}, nil
 	}
 	var hoursAsked []uuid.UUID
-	hoursOf = func(_ context.Context, people []uuid.UUID) (map[uuid.UUID]calendarBusiness.WorkingHours, error) {
+	hoursOf = func(_ context.Context, people []uuid.UUID) (map[uuid.UUID]calendarBusiness.SearchedHours, error) {
 		hoursAsked = append(hoursAsked, people...)
-		return map[uuid.UUID]calendarBusiness.WorkingHours{maya: *week("Asia/Kolkata", calendarBusiness.Span{Start: "10:00", End: "18:30"})}, nil
+		return map[uuid.UUID]calendarBusiness.SearchedHours{maya: {Hours: *week("Asia/Kolkata", calendarBusiness.Span{Start: "10:00", End: "18:30"}), Source: calendarBusiness.HoursKept}}, nil
 	}
 	peopleOf = func(context.Context, []string) ([]*dgraphStruct.DgraphUser, error) {
 		return []*dgraphStruct.DgraphUser{{Uuid: maya.String(), UserName: "Maya"}}, nil

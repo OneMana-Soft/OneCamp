@@ -79,3 +79,25 @@ func TestTheArchiveChecksEachDocAgainAndConflictsWithASave(t *testing.T) {
 		t.Errorf("the archive writes %v; want the doc's uuid and both marks at the time given", set)
 	}
 }
+
+// Undoing an archive run brings back only the docs it holds deleted still:
+// archived by the retention, at a time inside the run's window, both ends
+// included. A doc its owner deleted since, or a later run archived again, has
+// a later deletion time and stays deleted. A restore from the trash (no run)
+// brings back any deleted doc.
+func TestARunsUndoRestoresOnlyTheDocsItHoldsDeletedStill(t *testing.T) {
+	from := time.Date(2026, 12, 6, 9, 30, 0, 123456000, time.UTC)
+	to := from.Add(2 * time.Second)
+	got := restoreFilter(&ArchivedBetween{From: from.In(time.FixedZone("IST", 5*3600+1800)), To: to})
+	want := `gt(doc_deleted_at, "1970-01-01T00:00:00Z") AND gt(doc_archived_at, "1970-01-01T00:00:00Z") AND ge(doc_deleted_at, "2026-12-06T09:30:00.123456Z") AND le(doc_deleted_at, "2026-12-06T09:30:02.123456Z")`
+	if got != want {
+		t.Errorf("an undo's restore filter is\n%s\nwant\n%s", got, want)
+	}
+	if got := restoreFilter(nil); got != `gt(doc_deleted_at, "1970-01-01T00:00:00Z")` {
+		t.Errorf("a restore from the trash filters %s; want any deleted doc", got)
+	}
+	req := docMoveRequest([]string{"11111111-1111-4111-8111-111111111111"}, restoreFilter(&ArchivedBetween{From: from, To: to}), func(v, _ string) *api.Mutation { return &api.Mutation{} })
+	if req == nil || !strings.Contains(req.Query, "@filter("+want+")") {
+		t.Errorf("the undo's request does not check each doc's deletion against the run:\n%v", req)
+	}
+}

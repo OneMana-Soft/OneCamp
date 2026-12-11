@@ -11,28 +11,26 @@ import (
 	"time"
 
 	adapterUser "github.com/akashc777/OneCamp/adapter/User"
-	activityBusiness "github.com/akashc777/OneCamp/business/Activity"
 	attachmentBusiness "github.com/akashc777/OneCamp/business/Attachment"
-	LiveKitBusiness "github.com/akashc777/OneCamp/business/LiveKit"
 	mqttBusiness "github.com/akashc777/OneCamp/business/Mqtt"
+	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	taskKeys "github.com/akashc777/OneCamp/business/TaskKeys"
 	taskrank "github.com/akashc777/OneCamp/business/TaskRank"
 	channelDomain "github.com/akashc777/OneCamp/domain/Channel"
 	chatDomain "github.com/akashc777/OneCamp/domain/Chat"
-	conversationDomain "github.com/akashc777/OneCamp/domain/Conversation"
-	lastSeenChannelDomain "github.com/akashc777/OneCamp/domain/LastSeenChannel"
-	postDomain "github.com/akashc777/OneCamp/domain/Post"
+	readStateDomain "github.com/akashc777/OneCamp/domain/ReadState"
 	domain "github.com/akashc777/OneCamp/domain/User"
-	userChannelNotificationDomain "github.com/akashc777/OneCamp/domain/UserChannelNotification"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/helpers/dgraphquery"
 	"github.com/akashc777/OneCamp/helpers/uploadsafe"
 	"github.com/akashc777/OneCamp/initializers/dgraphInit"
 	"github.com/akashc777/OneCamp/initializers/minioInit"
 	"github.com/akashc777/OneCamp/initializers/oauth"
+	"github.com/akashc777/OneCamp/models/dgexec"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	mqttStruct "github.com/akashc777/OneCamp/models/mqtt"
 	openSearchStruct "github.com/akashc777/OneCamp/models/openSearch"
+	"github.com/akashc777/OneCamp/models/pgexec"
 	postgressStruct "github.com/akashc777/OneCamp/models/postgres"
 	authModels "github.com/akashc777/OneCamp/models/postgres/OAuth"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
@@ -643,8 +641,8 @@ func processGithubUserInfo(ctx context.Context, code string) (*authModels.User, 
 	return &authModels.User{Email: &email, GivenName: &name}, nil
 }
 
-func GetAllAdminUsers(ctx context.Context, pageIndex int, pageSize int) (usersInfo []*userModels.User, hasMore bool, err error) {
-	usersInfo, actualLen, err := domain.GetAllAdminUsers(ctx, pageIndex, pageSize)
+func GetAllAdminUsers(ctx context.Context, scope domain.AdminsScope, pageIndex int, pageSize int) (usersInfo []*userModels.User, hasMore bool, err error) {
+	usersInfo, actualLen, err := domain.GetAllAdminUsers(ctx, scope, pageIndex, pageSize)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
 			"business/GetAllAdminUsers Failed to get all admin userInfo err: %+v",
@@ -676,6 +674,20 @@ func RevokeAdminUserByEmailId(ctx context.Context, emailId string, by uuid.UUID,
 	}
 
 	return
+}
+
+// MakeAdmin makes u (their graph node, as read by their uuid) a workspace
+// admin. A workspace admin is a live member of the workspace
+// (principalBusiness.MayBeGiven, asked before the admin row is written): someone
+// deactivated is refused with a 409 in words that say so, and someone from
+// outside it or a bot (an app's bot never acts as a person) with
+// principalBusiness.ErrNotAMember. The first admin's setup and the directory's
+// sign-in make the signed-in person one with CreateAdminUser.
+func MakeAdmin(ctx context.Context, u *dgraphStruct.DgraphUser) error {
+	if err := principalBusiness.MayBeGiven(ctx, u, principalBusiness.Promoted); err != nil {
+		return err
+	}
+	return CreateAdminUser(ctx, u.EmailID, u.Uuid)
 }
 
 func CreateAdminUser(ctx context.Context, emailId string, userUUID ...string) (err error) {
@@ -715,6 +727,12 @@ func WithdrawInvitationsByEmail(ctx context.Context, email string, by uuid.UUID)
 	return
 }
 
+// DeactivateUser switches a person off: Postgres, which also forgets their
+// cached account row, then their graph node. It fails closed (V-1312): once
+// Postgres says they are off, their next authenticated request is refused and
+// their live access ends whatever the graph write does, and a failed graph
+// write is still the caller's error, so the admin or the directory sends it
+// again; that retry writes both again and converges.
 func DeactivateUser(ctx context.Context, userUUID uuid.UUID) (err error) {
 
 	currentTime := time.Now()
@@ -727,33 +745,68 @@ func DeactivateUser(ctx context.Context, userUUID uuid.UUID) (err error) {
 		err = errors.New("failed to delete user")
 		return
 	}
+	defer endLiveAccess(userUUID.String())
 
-	dgraphInfo := &dgraphStruct.DgraphUser{
+	return writeGraphDeletedAt(ctx, userUUID, currentTime, currentTime)
+}
+
+// endLiveAccess ends a deactivated person's live access. Their open apps hold
+// every topic they had, and the broker never asks again about a topic a
+// client holds: disconnect them, sessions and all. And every doc and board
+// they have open, whose sockets were authorised when they connected: closed,
+// their tabs reconnect and are refused.
+func endLiveAccess(userUUID string) {
+	mqttBusiness.DisconnectPerson(userUUID)
+	collab.ClosePeopleLater(userUUID)
+}
+
+// writeGraphDeletedAt writes when a person was switched off to their graph
+// node, the zero time when they are on: the copy Principal.Assess (which stops
+// their agents) and every list read from the graph go by.
+func writeGraphDeletedAt(ctx context.Context, userUUID uuid.UUID, deletedAt, updatedAt time.Time) error {
+	_, err := domain.CreateOrUpdateDgraphUser(ctx, &dgraphStruct.DgraphUser{
 		Uuid:      userUUID.String(),
 		Uid:       "uid(user)",
-		DeletedAt: &currentTime,
-		UpdatedAt: &currentTime,
-	}
-
-	_, err = domain.CreateOrUpdateDgraphUser(ctx, dgraphInfo)
+		DeletedAt: &deletedAt,
+		UpdatedAt: &updatedAt,
+	})
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
-			"business/DeactivateUser Failed to update delete time in user dgraph err: %+v",
+			"business/writeGraphDeletedAt Failed to update delete time in user dgraph err: %+v",
 			err,
 		)
-		err = errors.New("failed to delete user")
-		return
+		return errors.New("failed to delete user")
 	}
+	return nil
+}
 
-	// Their open apps hold every topic they had, and the broker never asks
-	// again about a topic a client holds: disconnect them, sessions and all.
-	mqttBusiness.DisconnectPerson(userUUID.String())
-	// And every doc and board they have open, whose sockets were authorised
-	// when they connected: closed, their tabs reconnect and are refused.
-	collab.ClosePeopleLater(userUUID.String())
-
-	return
-
+// SettleDeletedAt makes a person's graph node agree with Postgres, for a
+// caller that found Postgres already as it asks: a directory sending active
+// or a delete again, perhaps because the graph write of the change it sent
+// first failed (V-1312). deletedAt is Postgres's, nil or zero when they are
+// on. One graph read when the two agree; when they don't, the graph write,
+// with Postgres's own time, so when they were switched off doesn't drift.
+func SettleDeletedAt(ctx context.Context, userUUID uuid.UUID, deletedAt *time.Time) error {
+	node, err := domain.GetDgraphRecipientByUUID(ctx, userUUID.String())
+	if errors.Is(err, dgexec.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		helpers.LogErrorWithContext(ctx,
+			"business/SettleDeletedAt Failed to read the user's graph node err: %+v",
+			err,
+		)
+		return errors.New("failed to read user")
+	}
+	off := helpers.IsSoftDeleted(deletedAt)
+	if helpers.IsSoftDeleted(node.DeletedAt) == off {
+		return nil
+	}
+	at := time.Time{}.UTC()
+	if off {
+		at = *deletedAt
+	}
+	return writeGraphDeletedAt(ctx, userUUID, at, time.Now())
 }
 
 func AddFavChannel(ctx context.Context, userUUID string, channelDgraphUid string) (err error) {
@@ -813,25 +866,7 @@ func ActivateUser(ctx context.Context, userUUID uuid.UUID) (err error) {
 		return
 	}
 
-	dgraphInfo := &dgraphStruct.DgraphUser{
-		Uuid:      userUUID.String(),
-		Uid:       "uid(user)",
-		DeletedAt: &zeroUnixTime,
-		UpdatedAt: &currentTime,
-	}
-
-	_, err = domain.CreateOrUpdateDgraphUser(ctx, dgraphInfo)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/ActivateUser Failed to update delete time in user dgraph err: %+v",
-			err,
-		)
-		err = errors.New("failed to delete user")
-		return
-	}
-
-	return
-
+	return writeGraphDeletedAt(ctx, userUUID, zeroUnixTime, currentTime)
 }
 
 // ListMembers is a page of the admin's members list matching f, with how many
@@ -842,6 +877,7 @@ func ListMembers(ctx context.Context, page helpers.Page, f domain.MembersFilter)
 		return nil, false, 0, err
 	}
 	domain.AttachHandles(ctx, members)
+	domain.DevicesConnectedOf(ctx, members...)
 	return members, page.Offset()+len(members) < total, total, nil
 }
 
@@ -916,13 +952,31 @@ func UpdateUserTheme(ctx context.Context, userUUID string, themeColor string, th
 }
 
 func CreateOrUpdateDgraphUser(ctx context.Context, dgraphUser *dgraphStruct.DgraphUser) (newUserUid string, err error) {
+	return writeDgraphUser(ctx, dgraphUser, false)
+}
+
+// SaveProfile is CreateOrUpdateDgraphUser for the profile form, which sends
+// every field it shows: a job title or hobbies sent empty are emptied
+// (domain.SaveDgraphProfile), where the other writers keep what they leave out.
+func SaveProfile(ctx context.Context, dgraphUser *dgraphStruct.DgraphUser) error {
+	_, err := writeDgraphUser(ctx, dgraphUser, true)
+	return err
+}
+
+// writeDgraphUser writes dgraphUser, as the profile form's save when
+// profile, and keeps search in step with the name and picture it leaves.
+func writeDgraphUser(ctx context.Context, dgraphUser *dgraphStruct.DgraphUser, profile bool) (newUserUid string, err error) {
 	// READ THE PREVIOUS NAME/AVATAR BEFORE THE UPSERT, because the comparison below is the whole
 	// point and the upsert would otherwise overwrite the values it compares against — leaving the
 	// old and new always equal, the propagation never firing, and every search result stuck with
 	// a name the user has already changed.
 	previous, prevErr := domain.GetDgraphUserInfoByUUID(ctx, dgraphUser.Uuid)
 
-	newUserUid, err = domain.CreateOrUpdateDgraphUser(ctx, dgraphUser)
+	if profile {
+		newUserUid, err = domain.SaveDgraphProfile(ctx, dgraphUser)
+	} else {
+		newUserUid, err = domain.CreateOrUpdateDgraphUser(ctx, dgraphUser)
+	}
 
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
@@ -1055,6 +1109,17 @@ func UsersListNotExistInGivenChannel(ctx context.Context, channelUUID string) (d
 		return
 	}
 
+	// Members only (principalBusiness.MembersOf): a channel adds no one else
+	// (MayAdd), so its picker offers no one else, a deactivated member or a
+	// bot included.
+	dgraphUsers, err = principalBusiness.MembersOf(ctx, dgraphUsers)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx,
+			"business/UsersListNotExistInGivenChannel Failed to keep the members err: %+v",
+			err,
+		)
+		err = errors.New("failed to get users list")
+	}
 	return
 }
 
@@ -1101,6 +1166,7 @@ func PickerPeople(ctx context.Context, q string, limit int) ([]*dgraphStruct.Dgr
 	if len(users) > limit {
 		users = users[:limit]
 	}
+	domain.DevicesConnectedOf(ctx, users...)
 	return users, nil
 }
 
@@ -1205,25 +1271,6 @@ func GetDgraphUserInfoByUUID(ctx context.Context, userUUID string) (dgraphUser *
 
 }
 
-func GetDmCallStatus(ctx context.Context, grpId string) (exists bool, err error) {
-	// "Call active" means a human is in the room — not merely that the room
-	// object exists. The transcription agent auto-joins every room and
-	// LiveKit keeps an empty room alive for its EmptyTimeout, so a plain
-	// existence check (CheckRoomExists) reports a DM call as active long
-	// after both humans have hung up — and, for DMs specifically, can leave
-	// the call dot stuck on indefinitely.
-	exists, err = LiveKitBusiness.IsCallActive(ctx, grpId)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/GetDmCallStatus Failed to chek my DM call exists err: %+v",
-			err,
-		)
-		return
-	}
-
-	return
-}
-
 func GetDgraphUserProjectList(ctx context.Context, userUUID string) (dgraphUser *dgraphStruct.DgraphUser, err error) {
 	dgraphUser, err = domain.GetDgraphUserProjectList(ctx, userUUID)
 	if err != nil {
@@ -1297,139 +1344,31 @@ func GetDgraphUserTaskList(ctx context.Context, userUUID string, userDgraphUID s
 }
 
 func GetDgraphUserInfoByUUIDForSidebarNav(ctx context.Context, userUUID uuid.UUID) (dgraphUser *dgraphStruct.DgraphUser, err error) {
-	dgraphUser, err = domain.GetDgraphUserInfoByUUIDForSidebarNav(ctx, userUUID.String())
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/GetDgraphUserInfoByUUID Failed to get dgraph user info by uuid err: %+v",
-			err,
-		)
-		return
-	}
-
-	if dgraphUser == nil {
-		return
-	}
-
-	// Each count below is read on its own and a failed one is left out, the
-	// rest kept: any one failing used to fail the whole sidebar, which then
-	// answered an empty 200 and sat on its skeleton.
-	postCountErr, channelPostCount := postDomain.GetLatestPostInChannelCountByUserID(ctx, userUUID)
-	if postCountErr != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/GetDgraphUserInfoByUUIDForSidebarNav channel unread counts left out err: %+v",
-			postCountErr)
-	} else if dgraphUser.Channels != nil {
-		for ind := range dgraphUser.Channels {
-			if count, ok := channelPostCount[dgraphUser.Channels[ind].Uuid]; ok {
-				dgraphUser.Channels[ind].UnreadPostCount = count.PostCount
-			}
-		}
-	}
-
-	addChannelMentionCounts(ctx, userUUID, dgraphUser)
-
-	// The person's notification level on each channel, so the sidebar can
-	// show a muted one muted (a level of "block").
-	if levels, levelErr := userChannelNotificationDomain.GetChannelNotificationTypesForUser(ctx, userUUID.String()); levelErr != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/GetDgraphUserInfoByUUIDForSidebarNav notification levels left out err: %+v",
-			levelErr)
-	} else {
-		for _, list := range [][]*dgraphStruct.DgraphChannel{dgraphUser.Channels, dgraphUser.FavChannels} {
-			for _, ch := range list {
-				if ch != nil {
-					ch.NotificationType = levels[ch.Uuid]
-				}
-			}
-		}
-	}
-
-	chatMessageCount, chatCountErr := chatDomain.GetLatestChatMessageCountByUserID(ctx, userUUID)
-	if chatCountErr != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/GetDgraphUserInfoByUUIDForSidebarNav conversation unread counts left out err: %+v",
-			chatCountErr)
-	} else if dgraphUser.DMs != nil {
-		for ind := range dgraphUser.DMs {
-			if countProxy, ok := chatMessageCount[dgraphUser.DMs[ind].GroupingId]; ok && countProxy != nil {
-				dgraphUser.DMs[ind].UnreadMessageCount = countProxy.ChatCount
-			} else {
-				dgraphUser.DMs[ind].UnreadMessageCount = 0
-			}
-		}
-	}
-	dgraphUser.DMs = conversationDomain.WithoutHidden(ctx, userUUID.String(), dgraphUser.DMs)
-
-	// What the Inbox will show that's new, counted from the feed itself.
-	activityUnreadCount, activityErr := activityBusiness.UnreadActivityCount(ctx, userUUID, dgraphUser.Uid)
-	if activityErr != nil {
-		// Left out, the rest kept. It shared the function's error, so a failed
-		// count failed the whole sidebar.
-		helpers.LogErrorWithContext(ctx, "business/GetDgraphUserInfoByUUIDForSidebarNav Failed to get activity unread count err: %+v", activityErr)
-	} else {
-		dgraphUser.TotalUnreadActivityCount = activityUnreadCount
-	}
-
-	// Active Call Hydration
-	//
-	// A call is "active" only while a person is in one of its rooms: not the
-	// agent, a recorder or a hidden watcher. We can't use bare room existence
-	// here: the transcription agent auto-joins every room and LiveKit keeps an
-	// empty room alive for its EmptyTimeout, so existence would keep the call
-	// dot lit after everyone has left. HumanActiveRoomNames answers the calls'
-	// own rooms, by IsCallActive's rule.
-	activeRoomMap, lrErr := LiveKitBusiness.HumanActiveRoomNames(ctx)
-	if lrErr != nil {
-		helpers.LogErrorWithContext(ctx, "business/GetDgraphUserInfoByUUIDForSidebarNav Failed to list livekit rooms err: %+v", lrErr)
-	} else {
-		// Hydrate channels
-		if dgraphUser.Channels != nil {
-			for ind := range dgraphUser.Channels {
-				if activeRoomMap[dgraphUser.Channels[ind].Uuid] {
-					dgraphUser.Channels[ind].CallActive = true
-				}
-			}
-		}
-
-		// Hydrate DMs and Group Chats
-		if dgraphUser.DMs != nil {
-			for ind := range dgraphUser.DMs {
-				if activeRoomMap[dgraphUser.DMs[ind].GroupingId] {
-					dgraphUser.DMs[ind].CallActive = true
-				}
-			}
-		}
-	}
-
-	return
-
+	return readSidebar(ctx, userUUID, wants{full: true})
 }
 
 // addChannelMentionCounts sets, on each of the person's channels, how many of
 // its unread posts mention them (postDomain.ChannelMentionCounts), counted
-// since their read mark there: a channel @mention shows "@2" in the sidebar,
-// where it looked like any chatter. A failed read leaves the counts out and
+// since their read mark there (s, the marks the sidebar read): a channel
+// @mention shows "@2" in the sidebar, where it looked like any chatter. An
+// unread mention is an unread post, so only the channels with unread posts
+// are asked, and none asks nothing. A failed read leaves the counts out and
 // the rest of the sidebar stands, as for every count here.
-func addChannelMentionCounts(ctx context.Context, userUUID uuid.UUID, dgraphUser *dgraphStruct.DgraphUser) {
-	if len(dgraphUser.Channels) == 0 {
-		return
-	}
-	marks, err := lastSeenChannelDomain.GetAllLastSeenChannelsForUser(ctx, userUUID)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx, "business/GetDgraphUserInfoByUUIDForSidebarNav channel mention counts left out err: %+v", err)
-		return
-	}
+func addChannelMentionCounts(ctx context.Context, dgraphUser *dgraphStruct.DgraphUser, s readStateDomain.State) {
 	// Only the channels they are in now: a read mark outlives leaving.
 	inChannels := make(map[string]time.Time, len(dgraphUser.Channels))
 	for _, ch := range dgraphUser.Channels {
 		if ch == nil {
 			continue
 		}
-		if at, ok := marks[ch.Uuid]; ok {
-			inChannels[ch.Uuid] = at
+		if m, ok := s.Channels[ch.Uuid]; ok && m.Unread > 0 {
+			inChannels[ch.Uuid] = m.At
 		}
 	}
-	mentions, err := postDomain.ChannelMentionCounts(ctx, dgraphUser.Uid, inChannels)
+	if len(inChannels) == 0 {
+		return
+	}
+	mentions, err := sidebarStores.mentions(ctx, dgraphUser.Uid, inChannels)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/GetDgraphUserInfoByUUIDForSidebarNav channel mention counts left out err: %+v", err)
 		return
@@ -1876,30 +1815,44 @@ func AddInvitationWithLink(ctx context.Context, email string, invitedBy uuid.UUI
 		}
 		return false, err
 	}
-	existing, err := domain.GetInvitationByEmail(ctx, email)
+	// The newest invitation is read and the invitation written under the
+	// address's lock, in one transaction: two invitations of one address at
+	// once (two admins, two casings) would otherwise each find none and make
+	// one each, two live links and two emails.
+	err = pgexec.InTx(ctx, func(ctx context.Context) error {
+		if err := domain.ClaimInvitationAddress(ctx, email); err != nil {
+			helpers.LogErrorWithContext(ctx,
+				"business/AddInvitationWithLink Failed to claim the address err: %+v", err)
+			return errors.New("failed to add invitation")
+		}
+		existing, err := domain.GetInvitationByEmail(ctx, email)
+		if err != nil {
+			return errors.New("failed to add invitation")
+		}
+		if existing != nil {
+			if !byAdmin {
+				return memberInviteRefusal
+			}
+			if existing.LiveAt(time.Now()) {
+				return &InviteRefusal{Msg: fmt.Sprintf("%s is already invited and the invitation hasn't been used. Copy its link or send it again from the list.", email)}
+			}
+			if err := domain.UpdateInvitationLinkByID(ctx, existing.Id, link, expiresAt, invitedBy); err != nil {
+				return errors.New("failed to add invitation")
+			}
+			renewed = true
+			return nil
+		}
+		if err := domain.AddInvitationWithLink(ctx, email, invitedBy, link, expiresAt); err != nil {
+			helpers.LogErrorWithContext(ctx,
+				"business/AddInvitationWithLink Failed to add invitation err: %+v", err)
+			return errors.New("failed to add invitation")
+		}
+		return nil
+	})
 	if err != nil {
-		return false, errors.New("failed to add invitation")
+		return false, err
 	}
-	if existing != nil {
-		if !byAdmin {
-			return false, memberInviteRefusal
-		}
-		if existing.LiveAt(time.Now()) {
-			return false, &InviteRefusal{Msg: fmt.Sprintf("%s is already invited and the invitation hasn't been used. Copy its link or send it again from the list.", email)}
-		}
-		if err = domain.UpdateInvitationLinkByID(ctx, existing.Id, link, expiresAt, invitedBy); err != nil {
-			return false, errors.New("failed to add invitation")
-		}
-		return true, nil
-	}
-
-	err = domain.AddInvitationWithLink(ctx, email, invitedBy, link, expiresAt)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/AddInvitationWithLink Failed to add invitation err: %+v", err)
-		return false, errors.New("failed to add invitation")
-	}
-	return false, nil
+	return renewed, nil
 }
 
 func GetExternalUsers(ctx context.Context, pageIndex int, pageSize int) (usersInfo []*userModels.User, hasMore bool, err error) {

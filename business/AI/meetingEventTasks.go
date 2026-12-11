@@ -94,7 +94,7 @@ func MakeEventActionTask(ctx context.Context, who *userModels.UserInfo, id, key 
 	if item, err = actionItemOf(ctx, keys, key, i); err != nil || item.Task != "" {
 		return madeAlready(item), err
 	}
-	t := ProposedTask{Title: cleanLabel(item.Text, extractMaxTitleLen), AssigneeName: item.Owner, Due: normalizeDueDate(item.Due)}
+	t := ProposedTask{Title: cleanLabel(item.Text, extractMaxTitleLen), AssigneeName: item.Owner, Due: normalizeDueDate(ctx, item.Due)}
 	description := ""
 	if strings.TrimSpace(item.Text) != t.Title {
 		description = strings.TrimSpace(item.Text)

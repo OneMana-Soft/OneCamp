@@ -126,15 +126,20 @@ func ListImportJobs(ctx context.Context, linkId uuid.UUID, limit int) ([]*import
 	return importJobModel.ListByLink(ctx, linkId, limit)
 }
 
-// StartGitHubImportWorker runs the background worker goroutine.
-// Call once at application startup with a shutdown context.
+// StartGitHubImportWorker runs the background worker goroutines.
+// Call once at application startup with a shutdown context; wait returns
+// once both loops have ended after it is done (V-1744: a test stops the
+// worker it started, so no tick lands in a later test).
 //
 // Behaviour mirrors StartGitHubSyncWorker: wake on signal, fall back
 // to a periodic poll, recover from panics, exit cleanly on shutdown.
-func StartGitHubImportWorker(shutdownCtx context.Context) {
-	helpers.GoSafeLoop("importWorkerLoop", func() { importWorkerLoop(shutdownCtx) })
-	helpers.GoSafeLoop("importCleanupLoop", func() { importCleanupLoop(shutdownCtx) })
+func StartGitHubImportWorker(shutdownCtx context.Context) (wait func()) {
+	var loops sync.WaitGroup
+	loops.Add(2)
+	helpers.GoSafeLoop("importWorkerLoop", func() { defer loops.Done(); importWorkerLoop(shutdownCtx) })
+	helpers.GoSafeLoop("importCleanupLoop", func() { defer loops.Done(); importCleanupLoop(shutdownCtx) })
 	helpers.MessageLogs.InfoLog.Println("GitHub import worker started")
+	return loops.Wait
 }
 
 func importWorkerLoop(shutdownCtx context.Context) {

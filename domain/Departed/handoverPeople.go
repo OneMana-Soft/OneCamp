@@ -5,6 +5,7 @@ package domain
 import (
 	"context"
 
+	userDomain "github.com/akashc777/OneCamp/domain/User"
 	"github.com/akashc777/OneCamp/models/pgexec"
 	"github.com/google/uuid"
 )
@@ -12,10 +13,11 @@ import (
 // handoverPeopleQuery is one read: rows of (event, person) for the people of
 // $1 still here (event NULL), then each live event of $2's people still here,
 // its organiser first and its members in the order they were added. Still
-// here is departedModel.ActiveMember's rule.
+// here is the one member rule (userDomain.MemberWhere), the one
+// principalBusiness.OnlyMembers asks through userDomain.MembersAmong.
 const handoverPeopleQuery = `
 	WITH here AS (
-		SELECT id FROM users WHERE deleted_at IS NULL AND is_bot = false AND is_external = false
+		SELECT id FROM users WHERE ` + userDomain.MemberWhere + `
 	)
 	SELECT NULL::uuid AS event, h.id AS person, 0 AS ord, NULL::timestamptz AS added
 		FROM here h WHERE h.id = ANY($1::uuid[])

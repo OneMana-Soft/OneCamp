@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/livekit/protocol/livekit"
 	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/twitchtv/twirp"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/akashc777/OneCamp/initializers/livekitInit"
@@ -35,6 +36,10 @@ type FakeEgress struct {
 	// made, as LiveKit's recorder does: it opens the address at once. An
 	// error refuses the start, as an egress service that can't take it does.
 	Starting func(*livekit.RoomCompositeEgressRequest) error
+
+	// Listing, when set, sees each listing's request first: an error is
+	// LiveKit's egress service down or refusing, answered to the caller.
+	Listing func(*livekit.ListEgressRequest) error
 
 	mu  sync.Mutex
 	all []*livekit.EgressInfo
@@ -82,8 +87,16 @@ func (f *FakeEgress) StartRoomCompositeEgress(ctx context.Context, req *livekit.
 }
 
 // ListEgress lists the recordings of a room, or only those still running
-// (starting, active or ending), as LiveKit's does.
+// (starting, active or ending), as LiveKit's does. Asked for one id it doesn't
+// know, it answers NotFound, as LiveKit v1.11.0 does for an egress it never
+// ran or forgot a day after it ended (livekit-server pkg/service/egress.go
+// ListEgress, redisstore.go LoadEgress and CleanEndedEgress).
 func (f *FakeEgress) ListEgress(_ context.Context, req *livekit.ListEgressRequest) (*livekit.ListEgressResponse, error) {
+	if f.Listing != nil {
+		if err := f.Listing(req); err != nil {
+			return nil, err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := &livekit.ListEgressResponse{}
@@ -92,6 +105,9 @@ func (f *FakeEgress) ListEgress(_ context.Context, req *livekit.ListEgressReques
 			continue
 		}
 		out.Items = append(out.Items, proto.Clone(e).(*livekit.EgressInfo))
+	}
+	if req.EgressId != "" && len(out.Items) == 0 {
+		return nil, twirp.NotFoundError("egress does not exist")
 	}
 	return out, nil
 }

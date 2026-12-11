@@ -50,6 +50,7 @@ import (
 	entityLinkBusiness "github.com/akashc777/OneCamp/business/EntityLink"
 	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	projectBusiness "github.com/akashc777/OneCamp/business/Project"
+	v1api "github.com/akashc777/OneCamp/business/PublicAPI"
 	tableAccess "github.com/akashc777/OneCamp/business/TableAccess"
 	taskBusiness "github.com/akashc777/OneCamp/business/Task"
 	taskKeys "github.com/akashc777/OneCamp/business/TaskKeys"
@@ -239,13 +240,18 @@ func PrincipalCanReach(ctx context.Context, principalUserID string, ref Resource
 		// WRITE asks the rule the task controllers ask (Work Access): the
 		// person's role in the project, and its "Who can change tasks", for
 		// this task. Seeing a task on a board does not carry the right to
-		// change it: a viewer or commenter sees it and may not.
+		// change it: a viewer or commenter sees it and may not, but for the
+		// task's assignee's own-task rights (the tool's Need).
 		if !ref.Access.IsRead() {
 			standing, facts, serr := workAccess.OfTask(ctx, principal, uid, info)
 			if serr != nil {
 				return ReachDecision{Reason: "what the originating person may do in this task's project could not be read"}
 			}
-			if !standing.CanOnTask(workAccess.NeedEditTask, facts) {
+			need := ref.Need
+			if need == 0 {
+				need = workAccess.NeedEditTask
+			}
+			if !standing.CanOnTask(need, facts) {
 				return ReachDecision{Reason: "the originating person may not change this task"}
 			}
 		}
@@ -462,8 +468,9 @@ func PrincipalCanReach(ctx context.Context, principalUserID string, ref Resource
 		}
 		d, derr := tableAccess.Tables.Resolve(ctx, tableAccess.Who{User: actor.UserID, Admin: actor.IsAdmin}, tableID)
 		if derr != nil || !d.View {
-			// Collapsed as ResourceTable's are: no probe for which tables exist.
-			return ReachDecision{Reason: tableAccess.AnswerUnseen}
+			// Collapsed as ResourceTable's are: no probe for which tables exist,
+			// in the public API mapper's one set of words for a 404.
+			return ReachDecision{Reason: v1api.Refuse(v1api.Unseen, "").Message}
 		}
 		if !ref.Access.IsRead() && !d.Edit {
 			return ReachDecision{Reason: tableAccess.AnswerForbidden}

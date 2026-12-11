@@ -1,6 +1,7 @@
 package helpers
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"github.com/akashc777/OneCamp/helpers/safefetch"
@@ -183,4 +184,72 @@ func EndpointRefusal(err error, addedByAdmin bool) string {
 		return "That address is on this server's own network. Only an admin can add a server or agent there."
 	}
 	return ""
+}
+
+// errReachUnchecked is a reach whose admin read failed, in the words a person
+// sees: never "not an admin", and no cause (ReachRefusedUnless).
+var errReachUnchecked = errors.New("Couldn't check whether that address can be used. Please try again.")
+
+// ReachRefusedUnless answers whether an address is within reach of whoever
+// added the server or agent that uses it, under the one address rule
+// (safefetch.EndpointPolicy). admin and readErr are what the read of whether
+// they are an admin now answered (domain/User ActiveAdmin); refused is the
+// refusal of the address under a policy, admin's or not, in the caller's
+// words and kind, or nil when it is in reach. It returns the policy to go on
+// with, admin only when the read said yes, and:
+//
+//   - nil when the address is in reach under that policy, which on a read
+//     that failed is a member's: a failed read never widens the reach;
+//   - on a no, the person's refusal, refused(false);
+//   - for an address no one may reach, refused whatever the read said, in the
+//     words that hold for everyone, refused(true), even when the read failed;
+//   - and where the answer hangs on a read that failed (an admin could reach
+//     the address), ours: the cause logged at where, and an error in plain
+//     words that is no refusal (IsCheckFailed), so the answer is 500 and
+//     nothing is saved or sent (V-1285, V-1399).
+func ReachRefusedUnless(ctx context.Context, where string, admin bool, readErr error, refused func(admin bool) error) (bool, error) {
+	admin, readErr = reachOf(admin, readErr)
+	no := refused(admin)
+	switch {
+	case no == nil:
+		return admin, nil
+	case readErr == nil:
+		return admin, no
+	}
+	if everyone := refused(true); everyone != nil {
+		return admin, everyone
+	}
+	return admin, RefusedUnless(ctx, where, false, readErr, errReachUnchecked)
+}
+
+// reachOf is the one rule for what an admin read answered: an admin's reach
+// only when it said yes and didn't fail, so a failed read is never an
+// admin's; no one by that id is a plain no, as RefusedUnless takes it.
+func reachOf(admin bool, readErr error) (bool, error) {
+	if errors.Is(readErr, ErrNotFound) {
+		return false, nil
+	}
+	return admin && readErr == nil, readErr
+}
+
+// ConnectRefusedUnless is ReachRefusedUnless for a connection that already
+// failed with err: nil when err is no refusal of where it tried to connect
+// (the caller answers it in its own words), else the refusal in its
+// EndpointRefusal words through refused, or ours where those words hang on an
+// admin read that failed. admin and readErr are what that read answered (or
+// the reach ReachRefusedUnless made of them, which reads the same): the
+// connection ran under reachOf's reach, a member's on a failed read. Only a
+// refusal an admin's reach could lift (safefetch.PrivateNetworkLifts) hangs
+// on the read: an address no one reaches, a port or a scheme is refused in
+// the same words for everyone.
+func ConnectRefusedUnless(ctx context.Context, where string, admin bool, readErr error, err error, refused func(words string) error) error {
+	ran, readErr := reachOf(admin, readErr)
+	_, rerr := ReachRefusedUnless(ctx, where, ran, readErr, func(reach bool) error {
+		words := EndpointRefusal(err, reach)
+		if words == "" || reach && !ran && safefetch.PrivateNetworkLifts(err) {
+			return nil
+		}
+		return refused(words)
+	})
+	return rerr
 }

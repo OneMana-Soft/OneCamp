@@ -110,7 +110,7 @@ func TestMarkUnreadPutsTheLineAtTheMessage(t *testing.T) {
 		t.Fatalf("after Mark unread from Bea's first: %+v %v", p, err)
 	}
 	// The sidebar's count says the same.
-	if err, counts := postDomain.GetLatestPostInChannelCountByUserID(ctx, ids["ada"]); err != nil || counts[launch.String()] == nil || counts[launch.String()].PostCount != 2 {
+	if err, counts := postDomain.GetLatestPostInChannelCountByUserID(ctx, ids["ada"], []string{launch.String()}); err != nil || counts[launch.String()] == nil || counts[launch.String()].PostCount != 2 {
 		t.Fatalf("the sidebar's count: %+v %v", counts[launch.String()], err)
 	}
 

@@ -33,6 +33,7 @@ func RegisterConnectorExecutors() {
 	ai.RegisterExecutor("gmail_search", executeGmailSearch)
 	ai.RegisterExecutor("gmail_send", executeGmailSend)
 	ai.RegisterExecutor("calendar_list_events", executeCalendarList)
+	ai.RegisterExecutor("calendar_find_time", executeCalendarFindTime)
 	ai.RegisterExecutor("calendar_create_event", executeCalendarCreate)
 	ai.RegisterExecutor("github_list_prs", executeGitHubListPRs)
 	ai.RegisterExecutor("github_list_issues", executeGitHubListIssues)
@@ -227,22 +228,9 @@ func executeCalendarCreate(ctx context.Context, action ai.ProposedAction, userUU
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to look up user: %w", err)
 	}
-	var guestIDs, guestNames []string
-	seen := map[string]bool{userUUID: true}
-	for _, ref := range splitPeople(action.Params["attendees"]) {
-		if isAskerRef(ref) {
-			continue
-		}
-		u, rerr := resolveAssigneeRef(ctx, userUUID, ref, true) // an invitation: exactly theirs
-		if rerr != nil || u == nil {
-			return "", nil, fmt.Errorf("couldn't tell which teammate %q is, so nothing was made. Name them by their @handle, then try again", ref)
-		}
-		if seen[u.Uuid] {
-			continue
-		}
-		seen[u.Uuid] = true
-		guestIDs = append(guestIDs, u.Uuid)
-		guestNames = append(guestNames, helpers.PersonDisplayName(u.UserName, u.UserFullName, ""))
+	guestIDs, guestNames, unknown := teammatesNamed(ctx, userUUID, splitPeople(action.Params["attendees"]))
+	if len(unknown) > 0 {
+		return "", nil, fmt.Errorf("couldn't tell which teammate %q is, so nothing was made. Name them by their @handle, then try again", unknown[0])
 	}
 
 	out, err := createCalendarEvent(ctx, userInfo, calendarAdapter.CreateOrUpdateEventInput{
@@ -266,6 +254,36 @@ func executeCalendarCreate(ctx context.Context, action ai.ProposedAction, userUU
 }
 
 // isAskerRef is a guest named as the asker themself ("me").
+// teammateRef resolves one person the model named, exactly (an invitation's
+// rule): a seam for tests.
+var teammateRef = resolveAssigneeRef
+
+// teammatesNamed is the people the refs from a list the model gave name
+// (splitPeople), each once and never the asker: their ids and names, and
+// the refs it couldn't tell exactly. It reads one name per ref, so a caller
+// with a cap refuses a longer list first (calendar_find_time, the engine's). calendar_create_event invites them and
+// calendar_find_time finds them a time, so both read a name the same way.
+func teammatesNamed(ctx context.Context, userUUID string, refs []string) (ids, names, unknown []string) {
+	seen := map[string]bool{userUUID: true}
+	for _, ref := range refs {
+		if isAskerRef(ref) {
+			continue
+		}
+		u, err := teammateRef(ctx, userUUID, ref, true)
+		if err != nil || u == nil {
+			unknown = append(unknown, ref)
+			continue
+		}
+		if seen[u.Uuid] {
+			continue
+		}
+		seen[u.Uuid] = true
+		ids = append(ids, u.Uuid)
+		names = append(names, helpers.PersonDisplayName(u.UserName, u.UserFullName, ""))
+	}
+	return ids, names, unknown
+}
+
 func isAskerRef(ref string) bool {
 	switch strings.ToLower(strings.TrimSpace(ref)) {
 	case "me", "myself", "i", "you":

@@ -111,7 +111,7 @@ func comparable(t model.Timer) model.Timer {
 
 // timerTask is the task as its timer reads it: its type from its row, and
 // where it came from as the change that made it says (a form's submission is
-// "form").
+// "form", a message sent to triage "chat").
 func timerTask(ctx context.Context, id, project uuid.UUID, t *dgraphStruct.DgraphTask, e workFeed.Entry) (Task, error) {
 	facts, err := typesOf(ctx, []uuid.UUID{id})
 	if err != nil {
@@ -121,9 +121,14 @@ func timerTask(ctx context.Context, id, project uuid.UUID, t *dgraphStruct.Dgrap
 	if f, ok := facts[id]; ok && f.Type != nil {
 		typeID = &f.Type.ID
 	}
+	// The door it came in by, where one is told: a form's or the mail door's
+	// submission, a message sent to triage, an issue from GitHub.
 	source := e.Source
-	if door := helpers.SubmissionDoor(ctx); door != "" {
+	switch door := helpers.ArrivalDoor(ctx); {
+	case door != "":
 		source = door
+	case helpers.IsGitHubOrigin(ctx):
+		source = "github"
 	}
 	out := Task{ID: id, Project: project, Status: t.Status, DoneAt: t.StatusSince, Deleted: helpers.IsSoftDeleted(t.DeletedAt),
 		Facts: Facts{Priority: strings.ToLower(t.Priority), Type: typeOf(typeID), Source: source}, Arrived: e.At}

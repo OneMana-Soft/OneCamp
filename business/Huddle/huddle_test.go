@@ -12,8 +12,11 @@ import (
 	chatAdapter "github.com/akashc777/OneCamp/adapter/Chat"
 	postAdapter "github.com/akashc777/OneCamp/adapter/Post"
 	callStateBusiness "github.com/akashc777/OneCamp/business/CallState"
+	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
+	notifyBusiness "github.com/akashc777/OneCamp/business/Notify"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	sendBusiness "github.com/akashc777/OneCamp/business/Send"
+	userDomain "github.com/akashc777/OneCamp/domain/User"
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
@@ -77,7 +80,16 @@ func fake(t *testing.T, s *callStateBusiness.Session) (*[]written, *[]uuid.UUID)
 		attached = append(attached, post)
 		return won, nil
 	}
-	seams.declined = func(context.Context, string) ([]Face, error) { return nil, nil }
+	seams.declined = func(context.Context, string) (Declines, error) { return Declines{}, nil }
+	// Nobody was rung unless a test says so (M9).
+	seams.rung = func(context.Context, string) ([]string, error) { return nil, nil }
+	seams.tellMissed = func(context.Context, notifyBusiness.Event) []notifyBusiness.Decision {
+		t.Error("told of a missed call nobody was rung for")
+		return nil
+	}
+	seams.noteMissed = func(context.Context, notificationBusiness.Notice, []notificationBusiness.NoticeRecipient) []string {
+		return nil
+	}
 	published = nil
 	seams.publish = func(_ context.Context, room string) { published = append(published, room) }
 	return &writes, &attached
@@ -303,7 +315,10 @@ func TestTheCallsEndSaysWhoDeclined(t *testing.T) {
 		s.People = []callStateBusiness.Person{{Identity: "id-maya", UserUUID: maya, Name: "Maya"}}
 		fake(t, s)
 		asked := ""
-		seams.declined = func(_ context.Context, id string) ([]Face, error) { asked = id; return c.declined, c.err }
+		seams.declined = func(_ context.Context, id string) (Declines, error) {
+			asked = id
+			return Declines{Faces: c.declined}, c.err
+		}
 		var system string
 		seams.setChatFacts = func(_ context.Context, _, facts string) error { system = facts; return nil }
 		run(context.Background(), resourceEventBusiness.Event{Kind: resourceEventBusiness.CallEnded, Data: map[string]string{"session": session, "kind": "huddle"}})
@@ -398,5 +413,226 @@ func TestTheSweepRecordsARefusalOnce(t *testing.T) {
 	}
 	if tried != 1 || len(*noted) != 1 || (*noted)[0] != "refused" {
 		t.Errorf("tried %d, noted %v", tried, *noted)
+	}
+}
+
+// missedTold is what a call's end asked of the ring and the missed call's door.
+type missedTold struct {
+	ringAsked []string
+	events    []notifyBusiness.Event
+	notices   []notificationBusiness.Notice
+	inbox     [][]notificationBusiness.NoticeRecipient
+	facts     []Facts // the end's post facts written
+	// How many times the declines were read: once a call, shared by its
+	// card and its missed call (declinesOnce).
+	declinesAsked int
+}
+
+// missedEnd ends a call in kind/id, started by maya at started and over four
+// minutes later, that people came to, whose ring told rung, and that declined
+// declined; it answers what the end asked.
+func missedEnd(t *testing.T, kind, id string, people []callStateBusiness.Person, rung []string, declined []Face) *missedTold {
+	t.Helper()
+	return missedEndWith(t, kind, id, people, rung, declined, nil)
+}
+
+// missedEndWith is missedEnd whose declines read answers declinesErr.
+func missedEndWith(t *testing.T, kind, id string, people []callStateBusiness.Person, rung []string, declined []Face, declinesErr error) *missedTold {
+	t.Helper()
+	d := Declines{Faces: declined}
+	for _, f := range declined {
+		d.IDs = append(d.IDs, f.UUID)
+	}
+	return missedEndBy(t, kind, id, people, rung, func(context.Context, string) (Declines, error) { return d, declinesErr })
+}
+
+// missedEndBy is missedEnd whose declines are read by declined.
+func missedEndBy(t *testing.T, kind, id string, people []callStateBusiness.Person, rung []string, declined func(context.Context, string) (Declines, error)) *missedTold {
+	t.Helper()
+	ended := started.Add(4 * time.Minute)
+	s := callIn(kind, id)
+	s.Live, s.EndedAt, s.PostUUID, s.StartedBy, s.People = false, &ended, uuid.NewString(), maya, people
+	fake(t, s)
+	got := &missedTold{}
+	seams.declined = func(ctx context.Context, session string) (Declines, error) {
+		got.declinesAsked++
+		return declined(ctx, session)
+	}
+	seams.rung = func(_ context.Context, event string) ([]string, error) {
+		got.ringAsked = append(got.ringAsked, event)
+		return rung, nil
+	}
+	seams.tellMissed = func(_ context.Context, ev notifyBusiness.Event) []notifyBusiness.Decision {
+		got.events = append(got.events, ev)
+		var ds []notifyBusiness.Decision
+		for _, who := range ev.Within {
+			ds = append(ds, notifyBusiness.Decision{UserID: who, Cause: ev.Cause, To: []notifyBusiness.Delivery{notifyBusiness.ToInbox, notifyBusiness.ToPush}})
+		}
+		return ds
+	}
+	seams.noteMissed = func(_ context.Context, n notificationBusiness.Notice, to []notificationBusiness.NoticeRecipient) []string {
+		got.notices, got.inbox = append(got.notices, n), append(got.inbox, to)
+		return nil
+	}
+	wrote := func(_ context.Context, _, facts string) error {
+		var f Facts
+		if err := json.Unmarshal([]byte(facts), &f); err != nil {
+			t.Fatalf("the end's facts %q: %v", facts, err)
+		}
+		got.facts = append(got.facts, f)
+		return nil
+	}
+	seams.setPostFacts, seams.setChatFacts = wrote, wrote
+	run(context.Background(), resourceEventBusiness.Event{Kind: resourceEventBusiness.CallEnded, Data: map[string]string{"session": session, "kind": "huddle"}})
+	return got
+}
+
+func person(user, device string) callStateBusiness.Person {
+	return callStateBusiness.Person{Identity: user + "-" + device, UserUUID: user, Name: user}
+}
+
+// M9: when a channel's call ends, those its ring told who never came hear
+// once that they missed it, through business/Notify's door (cause
+// chat.call.missed, named by the call): its starter never, someone who came
+// on another device never, someone who declined it never. Their inbox items
+// are one write for all of them, each named by the call (call.missed:<session>).
+func TestAMissedCallTellsWhomItRangWhoNeverCame(t *testing.T) {
+	ann, bo, cy := "55555555-5555-4555-8555-555555555555", "66666666-6666-4666-8666-666666666666", "77777777-7777-4777-8777-777777777777"
+	// jonas rang on his phone and came on his laptop.
+	got := missedEnd(t, "channel", channel, []callStateBusiness.Person{person(maya, "web"), person(jonas, "laptop")}, []string{jonas, ann, bo, cy, maya}, []Face{{UUID: cy, Name: "Cy"}})
+	if want := []string{"channel_call:" + channel + ":" + session}; fmt.Sprint(got.ringAsked) != fmt.Sprint(want) {
+		t.Fatalf("the ring read %v, want %v", got.ringAsked, want)
+	}
+	if len(got.events) != 1 {
+		t.Fatalf("told %d times, want once: %+v", len(got.events), got.events)
+	}
+	ev := got.events[0]
+	if ev.ID != "missed_call:"+session || ev.Cause != notifyBusiness.CauseCallMissed || ev.Actor != maya ||
+		ev.Place != (notifyBusiness.Place{Kind: notifyBusiness.PlaceChannel, ID: channel}) || fmt.Sprint(ev.Within) != fmt.Sprint([]string{ann, bo}) {
+		t.Errorf("the event %+v, want missed_call:%s by maya in the channel, within [ann bo]", ev, session)
+	}
+	if len(got.notices) != 1 || len(got.inbox[0]) != 2 {
+		t.Fatalf("inbox writes %+v to %+v, want one write for ann and bo", got.notices, got.inbox)
+	}
+	n := got.notices[0]
+	if n.Kind != "call.missed" || n.ResourceKind != "channel" || n.ResourceUUID != channel || n.DedupKey != "call.missed:"+session ||
+		n.Data["session"] != session || n.Data["by"] != maya || n.Data["seconds"] != "240" || n.Email != "" {
+		t.Errorf("the notice %+v", n)
+	}
+	for _, r := range got.inbox[0] {
+		if !r.InboxOnly || (r.UserUUID != ann && r.UserUUID != bo) {
+			t.Errorf("inbox recipient %+v: want ann or bo, inbox alone (the door pushed them)", r)
+		}
+	}
+}
+
+// A DM's or a group's call is the conversation's: its ring is the chat's, and
+// its items are the conversation's.
+func TestADMsMissedCallIsTheConversations(t *testing.T) {
+	grp := uuid.NewString()
+	for _, kind := range []string{"dm", "group"} {
+		got := missedEnd(t, kind, grp, []callStateBusiness.Person{person(maya, "web")}, []string{jonas}, nil)
+		if len(got.events) != 1 || got.ringAsked[0] != "chat_call:"+grp+":"+session || got.events[0].Within[0] != jonas {
+			t.Fatalf("%s: ring %v, told %+v", kind, got.ringAsked, got.events)
+		}
+		if p := got.events[0].Place; p.ID != grp || (kind == "dm") != (p.Kind == notifyBusiness.PlaceDM) {
+			t.Errorf("%s: place %+v", kind, p)
+		}
+		if len(got.notices) != 1 || got.notices[0].ResourceKind != "conversation" || got.notices[0].ResourceUUID != grp {
+			t.Errorf("%s: notices %+v", kind, got.notices)
+		}
+	}
+}
+
+// V-1443: who missed a call is read against every decline, not the card's
+// few faces: when more people decline a group call than its card has faces
+// for, none of them is told they missed it (the 9th and later were), someone
+// rung who neither came nor declined still is, and the card still names only
+// the first FactsFaces decliners, first declined first. The declines are
+// read once, for both, and only the card's are named.
+func TestAGroupCallsLateDeclinersAreNotToldTheyMissedIt(t *testing.T) {
+	var ring []string
+	var stored []uuid.UUID
+	shown := map[string]userDomain.UserDisplay{}
+	for i := 0; i < FactsFaces+2; i++ {
+		id := uuid.New()
+		stored, ring = append(stored, id), append(ring, id.String())
+		shown[id.String()] = userDomain.UserDisplay{Display: fmt.Sprintf("Decliner %d", i)}
+	}
+	ann, grp := "55555555-5555-4555-8555-555555555555", uuid.NewString()
+	ring = append(ring, ann, maya)
+	old := declineReads
+	t.Cleanup(func() { declineReads = old })
+	declineReads.ids = func(context.Context, uuid.UUID) ([]uuid.UUID, error) { return stored, nil }
+	declineReads.names = func(_ context.Context, ids []string) (map[string]userDomain.UserDisplay, error) {
+		if len(ids) > FactsFaces {
+			t.Errorf("named %d decliners, want the card's %d at most", len(ids), FactsFaces)
+		}
+		out := map[string]userDomain.UserDisplay{}
+		for _, id := range ids {
+			if n, ok := shown[id]; ok {
+				out[id] = n
+			}
+		}
+		return out, nil
+	}
+	got := missedEndBy(t, "group", grp, []callStateBusiness.Person{person(maya, "web")}, ring, readDeclines)
+	if got.declinesAsked != 1 {
+		t.Errorf("the declines were read %d times, want once for the card and the missed call", got.declinesAsked)
+	}
+	var told []string
+	for _, ev := range got.events {
+		told = append(told, ev.Within...)
+	}
+	if len(told) != 1 || told[0] != ann {
+		t.Errorf("%d declined: told %v, want only %s", len(stored), told, ann)
+	}
+	if len(got.facts) != 1 || len(got.facts[0].Declined) != FactsFaces || got.facts[0].Declined[0].UUID != ring[0] || got.facts[0].Declined[FactsFaces-1].UUID != ring[FactsFaces-1] {
+		t.Errorf("the card's declined faces %+v, want the first %d", got.facts, FactsFaces)
+	}
+}
+
+// V-1367: when the call's declines can't be read, nobody hears it was
+// missed: those who declined can't be told from those who never came, and
+// telling a decliner they missed a call is wrong. (The end's post goes
+// without the declines, TestTheCallsEndSaysWhoDeclined.)
+func TestAMissedCallWhoseDeclinesCantBeReadTellsNobody(t *testing.T) {
+	ann := "55555555-5555-4555-8555-555555555555"
+	got := missedEndWith(t, "channel", channel, []callStateBusiness.Person{person(maya, "web")}, []string{jonas, ann, maya}, nil, errors.New("declines unreadable"))
+	if len(got.events) != 0 || len(got.notices) != 0 {
+		t.Errorf("a failed declines read told %+v and wrote notices %+v, want nobody told", got.events, got.notices)
+	}
+	if got.declinesAsked != 1 {
+		t.Errorf("the declines were read %d times, want once for the card and the missed call", got.declinesAsked)
+	}
+}
+
+// A call everyone it rang came to tells nobody; a meeting rings no
+// conversation, so nothing is read; a ring that can't be read tells nobody.
+func TestACallNobodyMissedTellsNobody(t *testing.T) {
+	got := missedEnd(t, "channel", channel, []callStateBusiness.Person{person(maya, "web"), person(jonas, "phone")}, []string{jonas, maya}, nil)
+	if len(got.ringAsked) != 1 || len(got.events) != 0 || len(got.notices) != 0 {
+		t.Errorf("everyone came: ring %v, told %+v, notices %+v", got.ringAsked, got.events, got.notices)
+	}
+	got = missedEnd(t, "meeting", uuid.NewString(), []callStateBusiness.Person{person(maya, "web")}, []string{jonas}, nil)
+	if len(got.ringAsked) != 0 || len(got.events) != 0 {
+		t.Errorf("a meeting: ring %v, told %+v", got.ringAsked, got.events)
+	}
+	ended := started.Add(time.Minute)
+	s := callIn("channel", channel)
+	s.Live, s.EndedAt, s.StartedBy, s.People = false, &ended, maya, []callStateBusiness.Person{person(maya, "web")}
+	fake(t, s)
+	seams.rung = func(context.Context, string) ([]string, error) {
+		return []string{jonas}, errors.New("the store is away")
+	}
+	run(context.Background(), resourceEventBusiness.Event{Kind: resourceEventBusiness.CallEnded, Data: map[string]string{"session": session, "kind": "huddle"}})
+}
+
+// V-1419: a channel call that named nobody rang nobody, so its end tells
+// nobody it was missed: its ring is read once and is empty.
+func TestAChannelCallThatRangNobodyTellsNobodyItWasMissed(t *testing.T) {
+	got := missedEnd(t, "channel", channel, []callStateBusiness.Person{person(maya, "web")}, nil, nil)
+	if len(got.ringAsked) != 1 || len(got.events) != 0 || len(got.notices) != 0 {
+		t.Errorf("an empty ring: ring %v, told %+v, notices %+v", got.ringAsked, got.events, got.notices)
 	}
 }

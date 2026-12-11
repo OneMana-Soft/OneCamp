@@ -39,10 +39,15 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	docAdapter "github.com/akashc777/OneCamp/adapter/Doc"
 	aiBusiness "github.com/akashc777/OneCamp/business/AI"
 	activityBusiness "github.com/akashc777/OneCamp/business/Activity"
+	docBusiness "github.com/akashc777/OneCamp/business/Doc"
 	userBusiness "github.com/akashc777/OneCamp/business/User"
 	webhookBusiness "github.com/akashc777/OneCamp/business/Webhook"
+	workAccess "github.com/akashc777/OneCamp/business/WorkAccess"
+	workRoleBusiness "github.com/akashc777/OneCamp/business/WorkRole"
+	aiController "github.com/akashc777/OneCamp/controllers/AI"
 	activityController "github.com/akashc777/OneCamp/controllers/Activity"
 	cycleController "github.com/akashc777/OneCamp/controllers/Cycle"
 	globalSearchController "github.com/akashc777/OneCamp/controllers/GlobalSearch"
@@ -441,6 +446,10 @@ func TestWA2ARestrictedTaskIsSeenOnlyByItsPeople(t *testing.T) {
 			return body(who, timeEntryController.ProjectTime, project, "?format=csv&tz=UTC&from="+from+"&to="+to, nil)
 		}, false},
 		{"the assistant's search", func(who string) string { return tool(who, "search_workspace", map[string]string{"query": "zephyr"}) }, false},
+		// AI_EMBEDDINGS_INDEX and the memory graph, as the assistant's search box reads them.
+		{"the assistant's memory search", func(who string) string {
+			return body(who, aiController.UnifiedSearch, nil, "", map[string]string{"query": "zephyr"})
+		}, false},
 		{"the assistant's project tasks", func(who string) string {
 			return tool(who, "list_project_tasks", map[string]string{"project_uuid": w.project})
 		}, false},
@@ -492,6 +501,11 @@ func TestWA2ARestrictedTaskIsSeenOnlyByItsPeople(t *testing.T) {
 		return len(heard["rule"]) > 0 && len(heard["todos"]) > 0
 	})
 	eventually(t, "Ben is told he was mentioned on it", func() bool { return words(surfaceNamed("the mentions feed").read("ben")) })
+	// Ben's own search box is read first, as the app reads it before anyone
+	// asks the assistant.
+	eventually(t, "before it is restricted, Ben's own search box shows him the task", func() bool {
+		return words(surfaceNamed("the assistant's memory search").read("ben"))
+	})
 	shownBefore := map[string]bool{}
 	for _, s := range surfaces {
 		shownBefore[s.name] = words(s.read("ben"))
@@ -600,6 +614,50 @@ func TestWA2ARestrictedTaskIsSeenOnlyByItsPeople(t *testing.T) {
 		expect("Ben asks who sees it", code, out, http.StatusNotFound, "")
 	})
 
+	// Ben saw it in his search box before; kept from it now, the same search
+	// right away answers as he may read now.
+	t.Run("a revoked person's next search doesn't return it", func(t *testing.T) {
+		for _, name := range []string{"the assistant's memory search", "the assistant's search"} {
+			out := surfaceNamed(name).read("ben")
+			if leaks := wa2Leaks(out, false, []string{zephyr, letters, memo}, nil); len(leaks) > 0 {
+				t.Errorf("%s still shows ben %v:\n%s", name, leaks, out)
+			}
+		}
+	})
+
+	// A doc open to the workspace is in Ben's search; made private, his next
+	// search, inside the minute, leaves it out.
+	t.Run("a doc made private leaves the next search of those it was open to", func(t *testing.T) {
+		doc := uuid.NewString()
+		w.dg.Mutate(t, []map[string]any{{"uid": "_:doc", "dgraph.type": "Doc", "doc_uuid": doc, "doc_title": "Quokka offsite plan",
+			"doc_private": false, "doc_deleted_at": live, "doc_created_by": ref("gia"), "doc_editing_users": refs("gia")}})
+		indexEmbedding(t, map[string]any{"content_type": "doc", "content_uuid": doc, "doc_uuid": doc, "doc_private": false,
+			"doc_created_by_user_id": w.people["gia"].String(), "doc_editing_users": []string{w.people["gia"].String()},
+			"content_text": "Quokka offsite plan: the agenda for the team day", "author_name": "gia", "created_date": now.Unix()})
+		searchBox := func() string {
+			return body("ben", aiController.UnifiedSearch, nil, "", map[string]string{"query": "quokka offsite"})
+		}
+		if out := searchBox(); !strings.Contains(out, "Quokka") {
+			t.Fatalf("open to the workspace, the doc isn't in Ben's search box:\n%s", out)
+		}
+		private := true
+		if err := docBusiness.UpdateDoc(as("gia"), &docAdapter.InputUpdateDoc{DocId: doc, IsPrivate: &private}); err != nil {
+			t.Fatalf("Gia makes the doc private: %v", err)
+		}
+		eventually(t, "the doc reads as private", func() bool {
+			var got struct {
+				Q []struct {
+					Private bool `json:"doc_private"`
+				} `json:"q"`
+			}
+			raw := w.dg.Query(t, fmt.Sprintf(`{ q(func: eq(doc_uuid, %q)) { doc_private } }`, doc))
+			return json.Unmarshal(raw, &got) == nil && len(got.Q) == 1 && got.Q[0].Private
+		})
+		if out := searchBox(); strings.Contains(out, "Quokka") || strings.Contains(out, doc) {
+			t.Errorf("made private, the doc is still in Ben's next search:\n%s", out)
+		}
+	})
+
 	t.Run("counts leave out what the reader can't see", func(t *testing.T) {
 		ben, ana := countsOf("ben"), countsOf("ana")
 		if ana != anaBefore {
@@ -700,6 +758,26 @@ func TestWA2ARestrictedTaskIsSeenOnlyByItsPeople(t *testing.T) {
 	kept := []string{"ben", "cy", "dee"}
 	secretTasks := []string{zephyr, letters, memo, later.subTask}
 	t.Run("no surface shows it to anyone it is kept from", func(t *testing.T) {
+		// Ben walks the surfaces holding the workspace's own role that adds
+		// everything a role may (jira-14): a custom role lets no one into a
+		// restricted task. He is a member again after the walk.
+		every := make([]string, 0, len(workAccess.Capabilities))
+		for _, c := range workAccess.Capabilities {
+			every = append(every, c.Name)
+		}
+		role, err := workRoleBusiness.Create(ctx, workRoleBusiness.Input{Name: "Everything a role adds", Adds: every}, w.people["wes"])
+		if err != nil {
+			t.Fatalf("the workspace's admin makes a role: %v", err)
+		}
+		benRole := map[string]string{"project_uuid": w.project, "user_uuid": w.people["ben"].String()}
+		if code, out := call("ana", projectController.SetMemberRole, benRole, "", map[string]any{"role": "custom:" + role.ID.String()}); code != http.StatusOK || !strings.Contains(out, `"custom_role_name":"Everything a role adds"`) {
+			t.Fatalf("Ana gives Ben the role: %d %s", code, out)
+		}
+		t.Cleanup(func() {
+			if code, out := call("ana", projectController.SetMemberRole, benRole, "", map[string]any{"role": "member"}); code != http.StatusOK {
+				t.Errorf("Ben a member again: %d %s", code, out)
+			}
+		})
 		for _, s := range surfaces {
 			for _, who := range kept {
 				out := s.read(who)
@@ -733,6 +811,14 @@ func TestWA2ARestrictedTaskIsSeenOnlyByItsPeople(t *testing.T) {
 			if out := surfaceNamed(name).read(who); !words(out) {
 				t.Errorf("%s doesn't show %s the task:\n%s", name, who, out)
 			}
+		}
+		// Asked first, the assistant's search leaves Hal's own search box
+		// what it gives him.
+		if out := surfaceNamed("the assistant's search").read("hal"); !words(out) {
+			t.Errorf("the assistant's search doesn't show hal the task:\n%s", out)
+		}
+		if out := surfaceNamed("the assistant's memory search").read("hal"); !words(out) {
+			t.Errorf("after the assistant's search, the assistant's memory search doesn't show hal the task:\n%s", out)
 		}
 		if out := surfaceNamed("the time export").read("ana"); !strings.Contains(out, "Zephyr spreadsheet checks") {
 			t.Errorf("the time export leaves Ana's own project's notes out:\n%s", out)
@@ -823,6 +909,39 @@ func TestWA2ARestrictedTaskIsSeenOnlyByItsPeople(t *testing.T) {
 		}
 		if told == 0 {
 			t.Error("none of its people was told live of what happened on it")
+		}
+	})
+
+	// Hal finds it as its assignee. Given to Ana, who runs the project, his
+	// next search, inside the minute, answers as he may read now. Last but
+	// one: the checks above need him as its assignee, and it can't be given
+	// back to someone it is kept from.
+	t.Run("a person no longer its assignee doesn't find it in their next search", func(t *testing.T) {
+		searchBox := surfaceNamed("the assistant's memory search")
+		if out := searchBox.read("hal"); !words(out) {
+			t.Fatalf("as its assignee, Hal's search box doesn't show him the task:\n%s", out)
+		}
+		code, out := call("ana", taskController.UpdateTaskAssignee, nil, "", map[string]string{
+			"task_uuid": zephyr, "task_project_uuid": w.project, "task_assignee_uuid": w.people["ana"].String()})
+		if code/100 != 2 {
+			t.Fatalf("Ana takes the task over: %d %s", code, out)
+		}
+		// The task has one assignee (task_assignee is a single uid): its
+		// search runs once the graph reads Ana.
+		eventually(t, "the task's assignee reads as Ana", func() bool {
+			var got struct {
+				Q []struct {
+					Assignee struct {
+						UUID string `json:"user_uuid"`
+					} `json:"task_assignee"`
+				} `json:"q"`
+			}
+			raw := w.dg.Query(t, fmt.Sprintf(`{ q(func: eq(task_uuid, %q)) { task_assignee { user_uuid } } }`, zephyr))
+			return json.Unmarshal(raw, &got) == nil && len(got.Q) == 1 && got.Q[0].Assignee.UUID == w.people["ana"].String()
+		})
+		out = searchBox.read("hal")
+		if leaks := wa2Leaks(out, false, []string{zephyr, letters, memo}, nil); len(leaks) > 0 {
+			t.Errorf("given to Ana, Hal's next search still shows him %v:\n%s", leaks, out)
 		}
 	})
 

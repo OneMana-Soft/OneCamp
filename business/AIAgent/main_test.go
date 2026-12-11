@@ -32,6 +32,6 @@ func TestMain(m *testing.M) {
 	// Remote-agent tests answer from httptest servers on loopback, which only
 	// an agent an admin added may reach: these tests' agents are an admin's
 	// unless a test says otherwise.
-	creatorIsAdmin = func(context.Context, *uuid.UUID) bool { return true }
+	creatorIsAdmin = func(context.Context, *uuid.UUID) (bool, error) { return true, nil }
 	os.Exit(integration.Main(m))
 }

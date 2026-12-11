@@ -159,3 +159,77 @@ func TestAuditRowsFromManyCallersAtOnceMakeOneChain(t *testing.T) {
 	}
 	verifyChain(t, ctx, writers*each)
 }
+
+// Rows recorded together (RecordAllForPrincipal, a bulk change refused in
+// several projects) are handed over together: they join the chain one after
+// another in the order given, with no row of a caller recording all the while
+// between them, more than one commit's batch included; each is written when
+// it returns, and the chain verifies. A row with no actor kind refuses them
+// all, before any is handed over.
+func TestAuditRowsRecordedTogetherStayTogether(t *testing.T) {
+	ctx := auditEnv(t)
+	const n = 30 // more than chainBatchMax (25)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			r := httptest.NewRequest(http.MethodPost, "/admin/settings", nil)
+			auditBusiness.Record(r, "settings.order_probe", auditBusiness.CategorySettings, "between",
+				map[string]interface{}{"writer": 1, "i": i})
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	time.Sleep(20 * time.Millisecond)
+	rows := make([]auditBusiness.PrincipalRow, n)
+	for i := range rows {
+		rows[i] = auditBusiness.PrincipalRow{ActorKind: auditBusiness.ActorAgent, Action: "agent.order_probe",
+			Category: auditBusiness.CategoryAgent, Summary: "together", Metadata: map[string]interface{}{"writer": 2, "i": i}}
+	}
+	err := auditBusiness.RecordAllForPrincipal(ctx, rows)
+	written := 0
+	if err == nil {
+		for _, r := range probeRows(t, ctx) {
+			if r.writer == 2 {
+				written++
+			}
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+	if err != nil || written != n {
+		t.Fatalf("%d of %d rows written when it returned (%v)", written, n, err)
+	}
+	integration.Settle(t)
+	got := probeRows(t, ctx)
+	first := -1
+	for k, r := range got {
+		if r.writer == 2 && first < 0 {
+			first = k
+		}
+	}
+	if first < 1 || first+n >= len(got) {
+		t.Fatalf("the other caller's rows didn't surround them: first at %d of %d", first, len(got))
+	}
+	for k := 0; k < n; k++ {
+		if r := got[first+k]; r.writer != 2 || r.i != k {
+			t.Fatalf("chain row %d is writer %d's %d, want the together rows' %d: something came between them", first+k, r.writer, r.i, k)
+		}
+	}
+	verifyChain(t, ctx, len(got))
+	bad := []auditBusiness.PrincipalRow{rows[0], {Action: "agent.order_probe", Category: auditBusiness.CategoryAgent}}
+	if err := auditBusiness.RecordAllForPrincipal(ctx, bad); err == nil {
+		t.Error("a row with no actor kind was taken")
+	}
+	integration.Settle(t)
+	if after := probeRows(t, ctx); len(after) != len(got) {
+		t.Errorf("%d rows written by a refused hand-over", len(after)-len(got))
+	}
+}

@@ -120,7 +120,7 @@ func createSchema() (err error) {
 		comment_chat_grouping_id: string .
 		comment_chat: uid .
 		comment_replies: [uid] .
-		comment_created_at: dateTime .
+		comment_created_at: dateTime @index(hour) .
 		comment_updated_at: dateTime .
 		comment_deleted_at: dateTime .
 		comment_doc: uid .
@@ -144,9 +144,14 @@ func createSchema() (err error) {
 		ch_private: bool .
 		ch_post_policy: string .
 		ch_recording: [uid] .
+		# Kept out of the idle-channel archive whatever the workspace's rule
+		# (business/Channel idleArchive.go); indexed for Admin's list of them.
+		ch_idle_exempt: bool @index(bool) .
 		# A channel's topic: one short line any member sets, shown in its header
 		# (chat B2, D-S11). Its description stays ch_about.
 		ch_topic: string .
+		# A channel's tabs (chat B16): its ConversationTab nodes, in tab_rank order.
+		ch_tabs: [uid] .
 
 		status_user_emoji_id: string .
 		status_user_emoji_desc: string .
@@ -207,6 +212,26 @@ func createSchema() (err error) {
 		# a page at a time, by it (DG4; models/dgraph dmLastChat.go).
 		dm_last_chat_at: dateTime @index(hour) .
 		dm_recording: [uid] .
+		# A group's tabs (chat B16), as ch_tabs is a channel's.
+		dm_tabs: [uid] .
+
+		# A conversation's tab (chat B16, business/ConversationTab): an item
+		# pinned beside its messages and shown live. tab_node is the edge to the
+		# item's own node (a Doc, Board or Project); a table is Postgres-owned,
+		# so its tab names it by tab_target (its uuid); a link has only tab_url.
+		# tab_label is the tab's own name (a rename, or a link's name). Removing
+		# stamps tab_removed_at and _by and keeps the node (every delete is soft).
+		tab_uuid: string @index(exact) @upsert .
+		tab_kind: string .
+		tab_node: uid .
+		tab_target: string .
+		tab_url: string .
+		tab_label: string .
+		tab_rank: int .
+		tab_added_by: uid .
+		tab_added_at: dateTime .
+		tab_removed_at: dateTime .
+		tab_removed_by: uid .
 
 		chat_from: uid .
 		chat_to: uid .
@@ -287,9 +312,11 @@ func createSchema() (err error) {
 		mention_post_uuid: string @index(exact) . 
 		mention_task_uuid: string @index(exact) . 
 		mention_comment_uuid: string @index(exact) . 
+		mention_doc_uuid: string @index(exact) @upsert .
 		mention_post: uid .
 		mention_chat: uid .
 		mention_comment: uid .
+		mention_doc: uid .
 		mention_created_at:  dateTime .
 		mention_updated_at:  dateTime .
 
@@ -429,7 +456,7 @@ func createSchema() (err error) {
 		task_attachments: [uid] .
 		task_activities: [uid] .
 		task_mentions: [uid] .
-		task_created_by: uid .
+		task_created_by: uid @reverse .
 		task_created_at: dateTime .
 		task_updated_at: dateTime .
 		task_status_since: dateTime .
@@ -453,6 +480,48 @@ func createSchema() (err error) {
 		tasklink_created_at: dateTime .
 		tasklink_deleted_at: dateTime .
 		tasklink_deleted_by: uid .
+		# Customer requests (linear-25): a customer asked for a task, in their own
+		# words. One node per customer, task and source, named by custreq_key
+		# ("<customer row>:<task>:<source kind>:<source id>"), so adding the same
+		# quote again changes nothing; the customer is a row of the workspace's
+		# Customers table (Postgres, business/DataTable), named by its uuid. The
+		# task's ~custreq_task reads its requests. Removing one stamps
+		# custreq_deleted_at and _by; adding it again revives the node. A live
+		# request's custreq_deleted_at is the zero time.
+		# business/Customer, domain/Customer/requestDomain.go
+		custreq_uuid: string @index(exact) .
+		custreq_key: string @index(exact) @upsert .
+		custreq_customer: string @index(exact) .
+		custreq_quote: string .
+		custreq_source_kind: string .
+		custreq_source_id: string .
+		custreq_source_link: string .
+		custreq_task: uid @reverse .
+		custreq_created_by: uid .
+		custreq_created_at: dateTime .
+		custreq_deleted_at: dateTime .
+		custreq_deleted_by: uid .
+		# A person's own sidebar sections (slack-02 B1): custom ones they name,
+		# rule ones (chat_section_rule unread, external, agents) they turn on,
+		# and Starred's place among them (rule starred; its rows stay the
+		# stars). Only the owner reads or changes one. A conversation is in at
+		# most one of the owner's sections (chat_section_channels, _dms);
+		# deleting a section stamps chat_section_deleted_at and its
+		# conversations fall back to Channels and Direct messages. Positions
+		# are business/Tree/position keys. business/ChatSection,
+		# domain/ChatSection.
+		chat_section_uuid: string @index(exact) @upsert .
+		chat_section_name: string .
+		chat_section_owner: uid @reverse .
+		chat_section_position: string .
+		chat_section_rule: string .
+		chat_section_only_here: bool .
+		chat_section_collapsed: bool .
+		chat_section_channels: [uid] .
+		chat_section_dms: [uid] .
+		chat_section_created_at: dateTime .
+		chat_section_updated_at: dateTime .
+		chat_section_deleted_at: dateTime .
 		# How long the task should take, in minutes; unset or 0, no estimate.
 		# The workload counts it in hours. business/Task/taskEstimate.go
 		task_estimate_minutes: int .
@@ -517,10 +586,12 @@ func createSchema() (err error) {
 		# other: two links made at the same moment can't close a loop together.
 		project_dependencies_at: dateTime .
 
-		# Generic entity links: a task or project can link docs and boards.
-		# @reverse lets a doc/board surface the tasks/projects that link it.
+		# Generic entity links: a task or project can link docs and boards, and
+		# an event (its CalEvent node) docs, boards and tasks (store audit D3).
+		# @reverse lets a doc/board/task surface what links it.
 		linked_docs: [uid] @reverse .
 		linked_boards: [uid] @reverse .
+		linked_tasks: [uid] @reverse .
 
 		type Transcript {
 			transcript_from: User
@@ -678,8 +749,24 @@ func createSchema() (err error) {
 			ch_created_by: User
 			ch_private
 			ch_post_policy
+			ch_idle_exempt
 			ch_recording: [Recording]
 			ch_topic
+			ch_tabs: [ConversationTab]
+		}
+
+		type ConversationTab {
+			tab_uuid
+			tab_kind
+			tab_node
+			tab_target
+			tab_url
+			tab_label
+			tab_rank
+			tab_added_by: User
+			tab_added_at
+			tab_removed_at
+			tab_removed_by: User
 		}
 		
 		type Post {
@@ -782,6 +869,7 @@ func createSchema() (err error) {
 			dm_last_chat_at
 			dm_participants: [User]
 			dm_recording: [Recording]
+			dm_tabs: [ConversationTab]
 		}
 
 		type Reaction {
@@ -798,9 +886,11 @@ func createSchema() (err error) {
 			mention_post_uuid
 			mention_task_uuid
 			mention_comment_uuid
+			mention_doc_uuid
 			mention_post: Post
 			mention_chat: Chat
 			mention_comment: Comment
+			mention_doc: Doc
 			mention_created_at
 			mention_updated_at
 		}
@@ -877,6 +967,36 @@ func createSchema() (err error) {
 			tasklink_deleted_by: User
 		}
 
+		type CustomerRequest {
+			custreq_uuid
+			custreq_key
+			custreq_customer
+			custreq_quote
+			custreq_source_kind
+			custreq_source_id
+			custreq_source_link
+			custreq_task: Task
+			custreq_created_by: User
+			custreq_created_at
+			custreq_deleted_at
+			custreq_deleted_by: User
+		}
+
+		type ChatSection {
+			chat_section_uuid
+			chat_section_name
+			chat_section_owner: User
+			chat_section_position
+			chat_section_rule
+			chat_section_only_here
+			chat_section_collapsed
+			chat_section_channels: [Channel]
+			chat_section_dms: [Dm]
+			chat_section_created_at
+			chat_section_updated_at
+			chat_section_deleted_at
+		}
+
 		type Event {
 			event_uuid
 			event_title
@@ -901,6 +1021,9 @@ func createSchema() (err error) {
 			cal_event_with
 			cal_event_on
 			refers_to
+			linked_docs
+			linked_boards
+			linked_tasks
 		}
 
 		type Project {

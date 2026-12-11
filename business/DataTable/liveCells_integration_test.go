@@ -14,6 +14,7 @@ package business_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -35,6 +36,16 @@ import (
 // the rows' cells, and a refusal's words.
 func cellsOverHTTP(t *testing.T, table, who uuid.UUID, query string) (int, []map[string]any, string) {
 	t.Helper()
+	code, rows, msg, err := readCellsOverHTTP(table, who, query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code, rows, msg
+}
+
+// readCellsOverHTTP is cellsOverHTTP for a goroutine of a test (the load's
+// viewers): a row whose values aren't JSON is its error.
+func readCellsOverHTTP(table, who uuid.UUID, query string) (int, []map[string]any, string, error) {
 	req := httptest.NewRequest(http.MethodGet, "/tables/"+table.String()+"/rows?"+query, nil)
 	route := chi.NewRouteContext()
 	route.URLParams.Add("id", table.String())
@@ -54,12 +65,12 @@ func cellsOverHTTP(t *testing.T, table, who uuid.UUID, query string) (int, []map
 	for _, r := range out.Data {
 		cells := map[string]any{}
 		if err := json.Unmarshal([]byte(r.Values), &cells); err != nil {
-			t.Fatalf("row %s values %q: %v", r.ID, r.Values, err)
+			return rec.Code, nil, out.Msg, fmt.Errorf("row %s values %q: %v", r.ID, r.Values, err)
 		}
 		cells["#id"] = r.ID
 		rows = append(rows, cells)
 	}
-	return rec.Code, rows, out.Msg
+	return rec.Code, rows, out.Msg, nil
 }
 
 func TestALiveViewReadsOnlyTheCellsThatChanged(t *testing.T) {
@@ -115,8 +126,13 @@ func TestALiveViewReadsOnlyTheCellsThatChanged(t *testing.T) {
 		t.Fatalf("the edit's live messages: %v", said)
 	}
 	named, _ := said[0]["fields"].([]string)
-	if len(named) != 2 || !slices.Contains(named, amount.Id.String()) || !slices.Contains(named, note.Id.String()) || len(said[0]) != 3 {
+	if len(named) != 2 || !slices.Contains(named, amount.Id.String()) || !slices.Contains(named, note.Id.String()) || len(said[0]) != 4 {
 		t.Fatalf("the edit's message names %v, want Amount and Note's ids alone", said[0])
+	}
+	// And the change set the edit stored, by id (notion-db-16): the writer's
+	// own page, which put the edit's answer, reads nothing back.
+	if cs, _ := said[0]["change_set"].(string); uuid.Validate(cs) != nil {
+		t.Fatalf("the edit's message names no change set: %v", said[0])
 	}
 
 	// The message named Amount and Note: those cells come, Note cleared as

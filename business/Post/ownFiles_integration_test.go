@@ -10,7 +10,6 @@ import (
 
 	adapter "github.com/akashc777/OneCamp/adapter/Post"
 	"github.com/akashc777/OneCamp/initializers/dgraphInit"
-	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/akashc777/OneCamp/tests/integration"
@@ -24,10 +23,7 @@ import (
 // stored key.
 func TestAThreadReplyKeepsOnlyItsWritersOwnUploads(t *testing.T) {
 	ctx := context.Background()
-	env := integration.SetupEnv(t)
-	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
-		t.Fatal(err)
-	}
+	env := integration.ConnectServerPostgres(t)
 	integration.SetupRedis(t)
 	integration.StubMqttClient(t)
 	integration.SetupOpenSearch(t)

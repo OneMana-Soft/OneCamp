@@ -6,9 +6,9 @@ package integration_test
 // An installed app is held to the places it was added to on every /v1 route
 // (business/App; A10), against real Postgres, Dgraph, Redis and OpenSearch,
 // through the real router. Added to #deploys, its token posts there. It can't
-// post in #deploys-payroll or find it in a search, though its own user is in
-// both channels, and it can't message a person or read a person's unread
-// counts. A failed read of the app is business/PublicAPI's unit test's.
+// post in #deploys-payroll or find it in a search, nor learn from a search's
+// counts that it is there, though its own user is in both channels, and it
+// can't message a person or read a person's unread counts. A failed read of the app is business/PublicAPI's unit test's.
 //
 // Run: go test -tags=integration ./tests/integration/ -run 'TestAnAppIsHeldToItsPlaces|TestAnAppsTokenCantUseMCP' -v
 
@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -28,13 +29,16 @@ import (
 
 	channelAdapter "github.com/akashc777/OneCamp/adapter/Channel"
 	commandAdapter "github.com/akashc777/OneCamp/adapter/Command"
+	accessBusiness "github.com/akashc777/OneCamp/business/Access"
 	appBusiness "github.com/akashc777/OneCamp/business/App"
 	channelBusiness "github.com/akashc777/OneCamp/business/Channel"
 	commandBusiness "github.com/akashc777/OneCamp/business/Command"
+	globalSearchBusiness "github.com/akashc777/OneCamp/business/GlobalSearch"
 	userBusiness "github.com/akashc777/OneCamp/business/User"
 	userDomain "github.com/akashc777/OneCamp/domain/User"
 	"github.com/akashc777/OneCamp/initializers/opensearchInit"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
+	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/akashc777/OneCamp/router"
 	"github.com/akashc777/OneCamp/tests/integration"
@@ -51,6 +55,8 @@ type appInOneChannel struct {
 	deploys, payroll string
 	website, billing string
 	token            string
+	// bot is the app's own user, whom its token acts as.
+	bot accessBusiness.Subject
 }
 
 func seedAppInOneChannel(t *testing.T) *appInOneChannel {
@@ -132,6 +138,7 @@ func seedAppInOneChannel(t *testing.T) *appInOneChannel {
 	if err := json.Unmarshal(raw, &got); err != nil || len(got.U) != 1 || len(got.C) != 2 {
 		t.Fatalf("the app's user and the channels in the graph: %v %s", err, raw)
 	}
+	fx.bot = accessBusiness.Subject{UserUID: got.U[0].UID, UserUUID: identity.BotUserID.String()}
 	edges := []map[string]any{{"uid": got.U[0].UID, "user_channels": []map[string]any{{"uid": got.C[0].UID}, {"uid": got.C[1].UID}},
 		"user_projects": []map[string]any{
 			{"uid": "_:website", "dgraph.type": "Project", "project_uuid": fx.website, "project_name": "Website"},
@@ -241,6 +248,42 @@ func TestAnAppIsHeldToItsPlaces(t *testing.T) {
 	}
 	if found != fx.deploys {
 		t.Errorf("a search for \"deploys\" found channels [%s], want #deploys alone (%s)", found, fx.deploys)
+	}
+
+	// And it is counted by what it found: its user's own search counts both
+	// channels, the app's answer counts #deploys alone, every kind's count is
+	// its own hits', the total is its page, and nothing says the user's
+	// search goes on.
+	ownChannels := 0
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
+		own, err := globalSearchBusiness.GetUnifiedGlobalSearch(context.Background(), fx.bot, "",
+			[]*dgraphStruct.DgraphChannel{{Uuid: fx.deploys}, {Uuid: fx.payroll}}, nil, nil, "deploys")
+		if err != nil {
+			t.Fatalf("the app's user's own search: %v", err)
+		}
+		if ownChannels = own.Totals[globalSearchBusiness.KindChannel]; ownChannels >= 2 {
+			break
+		}
+	}
+	if ownChannels < 2 {
+		t.Fatalf("the app's user's own search for \"deploys\" counts %d channels, want both: the probe would prove nothing", ownChannels)
+	}
+	_, out = fx.call("GET", "/v1/search?q=deploys", nil)
+	data, _ = out["data"].(map[string]any)
+	raw, _ = data["structured_json"].(string)
+	var counted globalSearchBusiness.GlobalSearchPagination
+	if err := json.Unmarshal([]byte(raw), &counted); err != nil {
+		t.Fatalf("the app's search page: %v %s", err, raw)
+	}
+	byKind := globalSearchBusiness.CountedPage(counted.Page).Totals
+	sum := 0
+	for _, n := range counted.Totals {
+		sum += n
+	}
+	if counted.Totals[globalSearchBusiness.KindChannel] != 1 || !reflect.DeepEqual(counted.Totals, byKind) ||
+		counted.Total != len(counted.Page) || sum != len(counted.Page) || counted.HasMore || counted.Next != "" {
+		t.Errorf("the app's search for \"deploys\" is counted totals %v, total %d, more %v, next %q over %d hits (%v by its hits); want #deploys alone counted, total = its hits, no more",
+			counted.Totals, counted.Total, counted.HasMore, counted.Next, len(counted.Page), byKind)
 	}
 
 	// No place it is added to is a person, and unread counts are a person's.

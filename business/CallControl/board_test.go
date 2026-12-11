@@ -260,3 +260,49 @@ func TestANewBoardIsTheCallsConversations(t *testing.T) {
 		t.Fatalf("a conversation that couldn't be read: %v, %d boards", err, len(boards))
 	}
 }
+
+// A recording is an export of the call (CR 4990): the board on the stage is
+// marked in the room's metadata when a recording leaves it out, read afresh
+// for each write, so the recording draws the people for it. The board the
+// stage holds is never changed: the mark is the metadata's alone.
+func TestTheStagesBoardIsMarkedWhenARecordingLeavesItOut(t *testing.T) {
+	old := keptFromRecordings
+	t.Cleanup(func() { keptFromRecordings = old })
+	board := &callStateBusiness.Board{UUID: uuid.NewString(), By: "0x1", Draw: callStateBusiness.DrawEveryone, Guests: true, Slide: "f1"}
+	var asked []string
+	for _, kept := range []bool{true, false} {
+		keptFromRecordings = func(_ context.Context, b string) bool {
+			asked = append(asked, b)
+			return kept
+		}
+		shown := stageBoard(context.Background(), board)
+		want := *board
+		want.KeptFromRecordings = kept
+		if *shown != want {
+			t.Errorf("kept %v: the metadata carries %+v, want %+v", kept, *shown, want)
+		}
+	}
+	if board.KeptFromRecordings || len(asked) != 2 || asked[0] != board.UUID || asked[1] != board.UUID {
+		t.Errorf("the stage's board marked %v, labels asked of %v: want it unchanged, its own label asked on each write", board.KeptFromRecordings, asked)
+	}
+}
+
+// A call's room made again after its breakouts carries the board on its stage
+// as tellBoard writes it: marked when a recording leaves it out.
+func TestARoomMadeAgainCarriesItsBoardMarkedAsTheStageDoes(t *testing.T) {
+	old := keptFromRecordings
+	t.Cleanup(func() { keptFromRecordings = old })
+	keptFromRecordings = func(context.Context, string) bool { return true }
+	board := &callStateBusiness.Board{UUID: uuid.NewString(), By: "0x1", Draw: callStateBusiness.DrawEveryone}
+	meta := settingsMeta(context.Background(), &callStateBusiness.Session{Spotlight: "0x2", Board: board})
+	shown, ok := meta[metaBoard].(*callStateBusiness.Board)
+	if !ok || shown.UUID != board.UUID || !shown.KeptFromRecordings {
+		t.Errorf("the room made again carries board %+v, want the stage's board marked kept from recordings", meta[metaBoard])
+	}
+	if _, ok := meta[metaSpotlight]; !ok || board.KeptFromRecordings {
+		t.Errorf("the room's other settings %v, the stage's board marked %v: want the spotlight kept, the stage's board unchanged", meta, board.KeptFromRecordings)
+	}
+	if meta := settingsMeta(context.Background(), &callStateBusiness.Session{}); len(meta) != 0 {
+		t.Errorf("a call with nothing set writes %v, want nothing", meta)
+	}
+}

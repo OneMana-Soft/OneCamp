@@ -15,8 +15,8 @@ import (
 // own activity topic (read.moved, kind "inbox"), so every tab and device they
 // have open reads its badge again (C6). Nobody else's topic hears of it.
 func TestOpeningTheInboxTellsTheirOwnTabsAndDevices(t *testing.T) {
-	savedSeen, savedUnread, savedPublish := markInboxSeen, inboxUnread, publish
-	t.Cleanup(func() { markInboxSeen, inboxUnread, publish = savedSeen, savedUnread, savedPublish })
+	savedSeen, savedUnread, savedTell := markInboxSeen, inboxUnread, tellInbox
+	t.Cleanup(func() { markInboxSeen, inboxUnread, tellInbox = savedSeen, savedUnread, savedTell })
 
 	me := uuid.New()
 	who := &userModels.UserInfo{}
@@ -29,9 +29,9 @@ func TestOpeningTheInboxTellsTheirOwnTabsAndDevices(t *testing.T) {
 		ev    MovedEvent
 	}
 	var events []told
-	publish = func(user string, typ int8, data interface{}) {
-		ev, _ := data.(MovedEvent)
-		events = append(events, told{user, typ, ev})
+	// The Inbox's one teller (business/Activity TellInboxMoved: read.moved, kind inbox, on that person's topic alone).
+	tellInbox = func(user, seen string, unread int) {
+		events = append(events, told{user, mqttStruct.MESSAGE_READ_MOVED, MovedEvent{Kind: KindInbox, Unread: unread, Seen: seen}})
 	}
 	var wrote []uuid.UUID
 	var failWrite, failCount bool

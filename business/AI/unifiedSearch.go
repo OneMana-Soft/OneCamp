@@ -23,8 +23,6 @@ package business
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -34,8 +32,6 @@ import (
 	labelBusiness "github.com/akashc777/OneCamp/business/Label"
 	"github.com/akashc777/OneCamp/helpers"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
-	"github.com/akashc777/OneCamp/models/redis/registry"
-	redisStore "github.com/akashc777/OneCamp/models/redis/store"
 	ai "github.com/akashc777/OneCamp/services/AI"
 	"github.com/google/uuid"
 )
@@ -191,23 +187,15 @@ func unifiedSearch(ctx context.Context, userInfo *userModels.UserInfo, query str
 	}
 	resp.Query = query
 
-	// Short-window cache: a debounced search box would otherwise hit the live
-	// Gmail/GitHub APIs on every keystroke. Keyed per (user, normalized query),
-	// and per asker when an agent searches for someone other than its sponsor:
-	// the same question asked of the same agent by two people has two answers,
-	// and keyed by the sponsor alone the first answer would serve both.
-	cacheUser := userInfo.UserDgraphInfo.Uuid
-	requester, _, forOther := ai.RunRequester(ctx)
-	if forOther {
-		cacheUser += ":for:" + requester
-	}
-	cacheArgs := unifiedSearchCacheArgs(cacheUser, query)
-	var cached UnifiedSearchResponse
-	if found, _ := redisStore.GetJSON(ctx, registry.AIUnifiedSearch, cacheArgs, &cached); found {
-		return &cached, nil
-	}
-
-	searchers := buildUnifiedSearchers(userInfo, query)
+	// Every search runs under the reader's own access as it is now: who may
+	// read a hit (a restricted task's people, a doc's or a board's sharing) is
+	// decided per hit by the searchers, so an answer is never kept for a later
+	// search. An agent searching for someone other than its sponsor searches
+	// the two people's shared reach, without the sponsor's personal sources.
+	channels, projects := getAccessibleResourceUUIDs(userInfo)
+	grpIDs := accessibleGroupingIDs(userInfo)
+	_, _, forOther := ai.RunRequester(ctx)
+	searchers := buildUnifiedSearchers(userInfo, query, channels, projects, grpIDs)
 	if forOther {
 		searchers = withoutPersonalSources(searchers)
 	}
@@ -276,9 +264,6 @@ func unifiedSearch(ctx context.Context, userInfo *userModels.UserInfo, query str
 	if hits := connectedHits(ctx, userInfo, workspace); len(hits) > 0 {
 		resp.Groups = append(resp.Groups, UnifiedSearchGroup{Source: UnifiedSourceConnected, Label: "Connected", Connected: true, Hits: hits})
 	}
-
-	// Cache the assembled response (best-effort; nil Redis is a no-op).
-	_ = redisStore.SetJSON(ctx, registry.AIUnifiedSearch, cacheArgs, resp)
 	return resp, nil
 }
 
@@ -304,22 +289,11 @@ func withoutPersonalSources(searchers []unifiedSearcher) []unifiedSearcher {
 	return out
 }
 
-// unifiedSearchCacheArgs builds a deterministic cache key for a (user, query)
-// pair: the user UUID plus a sha256 of the normalized query (so distinct
-// queries never collide and the key stays bounded). Pure.
-func unifiedSearchCacheArgs(userUUID, query string) []string {
-	norm := strings.ToLower(strings.TrimSpace(query))
-	sum := sha256.Sum256([]byte(norm))
-	return []string{userUUID, hex.EncodeToString(sum[:])}
-}
-
 // buildUnifiedSearchers assembles the source list. Workspace is always present;
 // connector sources self-report connected=false (with a connect nudge) when the
 // caller hasn't linked them.
-func buildUnifiedSearchers(userInfo *userModels.UserInfo, query string) []unifiedSearcher {
+func buildUnifiedSearchers(userInfo *userModels.UserInfo, query string, channels, projects, grpIDs []string) []unifiedSearcher {
 	userUUID := userInfo.UserDgraphInfo.Uuid
-	channels, projects := getAccessibleResourceUUIDs(userInfo)
-	grpIDs := accessibleGroupingIDs(userInfo)
 
 	uid, uidErr := uuid.Parse(userUUID)
 

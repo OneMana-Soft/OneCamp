@@ -321,6 +321,19 @@ var UserDgraphProfile = withArity(Spec{
 	Description: "JSON-encoded Dgraph user profile. Invalidated on profile update.",
 }, 1) // (userUUID)
 
+// UserPresence is the set of a person's connected devices: its members are
+// their MQTT client ids, added on a connect and removed on a disconnect
+// (domain/User presence.go), so its size is how many devices they have
+// online, whichever server saw each event. Every connect refreshes the TTL;
+// a set no connect touched for a week (its disconnects lost) expires.
+var UserPresence = withArity(Spec{
+	Namespace:   "presence:devices",
+	TTL:         7 * 24 * time.Hour,
+	Datatype:    DatatypeSet,
+	Category:    CategoryUser,
+	Description: "Set of a user's connected MQTT client ids; its size is their devices online.",
+}, 1) // (userUUID)
+
 // TaskReadGeneration is the generation of what decides which tasks a reader
 // may see (models/taskread): the rows of task_restrictions,
 // task_restriction_grants and triage_items. Every write to them bumps it
@@ -512,18 +525,6 @@ var AIWebSearch = withArity(Spec{
 	Description: "JSON web-search results per (provider, query hash). Short TTL.",
 }, 2) // (provider, queryHash)
 
-// AIUnifiedSearch caches a user's unified-search response per (userUUID,
-// query-hash) for a short window. Unified search fans out to live external
-// APIs (Gmail/GitHub) on every call, so a debounced search box would otherwise
-// hit those APIs on each keystroke; a short TTL shields the providers and keeps
-// repeat/refined searches snappy while staying fresh enough.
-var AIUnifiedSearch = withArity(Spec{
-	Namespace:   "ai:unifiedsearch",
-	TTL:         60 * time.Second,
-	Datatype:    DatatypeString,
-	Category:    CategoryAI,
-	Description: "JSON unified-search response per (user, query hash). Short TTL.",
-}, 2) // (userUUID, queryHash)
 // AIRecapLock posts exactly one recap per finished call, even when the
 // room_finished webhook is delivered twice.
 //
@@ -875,15 +876,17 @@ var ApiRowWrites = withArity(Spec{
 }, 1) // (tokenID)
 
 // ApiIdempotency is a write's answer kept under the Idempotency-Key it was
-// sent with (platform P-API, §3.2): the same key again with the same body is
-// answered from here, never run twice; with another body it is refused.
+// sent with (platform P-API, §3.2), for one record (the route and the
+// request's path): the same key again on that record with the same body and
+// If-Match is answered from here, never run twice; with another body or
+// If-Match it is refused.
 var ApiIdempotency = withArity(Spec{
 	Namespace:   "apiroute:idem",
 	TTL:         24 * time.Hour,
 	Datatype:    DatatypeString,
 	Category:    CategoryRateLimit,
-	Description: "A write's answer under its Idempotency-Key (the public API's writes, a doc import), replayed for a retry with the same body.",
-}, 3) // (caller: an API token's id or member:<uuid>, route, key)
+	Description: "A write's answer under its Idempotency-Key for one record (the public API's writes, a doc import, a task create), replayed for a retry with the same body.",
+}, 3) // (caller: an API token's id or member:<uuid>, route and the request's path, key)
 
 // ApiBatchItems is a batch's record under its key (helpers/idempotency
 // Items): the items a public-API fields or views batch has done and their
@@ -1288,6 +1291,21 @@ var TableRowList = withArity(Spec{
 	Description: "A view's row order listed once (tables T5d): row ids of 16 bytes each, read in slices by the view's later windows. Stale once its table's TableRowsToken changes.",
 }, 2) // (view hash, list hash)
 
+// TableRowLadder is a view's rungs for jumps (airtable-16, business/RowQuery
+// ladder.go): the id of every 500th row of an order an index walks, 16 bytes
+// an id, so a jump far down walks from the rung before its place rather than
+// from the top. Keyed as TableRowList is, by its view and then a hash of
+// what it was made under (TableRowsToken, the fields, the reader's day): a
+// write to the table's rows makes it stale, and a stale ladder is never
+// read.
+var TableRowLadder = withArity(Spec{
+	Namespace:   "table:rowladder",
+	TTL:         10 * time.Minute,
+	Datatype:    DatatypeString,
+	Category:    CategoryCollab,
+	Description: "A view's rungs for jumps (airtable-16): the ids of every 500th row of its order, 16 bytes each. Stale once its table's TableRowsToken changes.",
+}, 2) // (view hash, made-under hash)
+
 // TableRowsToken changes each time a write to a table's rows commits (the
 // row ledger's observer), and each time the table's readers are told to look
 // again because a linked table changed its links (business/RowQuery
@@ -1334,7 +1352,8 @@ var SweepClaim = withArity(Spec{
 }, 2) // (job, slot or "wake-" and the wake's id)
 
 // SendOnce is a message send, by the person, the conversation ("ch:", "dm:" or
-// "grp:" and its id) and the id their app gave it (business/Send.Once): a
+// "grp:" and its id; for a forward, "fwd:" and the message it carries) and the
+// id their app gave it (business/Send.Once): a
 // send under way holds it for a minute (SET NX), then its answer is kept for
 // a day, so a send tried again gets the first one's answer.
 var SendOnce = withArity(Spec{
@@ -1432,6 +1451,34 @@ var UnfurlCard = withArity(Spec{
 	Description: "JSON link preview card per canonical URL hash; 24 h, a failure 10 minutes.",
 }, 1) // (sha256 of the canonical URL)
 
+// UnfurlPicture caches the picture a message's link card shows beside it
+// (business/Unfurl CardPicture, chat P4): the bytes of the card's thumbnail
+// or icon, read once through safefetch and served by this server, so no
+// reader's browser asks the site. A thumbnail is at most 256 KB, an icon
+// 64 KB, and the workspace keeps at most UnfurlKeptBytes' day of them; a
+// picture that couldn't be read is remembered 10 minutes.
+var UnfurlPicture = withArity(Spec{
+	Namespace:   "unfurl:picture",
+	TTL:         24 * time.Hour,
+	Datatype:    DatatypeString,
+	Category:    CategoryUnfurl,
+	Description: "JSON {type, bytes} of a link card's thumbnail or icon per (canonical URL hash, kind); 24 h, a failure 10 minutes; a thumbnail at most 256 KB, an icon 64 KB.",
+}, 2) // (sha256 of the canonical page URL, kind)
+
+// UnfurlKeptBytes counts the bytes of the card pictures the workspace's
+// Redis was given to keep (UnfurlPicture), by the hour they were kept in
+// (business/Unfurl reservePicture): the hour and the 24 before it are summed
+// against the day's bound, so what pictures hold in this Redis, which also
+// holds everyone's sessions, stays bounded. An hour's count lives a little
+// longer than the day it is summed over.
+var UnfurlKeptBytes = withArity(Spec{
+	Namespace:   "unfurl:keptbytes",
+	TTL:         26 * time.Hour,
+	Datatype:    DatatypeCounter,
+	Category:    CategoryUnfurl,
+	Description: "Bytes of link card pictures kept per hour (hours since the epoch); the last 25 hours summed bound a day's pictures kept.",
+}, 1) // (hours since the epoch)
+
 // UnfurlRate limits the fetches a person's link previews and stored images
 // make: only fetches count, never cache hits.
 var UnfurlRate = withArity(Spec{
@@ -1439,8 +1486,8 @@ var UnfurlRate = withArity(Spec{
 	TTL:         1 * time.Minute,
 	Datatype:    DatatypeCounter,
 	Category:    CategoryRateLimit,
-	Description: "Outbound fetches per (action, user) for link previews and stored remote images. Window-locked; resets every minute.",
-}, 2) // (action, userUUID)
+	Description: "Outbound fetches per (action, user) for link previews and stored remote images, and the workspace's together under user \"workspace\". Window-locked; resets every minute.",
+}, 2) // (action, userUUID or "workspace")
 
 // QueryParseRate limits how often one person's query field asks the server
 // to read what they're typing (POST /query/parse): a field asks after each

@@ -496,16 +496,8 @@ func HandlePlan(w http.ResponseWriter, r *http.Request) {
 	}
 	var body importAdapter.PlanRequest
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	if body.Options != nil {
-		if optsJSON, err := json.Marshal(body.Options); err == nil {
-			_ = importModels.UpdateOptions(ctx, jobId, optsJSON)
-		}
-	}
-	if body.StatusMappings != nil {
-		_ = importModels.SetStatusMappings(ctx, jobId, body.StatusMappings)
-	}
-	if body.PriorityMappings != nil {
-		_ = importModels.SetPriorityMappings(ctx, jobId, body.PriorityMappings)
+	if !keepChoices(ctx, w, jobId, body.Options, body.StatusMappings, body.PriorityMappings) {
+		return
 	}
 	plan, err := importBusiness.BuildPlan(ctx, jobId)
 	if err != nil {
@@ -569,21 +561,42 @@ func HandleRun(w http.ResponseWriter, r *http.Request) {
 	defer lease.Release()
 	var body importAdapter.RunRequest
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	var options importAdapter.JobOptions
 	if body.Options != nil {
-		if optsJSON, err := json.Marshal(*body.Options); err == nil {
-			_ = importModels.UpdateOptions(ctx, jobId, optsJSON)
-		}
+		options = *body.Options
 	}
-	if body.StatusMappings != nil {
-		_ = importModels.SetStatusMappings(ctx, jobId, body.StatusMappings)
-	}
-	if body.PriorityMappings != nil {
-		_ = importModels.SetPriorityMappings(ctx, jobId, body.PriorityMappings)
+	if !keepChoices(ctx, w, jobId, options, body.StatusMappings, body.PriorityMappings) {
+		return
 	}
 	if !startRunning(w, r, lease, jobId, user, []string{importModels.StatusPlanned, importModels.StatusFailed}) {
 		return
 	}
 	helpers.WriteJSON(w, http.StatusAccepted, helpers.Envolope{"job_id": jobId})
+}
+
+// keepChoices saves what an admin chose for an import (its options, and the
+// status and priority each of the source's maps to; one left nil stays as it
+// was) before it is planned or run, and reports whether it did. When it
+// couldn't, it answers which choice wasn't kept (importBusiness.KeepChoices),
+// and the import is left as it was. Plan and run both keep them through it.
+func keepChoices(ctx context.Context, w http.ResponseWriter, jobId uuid.UUID, options importAdapter.JobOptions, statuses, priorities map[string]string) bool {
+	c := importBusiness.Choices{StatusMappings: statuses, PriorityMappings: priorities}
+	if options != nil {
+		raw, err := json.Marshal(options)
+		if err != nil {
+			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"code": "choice_refused", "msg": "This import's options couldn't be read."})
+			return false
+		}
+		c.Options = raw
+	}
+	err := importBusiness.KeepChoices(ctx, jobId, c)
+	if err == nil {
+		return true
+	}
+	if !helpers.WriteRefusal(w, err) {
+		helpers.WriteRetryLater(w, "Couldn't save what was chosen for this import.")
+	}
+	return false
 }
 
 // startRunning moves the job to running from one of from and starts its run

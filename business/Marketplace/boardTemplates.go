@@ -19,6 +19,7 @@ import (
 
 	boardAdapter "github.com/akashc777/OneCamp/adapter/Board"
 	boardBusiness "github.com/akashc777/OneCamp/business/Board"
+	"github.com/akashc777/OneCamp/helpers"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 )
 
@@ -154,7 +155,7 @@ func installBoard(ctx context.Context, payload, name string, userInfo *userModel
 	p, err := readBoardPayload(payload)
 	if err != nil {
 		// Its checks read nothing: each is the template's, in words.
-		return nil, &Refusal{http.StatusBadRequest, err.Error()}
+		return nil, &helpers.Refusal{Status: http.StatusBadRequest, Msg: err.Error()}
 	}
 	title := p.Title
 	if title == "" {

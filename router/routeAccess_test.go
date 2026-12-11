@@ -35,7 +35,7 @@ import (
 //	public    nothing: the handler, a link's token or a signature decides
 //	session   a signed-in member (VerifyAuth)
 //	admin     a signed-in workspace admin (VerifyAdminAuthOnlyPostgres)
-//	token     an API token (VerifyApiToken: /v1)
+//	token     an API token (VerifyApiToken: /v1; VerifyCalDAVToken: /caldav)
 //	scim      a directory's SCIM token
 //	internal  the server's own services (VerifyInternalServiceRequest)
 //	refresh   a refresh token (a session renewed)
@@ -79,7 +79,7 @@ import (
 const routeAccessPath = "testdata/route-access.tsv"
 
 // todoCeiling is how many lines still say TODO. It only goes down.
-const todoCeiling = 537
+const todoCeiling = 532
 
 type accessLine struct {
 	Method, Pattern, Gate, Token, Demo, Check, Refusal, Note string
@@ -109,6 +109,7 @@ var gateMiddleware = []struct{ name, gate string }{
 	{"middleware.VerifyAuth", "session"},
 	{"middleware.VerifyAuthOnlyPostgres", "session"},
 	{"middleware.VerifyApiToken", "token"},
+	{"middleware.VerifyCalDAVToken", "token"},
 	{"middleware.VerifyScimToken", "scim"},
 	{"middleware.VerifyInternalServiceRequest", "internal"},
 	{"middleware.VerifyDocColabAuth", "session"},
@@ -250,7 +251,7 @@ var (
 		"call": true, "channel": true, "chat": true, "comment": true, "connector": true, "conversation": true,
 		"cycle": true, "dashboard": true, "data-source": true, "doc": true, "event": true, "file": true, "form": true, "goal": true,
 		"group-chat": true, "guest-link": true, "post": true, "project": true, "proposal": true, "report": true, "skill": true,
-		"table": true, "task": true, "team": true, "template": true, "thread": true, "token": true, "webhook": true,
+		"base": true, "table": true, "task": true, "team": true, "template": true, "thread": true, "token": true, "view": true, "webhook": true,
 		"workflow": true,
 		// item: whatever kind the path names, its own access rule deciding (a sensitivity label's board or doc).
 		"item": true,

@@ -33,3 +33,18 @@ func TestPresenceIsTodaysFields(t *testing.T) {
 		t.Errorf("not a person: %v", err)
 	}
 }
+
+// Time off leaves presence as it leaves every status: the reason, never the
+// instant it ends (notificationBusiness.HeldStatus's JSON keeps the day back
+// alone). Other holds keep their until.
+func TestPresenceCarriesNoInstantForTimeOff(t *testing.T) {
+	end := time.Date(2026, 11, 26, 14, 30, 0, 0, time.UTC)
+	user := &dgraphStruct.DgraphUser{}
+	s := stateOf(user, notificationBusiness.HeldStatus{Until: &end, Reason: "away", Back: "2026-11-26"})
+	if s.HeldUntil != nil || s.HeldReason != "away" {
+		t.Errorf("time off as presence: until %v, reason %q", s.HeldUntil, s.HeldReason)
+	}
+	if s = stateOf(user, notificationBusiness.HeldStatus{Until: &end, Reason: "focus"}); s.HeldUntil == nil || !s.HeldUntil.Equal(end) {
+		t.Errorf("focus time as presence: until %v", s.HeldUntil)
+	}
+}

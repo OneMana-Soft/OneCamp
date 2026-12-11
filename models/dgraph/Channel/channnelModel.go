@@ -15,7 +15,10 @@ import (
 // helpers.WriteReadFailure answers as a 404.
 var ErrNotFound = helpers.NotFound("channel not found in dgraph")
 
-func CreateOrUpdateDgraphChannel(ctx context.Context, dgraphChannel *dgraphStruct.DgraphChannel, query string) (channelUid string, err error) {
+// CreateOrUpdateDgraphChannel upserts the channel the query finds as ch; with
+// delNquads (the domain's, on uid(ch)) it removes those in the same request,
+// as a topic taken away is ("" removes nothing).
+func CreateOrUpdateDgraphChannel(ctx context.Context, dgraphChannel *dgraphStruct.DgraphChannel, query, delNquads string) (channelUid string, err error) {
 	pb, err := json.Marshal(dgraphChannel)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
@@ -27,9 +30,13 @@ func CreateOrUpdateDgraphChannel(ctx context.Context, dgraphChannel *dgraphStruc
 	// An upsert on the channel node, so two writes to one channel at once (two
 	// people joining it, say) conflict, and Dgraph aborts one and asks for a
 	// retry. DoCommitNow retries it rather than failing the loser.
+	mu := &api.Mutation{SetJson: pb}
+	if delNquads != "" {
+		mu.DelNquads = []byte(delNquads)
+	}
 	res, err := dgraphInit.DoCommitNow(ctx, &api.Request{
 		Query:     query,
-		Mutations: []*api.Mutation{{SetJson: pb}},
+		Mutations: []*api.Mutation{mu},
 	})
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,

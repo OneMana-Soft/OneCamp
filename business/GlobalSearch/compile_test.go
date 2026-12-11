@@ -23,7 +23,8 @@ var sample = Reach{UserUUID: "U", Email: "u@example.test", Channels: []string{"C
 // the one thing the engine must not change. The one difference is said: the
 // chats clause now says minimum_should_match 1, which the old one left to
 // the default for a bool of only should clauses, the same 1. Events came after
-// it (gcal-13): theirs is recorded as it was first sent.
+// it (gcal-13): theirs is recorded as it was first sent; so are tables' and
+// their rows' (notion-db-13).
 var oldReach = map[string]string{
 	"chats": `{"bool":{"should":[{"term":{"chat_to_user_id":"U"}},{"term":{"chat_by_user_id":"U"}},
 		{"nested":{"path":"chat_participants","ignore_unmapped":true,"query":{"term":{"chat_participants.user_uuid":"U"}}}}],"minimum_should_match":1}}`,
@@ -52,6 +53,11 @@ var oldReach = map[string]string{
 	"teams":    `{"terms":{"team_id":["T1"]}}`,
 	"events": `{"bool":{"should":[{"term":{"event_people":"U"}},{"terms":{"event_calendar_id":["K1"]}},
 		{"bool":{"filter":[{"terms":{"event_calendar_id":["K2"]}}],"must_not":[{"term":{"event_private":true}}]}}],"minimum_should_match":1}}`,
+	// Tables and their rows came after it (notion-db-13): the table view's
+	// rule (canView), a table shown to the workspace or the asker's own; an
+	// admin's reach is every table (TestAnAdminFindsEveryTable).
+	"tables":     `{"bool":{"should":[{"term":{"table_public":true}},{"term":{"table_created_by":"U"}}],"minimum_should_match":1}}`,
+	"table_rows": `{"bool":{"should":[{"term":{"row_table_public":true}},{"term":{"row_table_created_by":"U"}}],"minimum_should_match":1}}`,
 	// The sample's call reach is unread: no conversation, so no line.
 	"transcripts": `{"bool":{"filter":[{"terms":{"transcript_conv_id":[]}}],"must_not":[{"terms":{"transcript_session_key":[]}},
 		{"bool":{"filter":[{"terms":{"transcript_room":[]}}],"must_not":[{"exists":{"field":"transcript_session_key"}}]}}]}}`,

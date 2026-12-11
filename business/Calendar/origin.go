@@ -87,23 +87,20 @@ func (e *CalendarReadOnlyError) Error() string {
 	return "This calendar is read-only in " + syncWithOf(e.provider).name + ". Put the event on another calendar."
 }
 
-// mayAddTo is nil when a new event may go on cal as far as its provider
-// goes, else a CalendarReadOnlyError: the one check of a calendar a member
-// picks for an event (writableCalendar), before anything is written. A pull
+// originOfCalendar is cal's origin, which addable reads for a calendar a
+// member picks for an event (writableCalendar), before anything is written:
+// one read of the calendar, and one of its links when it was moved. A pull
 // never asks it: it brings the provider's own events in. A calendar read from
 // an address never gets here, as the access rules let its person only view
 // it.
-func (s *service) mayAddTo(ctx context.Context, cal uuid.UUID) error {
+func (s *service) originOfCalendar(ctx context.Context, cal uuid.UUID) (calendarOrigin, error) {
 	cals, err := s.store.calendarsByID(ctx, []uuid.UUID{cal})
 	if err != nil {
-		return err
+		return calendarOrigin{}, err
 	}
 	origins, err := s.originsOf(ctx, cals)
 	if err != nil {
-		return err
+		return calendarOrigin{}, err
 	}
-	if o := origins[cal]; o.ReadOnly {
-		return &CalendarReadOnlyError{provider: o.Source}
-	}
-	return nil
+	return origins[cal], nil
 }

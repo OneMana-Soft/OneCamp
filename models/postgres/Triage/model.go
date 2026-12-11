@@ -29,6 +29,11 @@ type Item struct {
 	RequesterEmail string     `json:"requester_email"`
 	ArrivedAt      time.Time  `json:"arrived_at"`
 	SnoozedUntil   *time.Time `json:"snoozed_until,omitempty"`
+	// The message it was sent from (the chat door): "post" or "chat" and its
+	// id, both "" for every other door. Never sent as they are: the queue says
+	// it only to a reader who may read that message (business/Triage chat.go).
+	MessageKind string `json:"-"`
+	MessageID   string `json:"-"`
 }
 
 // Put records a task as waiting in triage. A task put again (a retry) stays
@@ -40,7 +45,7 @@ func PutAll(ctx context.Context, its []Item) error {
 	if len(its) == 0 {
 		return nil
 	}
-	var tasks, projects, sources, requesters, names, emails []string
+	var tasks, projects, sources, requesters, names, emails, kinds, messages []string
 	for _, it := range its {
 		r := ""
 		if it.RequesterUUID != nil {
@@ -48,8 +53,10 @@ func PutAll(ctx context.Context, its []Item) error {
 		}
 		tasks, projects, sources = append(tasks, it.TaskUUID.String()), append(projects, it.ProjectUUID.String()), append(sources, it.Source)
 		requesters, names, emails = append(requesters, r), append(names, it.RequesterName), append(emails, it.RequesterEmail)
+		kinds, messages = append(kinds, it.MessageKind), append(messages, it.MessageID)
 	}
-	n, err := pgexec.Exec(ctx, triageDomain.PutAll, pq.Array(tasks), pq.Array(projects), pq.Array(sources), pq.Array(requesters), pq.Array(names), pq.Array(emails))
+	n, err := pgexec.Exec(ctx, triageDomain.PutAll, pq.Array(tasks), pq.Array(projects), pq.Array(sources), pq.Array(requesters), pq.Array(names), pq.Array(emails),
+		pq.Array(kinds), pq.Array(messages))
 	if n > 0 {
 		taskReadGeneration.Bump(ctx, "Triage.PutAll")
 	}
@@ -80,9 +87,11 @@ func Waiting(ctx context.Context, projectUUID uuid.UUID, limit int) ([]Item, err
 			var it Item
 			var requester uuid.NullUUID
 			var snoozed sql.NullTime
-			if err := r.Scan(&it.TaskUUID, &it.ProjectUUID, &it.Source, &requester, &it.RequesterName, &it.RequesterEmail, &it.ArrivedAt, &snoozed); err != nil {
+			var kind, message sql.NullString
+			if err := r.Scan(&it.TaskUUID, &it.ProjectUUID, &it.Source, &requester, &it.RequesterName, &it.RequesterEmail, &it.ArrivedAt, &snoozed, &kind, &message); err != nil {
 				return it, err
 			}
+			it.MessageKind, it.MessageID = kind.String, message.String
 			if requester.Valid {
 				it.RequesterUUID = &requester.UUID
 			}

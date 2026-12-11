@@ -112,14 +112,15 @@ func minioServices(t *testing.T) map[string]string {
 	return blocks
 }
 
-// minioImage is the image a minio service block names.
+// minioImage is the image a minio service block names: the default inside ${MINIO_IMAGE:-...}, the
+// form that lets a pruned pin fall back to its floating tag, read by the same parser the pin guards use.
 func minioImage(t *testing.T, file, block string) string {
 	t.Helper()
 	m := minioImageLine.FindStringSubmatch(block)
 	if m == nil {
 		t.Fatalf("%s: the minio service names no image", file)
 	}
-	return m[1]
+	return wholeRefDefault(m[1])
 }
 
 // Chainguard's free tier publishes only `latest`, which moves every few days: pinned by tag, the

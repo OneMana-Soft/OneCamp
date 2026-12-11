@@ -365,7 +365,7 @@ func workloadAway(t *testing.T) {
 	prevSeen := peopleSeenBy
 	t.Cleanup(func() { peopleSeenBy = prevSeen })
 	hidden := map[string]bool{}
-	peopleSeenBy = func(_ context.Context, _ string, people []string) (seen, private []string, err error) {
+	peopleSeenBy = func(_ context.Context, _ string, people []string, _ bool) (seen, private []string, err error) {
 		for _, p := range people {
 			if hidden[p] {
 				private = append(private, p)
@@ -386,6 +386,71 @@ func workloadAway(t *testing.T) {
 	hidden[alice] = true
 	if w, err = GetWorkload(ctx, uids["me"], me, false, from, until); err != nil || len(w.Away) != 0 {
 		t.Fatalf("Alice keeps when she's busy to herself, yet her time off shows: %+v (%v)", w.Away, err)
+	}
+}
+
+// The workload asks the calendar's rule as no member (CR-720 F1): whether
+// the reader is a member now is the calendar's own read, so a guest in the
+// project (or a connected org's person, a bot, a token's caller) sees only
+// their own time off, while a member reading the same project sees others'.
+// The calendar's rule runs for real here: nothing swaps peopleSeenBy.
+func TestWorkloadAwayOfOthersStaysFromAGuest(t *testing.T) {
+	integration.ForEachCalendarStore(t, workloadAwayFromAGuest)
+}
+
+func workloadAwayFromAGuest(t *testing.T) {
+	ctx := context.Background()
+	env := integration.ConnectServerPostgres(t)
+	store := integration.ReadyCalendarStore(t)
+	if store != nil {
+		env = store
+	}
+	dg := integration.SetupDgraph(t)
+	member, alice, guest := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	uids := dg.Mutate(t, map[string]any{
+		"uid": "_:member", "dgraph.type": "User", "user_uuid": member, "user_name": "Mia",
+		"user_projects": []map[string]any{{"uid": "_:p", "dgraph.type": "Project", "project_uuid": uuid.NewString(), "project_name": "P",
+			"project_admins": []map[string]any{{"uid": "_:member"}},
+			"project_members": []map[string]any{
+				{"uid": "_:alice", "dgraph.type": "User", "user_uuid": alice, "user_name": "Alice"},
+				{"uid": "_:guest", "dgraph.type": "User", "user_uuid": guest, "user_name": "Gus", "user_projects": []map[string]any{{"uid": "_:p"}}},
+			}}},
+	})
+	for id, external := range map[string]bool{member: false, alice: false, guest: true} {
+		if _, err := env.PG.Exec(`INSERT INTO users (id, email_id, username, display_name, is_external, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, NOW(), NOW())`,
+			id, id+"@example.test", "u"+id[:6], "u"+id[:6], external); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start, end := time.Date(2026, 10, 12, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 15, 0, 0, 0, 0, time.UTC)
+	for _, by := range []string{alice, guest} {
+		if store != nil {
+			integration.InsertStoreEvent(t, env.PG, integration.StoreEvent{By: uuid.MustParse(by), Kind: "out_of_office", Title: "Leave", Start: start, End: end})
+			continue
+		}
+		who := map[string]string{alice: uids["alice"], guest: uids["guest"]}[by]
+		dg.Mutate(t, map[string]any{"dgraph.type": "Event", "event_uuid": uuid.NewString(), "event_title": "Leave", "event_is_away": true,
+			"event_start_time": start.Format(time.RFC3339), "event_end_time": end.Format(time.RFC3339), "event_deleted_at": "0001-01-01T00:00:00Z",
+			"event_created_by": map[string]any{"uid": who}})
+	}
+	from, until := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	awayOf := func(uid, reader string) map[string]bool {
+		t.Helper()
+		w, err := GetWorkload(ctx, uid, reader, false, from, until)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]bool{}
+		for _, a := range w.Away {
+			out[a.UserUUID] = true
+		}
+		return out
+	}
+	if got := awayOf(uids["member"], member); !got[alice] {
+		t.Fatalf("a member of the project doesn't see Alice's time off: %v", got)
+	}
+	if got := awayOf(uids["guest"], guest); got[alice] || !got[guest] || len(got) != 1 {
+		t.Fatalf("a guest sees time off %v, want only their own", got)
 	}
 }
 

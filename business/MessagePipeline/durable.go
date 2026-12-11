@@ -64,6 +64,20 @@ var (
 type durable struct{ today Pipeline }
 
 func (d durable) Write(ctx context.Context, who *userModels.UserInfo, w Write) (Written, error) {
+	out, err := d.write(ctx, who, w)
+	if err == nil && w.Op == OpSend && w.To.Kind == conversationBusiness.KindDM {
+		answerForAway(ctx, who, w.To)
+	}
+	return out, err
+}
+
+// answerForAway answers a DM sent to someone whose time off runs now
+// (business/Conversation AnswerForAway: once per DM per span, a person's
+// sends only); a seam for tests. Asked after either write, today's or the
+// durable one, so every DM a person sends meets it.
+var answerForAway = conversationBusiness.AnswerForAway
+
+func (d durable) write(ctx context.Context, who *userModels.UserInfo, w Write) (Written, error) {
 	if w.Op == OpSend {
 		switch {
 		case w.To.Kind == conversationBusiness.KindChannel && surfaceOn(SurfaceChannel):

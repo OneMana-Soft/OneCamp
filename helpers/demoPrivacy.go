@@ -173,6 +173,10 @@ func markTagLen(b []byte) int {
 	return 0
 }
 
+// IsEmailAddress reports whether s, whole, is an email address as isEmail
+// reads one (a people search finds a member by theirs: domain/User).
+func IsEmailAddress(s string) bool { return isEmail([]byte(s)) }
+
 // isEmail reports whether b is an email address: a local part of letters,
 // digits and ._%+'- , an @, and a domain of two or more labels whose last is
 // two letters or more.

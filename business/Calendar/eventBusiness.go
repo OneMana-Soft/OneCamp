@@ -144,7 +144,17 @@ var (
 )
 
 // EventInputError is an event request that can't be read as sent.
-type EventInputError struct{ msg string }
+type EventInputError struct {
+	msg string
+	// calendar is set for a calendar that takes no events from the asker,
+	// and sees is whether they can see it at all (its decision's level).
+	calendar, sees bool
+}
+
+// CalendarRefused is whether e refuses a calendar that takes no events from
+// the asker, and if so whether they can see that calendar: the public API
+// says nothing is there to one who can't.
+func (e *EventInputError) CalendarRefused() (refused, sees bool) { return e.calendar, e.sees }
 
 func (e *EventInputError) Error() string { return e.msg }
 
@@ -161,7 +171,7 @@ func parseEventTime(value, which string) (time.Time, error) {
 		t, err = time.Parse(time.RFC3339, value)
 	}
 	if err != nil {
-		return time.Time{}, &EventInputError{"The " + which + " time isn't a time."}
+		return time.Time{}, &EventInputError{msg: "The " + which + " time isn't a time."}
 	}
 	return t, nil
 }
@@ -588,7 +598,7 @@ func GetEventsList(ctx context.Context, user *model.UserInfo, startDate *time.Ti
 	var err error
 	if helpers.CalendarReadsFromStore() {
 		if startDate == nil || endDate == nil {
-			return nil, &EventInputError{"Say which days to read."}
+			return nil, &EventInputError{msg: "Say which days to read."}
 		}
 		events, err = stored.legacyRange(ctx, user, *startDate, *endDate)
 	} else {
@@ -707,7 +717,7 @@ func GetEvent(ctx context.Context, userInfo *model.UserInfo, eventID string) (*d
 	var ev *dgraphStruct.DgraphEvent
 	if googleID, ok := strings.CutPrefix(eventID, "gcal-"); ok {
 		if strings.TrimSpace(googleID) == "" {
-			return nil, &EventInputError{"That isn't an event id."}
+			return nil, &EventInputError{msg: "That isn't an event id."}
 		}
 		item, err := integrationBusiness.FetchUserGoogleCalendarEvent(ctx, userInfo, googleID)
 		if err != nil {
@@ -725,7 +735,7 @@ func GetEvent(ctx context.Context, userInfo *model.UserInfo, eventID string) (*d
 	} else {
 		id, err := uuid.Parse(eventID)
 		if err != nil {
-			return nil, &EventInputError{"That isn't an event id."}
+			return nil, &EventInputError{msg: "That isn't an event id."}
 		}
 		found, err := domain.GetDgraphEventInfoByUUID(ctx, id.String())
 		if errors.Is(err, domain.ErrEventNotFound) {

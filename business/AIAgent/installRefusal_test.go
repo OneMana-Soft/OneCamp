@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	agentBusiness "github.com/akashc777/OneCamp/business/AIAgent"
-	marketplace "github.com/akashc777/OneCamp/business/Marketplace"
 	"github.com/akashc777/OneCamp/helpers"
 	model "github.com/akashc777/OneCamp/models/postgres/AIAgent"
 	"github.com/google/uuid"
@@ -41,9 +40,11 @@ func TestWhatAnAgentsCreateRefusesAnInstallReadsInItsWords(t *testing.T) {
 			t.Errorf("%q: the create answered %#v, want a 400 helpers.Refusal in its words", c.words, made)
 			continue
 		}
-		r, ok := marketplace.AsRefusal(fmt.Errorf("failed to install agent: %w", made))
-		if !ok || r.Status != http.StatusBadRequest || r.Msg != kind.Msg {
-			t.Errorf("%q: an install reads it as %#v (%v), want 400 with only %q", c.words, r, ok, kind.Msg)
+		// One refusal type (V-1282): the install reads the create's own
+		// refusal through its wrapping, status, code and words.
+		var r *helpers.Refusal
+		if !errors.As(fmt.Errorf("failed to install agent: %w", made), &r) || r != kind {
+			t.Errorf("%q: an install reads it as %#v, want the create's own refusal %#v", c.words, r, kind)
 		}
 	}
 }

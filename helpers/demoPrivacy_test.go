@@ -63,7 +63,7 @@ func TestBlankEmailsHidesAHighlightedAddress(t *testing.T) {
 		"chat_body":  {"write to <mark>owner@example.com</mark> today"},
 		"ch_name":    {"<em>owner@example.com</em>"},
 	}
-	escaped, err := json.MarshalIndent(Envolope{"highlight": highlight}, "", "\t")
+	escaped, err := json.Marshal(Envolope{"highlight": highlight})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func channelPage(t testing.TB, n int) []byte {
 			Extra:     map[string]string{"note": "nothing here", "contact": by.Email},
 		}
 	}
-	body, err := json.MarshalIndent(Envolope{"msg": "ok", "data": posts}, "", "\t")
+	body, err := json.Marshal(Envolope{"msg": "ok", "data": posts})
 	if err != nil {
 		t.Fatal(err)
 	}

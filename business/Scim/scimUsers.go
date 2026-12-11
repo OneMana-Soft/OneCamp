@@ -431,6 +431,11 @@ func SetActive(ctx context.Context, id string, active bool, baseURL string) (*Sc
 	// move deleted_at to now, rewriting WHEN someone was offboarded — and directories re-send the
 	// current state routinely, so that timestamp would drift away from the real event it records.
 	if currentlyActive == active {
+		// Postgres is as asked, but the graph may not be: the graph write of
+		// the change this repeats may have failed (V-1312).
+		if err := userBusiness.SettleDeletedAt(ctx, userID, u.DeletedAt); err != nil {
+			return nil, err
+		}
 		res := ToResource(u, baseURL)
 		return &res, nil
 	}
@@ -525,8 +530,9 @@ func DeleteUser(ctx context.Context, id string) error {
 	}
 	if helpers.IsSoftDeleted(u.DeletedAt) {
 		// Already gone. DELETE is idempotent, and a directory retrying a delete it already made must not
-		// see a failure it will keep retrying.
-		return nil
+		// see a failure it will keep retrying; but the graph write of that delete may have failed, so the
+		// retry makes the graph agree (V-1312), and fails only while the graph can't be reached.
+		return userBusiness.SettleDeletedAt(ctx, userID, u.DeletedAt)
 	}
 	return deactivate(ctx, userID)
 }

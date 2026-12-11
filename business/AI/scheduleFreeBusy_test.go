@@ -10,8 +10,10 @@ import (
 	"time"
 
 	adapter "github.com/akashc777/OneCamp/adapter/AI"
+	availabilityBusiness "github.com/akashc777/OneCamp/business/Availability"
 	calendarBusiness "github.com/akashc777/OneCamp/business/Calendar"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
+	"github.com/google/uuid"
 )
 
 // V-967: the AI scheduler sees only the busy times its asker may see, by the
@@ -124,40 +126,80 @@ func TestTheAISchedulerCountsNobodyFreeWhenTheRuleCantBeRead(t *testing.T) {
 	}
 }
 
-// Reschedule options are the same rule's: an event Maya made, with the asker
-// and Jonas on it, all three busy at its time but the asker. With the policy
-// off nobody conflicts and the slots are the asker's own; with it on and Maya
-// kept private, only Jonas does.
-func TestRescheduleOptionsSeeOnlyWhatTheAskerMay(t *testing.T) {
-	start, end := mondayUTC().Add(10*time.Hour), mondayUTC().Add(11*time.Hour)
+// V-1698: reschedule options count only whom the asker may see. That rule
+// (the calendar's PeopleSeenBy) is applied in the Availability Engine, as the
+// asker (TestMovingCountsOnlyWhomTheAskerMaySee proves it there):
+// rescheduleSlots asks the engine as the person asking, never the meeting's
+// organiser, about this meeting and everyone on it, and reads "Currently" from
+// the engine's answer for the meeting's own time. An event Maya made, with the
+// asker and Jonas on it: while the engine may count the asker alone, nobody
+// conflicts and the times count the asker alone; with Maya kept private, only
+// Jonas conflicts and Maya is never counted, free or busy, nor named; and
+// while Jonas's Google calendar can't be read he is named and never counted
+// free. Who may ask at all is RescheduleOptions' creator-or-participant gate.
+func TestRescheduleOffersAskTheEngineAsTheAsker(t *testing.T) {
+	me, maya, jonas := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	start := mondayUTC().Add(10 * time.Hour)
+	end := start.Add(time.Hour)
 	event := &dgraphStruct.DgraphEvent{Uuid: "review", StartTime: &start, EndTime: &end,
-		CreatedBy:    &dgraphStruct.DgraphUser{Uuid: "maya", UserName: "Maya"},
-		Participants: []*dgraphStruct.DgraphUser{{Uuid: "me", UserName: "Me"}, {Uuid: "jonas", UserName: "Jonas"}}}
-	alone := &dgraphStruct.DgraphEvent{Uuid: "review", StartTime: &start, EndTime: &end, CreatedBy: &dgraphStruct.DgraphUser{Uuid: "me"}}
-	busy := map[string]calendarBusiness.Busy{"me": busyAt(14, 15), "maya": busyAt(9, 18), "jonas": busyAt(10, 11)}
-	options := func(e *dgraphStruct.DgraphEvent) *adapter.ScheduleRescheduleResponse {
+		CreatedBy:    &dgraphStruct.DgraphUser{Uuid: maya, UserName: "Maya"},
+		Participants: []*dgraphStruct.DgraphUser{{Uuid: me, UserName: "Me"}, {Uuid: jonas, UserName: "Jonas"}}}
+	slot := mondayUTC().Add(15 * time.Hour)
+	options := func(m *availabilityBusiness.Move) (*adapter.ScheduleRescheduleResponse, *fakeMove) {
+		t.Helper()
+		eng := &fakeMove{out: m}
+		eng.install(t)
 		resp := &adapter.ScheduleRescheduleResponse{Conflicts: []string{}}
-		rescheduleSlots(context.Background(), resp, "me", e, mondayUTC(), 1, 60, time.UTC, 9, 18)
-		return resp
+		rescheduleSlots(context.Background(), resp, me, event, mondayUTC(), 1, 60, time.UTC, 9, 18)
+		return resp, eng
 	}
 
-	read := fakeBusy(t, busy, nil, nil)
-	askers := fakeSeen(t, false)
-	got := options(event)
-	if !reflect.DeepEqual(*read, []string{"me"}) || !reflect.DeepEqual(*askers, []string{"me"}) {
-		t.Errorf("policy off: read %v as %v; want only the asker's, as the asker", *read, *askers)
+	// The engine may count the asker alone (Maya and Jonas kept to themselves).
+	got, eng := options(&availabilityBusiness.Move{
+		Ranked: availabilityBusiness.Ranked{
+			Suggestions: []availabilityBusiness.Suggestion{{Start: slot, End: slot.Add(time.Hour), Free: []string{me}}},
+			Private:     []string{maya, jonas},
+		},
+		Now:  availabilityBusiness.Suggestion{Start: start, End: end, Free: []string{me}},
+		Read: []string{me},
+	})
+	if eng.asker != me || eng.ev != event || !reflect.DeepEqual(eng.in.Participants, []string{maya, me, jonas}) {
+		t.Errorf("asked the engine as %q about %p for %v; want the asker, this meeting, everyone on it", eng.asker, eng.ev, eng.in.Participants)
 	}
 	if got.ConflictCount != 0 || len(got.Conflicts) != 0 {
-		t.Errorf("policy off: conflicts %v name someone the asker may not see", got.Conflicts)
+		t.Errorf("asker alone: conflicts %v name someone the asker may not see", got.Conflicts)
 	}
-	if want := options(alone); len(got.Candidates) == 0 || !reflect.DeepEqual(got.Candidates, want.Candidates) {
-		t.Errorf("policy off: slots %+v, want the asker's own %+v", got.Candidates, want.Candidates)
+	if c := got.Candidates; len(c) != 1 || c[0].Total != 1 || c[0].FreeCount != 1 || !c[0].AllFree {
+		t.Errorf("asker alone: slots %+v, want the asker's own", c)
+	}
+	if strings.Contains(got.Note, "Maya") || strings.Contains(got.Note, "Jonas") || !strings.Contains(got.Note, "These times count only the calendars you may see.") {
+		t.Errorf("asker alone: note %q", got.Note)
 	}
 
-	read = fakeBusy(t, busy, nil, nil)
-	fakeSeen(t, true, "maya")
-	got = options(event)
-	if slices.Contains(*read, "maya") || !reflect.DeepEqual(got.Conflicts, []string{"Jonas"}) || strings.Contains(got.Note, "Maya") {
-		t.Errorf("Maya kept private: read %v, conflicts %v, note %q; want Jonas's conflict alone", *read, got.Conflicts, got.Note)
+	// Maya kept private: the engine counts the asker and Jonas, who is away.
+	seen := &availabilityBusiness.Move{
+		Ranked: availabilityBusiness.Ranked{
+			Suggestions: []availabilityBusiness.Suggestion{{Start: slot, End: slot.Add(time.Hour), Free: []string{me, jonas}}},
+			Private:     []string{maya},
+		},
+		Now:  availabilityBusiness.Suggestion{Start: start, End: end, Free: []string{me}, Away: []string{jonas}},
+		Read: []string{me, jonas},
+	}
+	got, _ = options(seen)
+	if !reflect.DeepEqual(got.Conflicts, []string{"Jonas"}) || got.ConflictCount != 1 || strings.Contains(got.Note, "Maya") {
+		t.Errorf("Maya kept private: conflicts %v, note %q; want Jonas's conflict alone", got.Conflicts, got.Note)
+	}
+	if c := got.Candidates; len(c) != 1 || c[0].Total != 2 || c[0].FreeCount != 2 || !c[0].AllFree {
+		t.Errorf("Maya kept private: slots %+v, want the asker and Jonas counted, Maya not", c)
+	}
+
+	// Jonas's Google calendar couldn't be read: named, never counted free.
+	seen.Unread = []string{jonas}
+	got, _ = options(seen)
+	if c := got.Candidates; len(c) != 1 || c[0].Total != 2 || c[0].FreeCount != 1 || c[0].AllFree {
+		t.Errorf("Jonas unread: slots %+v count him free", c)
+	}
+	if !strings.Contains(got.Note, "Couldn't read Jonas's calendar") || strings.Contains(got.Note, "Maya") {
+		t.Errorf("Jonas unread: note %q", got.Note)
 	}
 }

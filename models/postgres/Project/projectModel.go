@@ -95,6 +95,12 @@ func UpdateProjectDeletedTimeByUUID(ctx context.Context, query string, projectUU
 	return
 }
 
+// TouchProject runs domain's touch (updated_at only) through pgexec on ctx.
+func TouchProject(ctx context.Context, query string, at time.Time, projectUUID uuid.UUID) error {
+	_, err := pgexec.Exec(ctx, query, at, projectUUID)
+	return err
+}
+
 func UpdateProjectDeletedTimeToNullByUUID(query string, projectUUID uuid.UUID, updateTime *time.Time) (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), postgresInit.DBConn.DBTimeout)
 	defer cancel()

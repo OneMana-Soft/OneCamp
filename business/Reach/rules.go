@@ -96,6 +96,9 @@ func RulesFor(ctx context.Context, who *userModels.UserInfo, ch *dgraphStruct.Dg
 	if err != nil {
 		return Rules{}, err
 	}
+	if contains(asked, Here) {
+		devicesOf(ctx, people...)
+	}
 	here := 0
 	for _, p := range people {
 		if presenceBusiness.Here(p) {

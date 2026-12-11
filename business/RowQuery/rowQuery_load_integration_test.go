@@ -64,7 +64,7 @@ func TestWritersAndReadersAtOnceOnAHundredThousandRows(t *testing.T) {
 	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	statementsGetAMinute(t)
+	integration.StatementsGetAMinute(t)
 	integration.SetupDgraph(t)
 	// What the server logs while the load runs (SetupDgraph sends it nowhere),
 	// so a failure names its cause: each distinct line, ids masked, and how often.

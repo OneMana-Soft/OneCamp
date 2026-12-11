@@ -10,21 +10,34 @@ import (
 	"database/sql"
 	"time"
 
+	threadDomain "github.com/akashc777/OneCamp/domain/Thread"
 	"github.com/akashc777/OneCamp/models/pgexec"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 )
 
-// The follow choices (thread_participants.follow).
+// The follow choices as a thread's menu says them. Each is a row in
+// resource_follows (business/Follow, kind "thread", the thread's id) or none:
+// auto is no row, on is "all", off is "none" (store audit F5). Nothing writes
+// thread_participants.follow any more; business/ChatThread FollowMove moved
+// its old choices.
 const (
-	FollowAuto = "auto" // follows while taking part
-	FollowOn   = "on"   // follows whatever their part
-	FollowOff  = "off"  // never follows
+	FollowAuto = threadDomain.ThreadFollowAuto // follows while taking part
+	FollowOn   = threadDomain.ThreadFollowOn   // follows whatever their part
+	FollowOff  = threadDomain.ThreadFollowOff  // never follows
 )
 
-// following is the rule for who follows a thread, as SQL over p (a
-// thread_participants row): on, or auto while taking part beyond reading.
-const following = `(p.follow = 'on' OR (p.follow = 'auto' AND p.role IN ('author', 'replier', 'mentioned')))`
+// FollowKind is a chat thread's kind in resource_follows.
+const FollowKind = threadDomain.ThreadFollowKind
+
+// The thread's follow rule as SQL over p (a thread_participants row) and f,
+// its own choice (domain/Thread): followJoin joins f, following is whether p
+// follows its thread, choiceOf is f as the menu says it.
+const (
+	followJoin = threadDomain.FollowJoin
+	following  = threadDomain.Following
+	choiceOf   = threadDomain.ChoiceOf
+)
 
 // unreadFor is whether the thread t had a reply after p last read it.
 const unreadFor = `(t.last_reply_at IS NOT NULL AND t.last_reply_at > COALESCE(p.last_read_at, 'epoch'::timestamptz))`
@@ -104,15 +117,24 @@ func TouchReply(ctx context.Context, id uuid.UUID, at time.Time) (touched bool, 
 	return n == 1, err
 }
 
-// SetFollow records user's own choice for thread id (FollowAuto, FollowOn or
-// FollowOff), making them one of its people if they weren't: a reader who has
-// read it to readAt, so following a thread brings only its later replies as
-// new. One of its people keeps how far they had read.
-func SetFollow(ctx context.Context, id, user uuid.UUID, follow string, readAt time.Time) error {
-	_, err := pgexec.Exec(ctx, `
-		INSERT INTO thread_participants (thread_id, user_uuid, role, follow, last_read_at) VALUES ($1, $2, 'reader', $3, $4)
-		ON CONFLICT (thread_id, user_uuid) DO UPDATE SET follow = EXCLUDED.follow`, id, user, follow, readAt)
+// Join makes user one of thread id's people if they weren't, as they make a
+// choice about it: a reader who has read it to readAt, so following a thread
+// brings only its later replies as new. One of its people keeps their role
+// and how far they had read. The choice itself is resource_follows'.
+func Join(ctx context.Context, id, user uuid.UUID, readAt time.Time) error {
+	_, err := pgexec.Exec(ctx, threadDomain.JoinThread, id, user, readAt)
 	return err
+}
+
+// TookPart is whether user has taken part in thread id beyond reading: wrote
+// it, replied in it or was mentioned in it (who follows with no choice made).
+func TookPart(ctx context.Context, id, user uuid.UUID) (bool, error) {
+	took, _, err := pgexec.QueryOne(ctx, threadDomain.TookPart,
+		func(r pgexec.Row) (b bool, err error) {
+			err = r.Scan(&b)
+			return
+		}, id, user)
+	return took, err
 }
 
 // MarkRead moves user's read of thread id forward to at, when they are one of
@@ -139,9 +161,10 @@ func MarkUnread(ctx context.Context, id, user uuid.UUID) (bool, error) {
 // to its latest reply, and says how many were unread.
 func MarkAllRead(ctx context.Context, user uuid.UUID, kinds []string) (int, error) {
 	n, err := pgexec.Exec(ctx, `
-		UPDATE thread_participants p SET last_read_at = t.last_reply_at
-		FROM threads t
-		WHERE t.id = p.thread_id AND p.user_uuid = $1 AND t.resource_kind = ANY($2) AND `+following+` AND `+unreadFor,
+		UPDATE thread_participants tp SET last_read_at = x.last_reply_at
+		FROM (SELECT p.thread_id, t.last_reply_at FROM thread_participants p JOIN threads t ON t.id = p.thread_id`+followJoin+`
+			WHERE p.user_uuid = $1 AND t.resource_kind = ANY($2) AND `+following+` AND `+unreadFor+`) x
+		WHERE tp.thread_id = x.thread_id AND tp.user_uuid = $1`,
 		user, pq.Array(kinds))
 	return int(n), err
 }
@@ -154,8 +177,8 @@ func Followers(ctx context.Context, id uuid.UUID) (on []uuid.UUID, off []uuid.UU
 		follows, muted bool
 	}
 	people, err := pgexec.Query(ctx, `
-		SELECT p.user_uuid, `+following+` AS follows, p.follow = 'off' AS muted
-		FROM thread_participants p WHERE p.thread_id = $1`, func(r pgexec.Row) (p person, err error) {
+		SELECT p.user_uuid, `+following+` AS follows, COALESCE(f.mode, '') = 'none' AS muted
+		FROM thread_participants p`+followJoin+`WHERE p.thread_id = $1`, func(r pgexec.Row) (p person, err error) {
 		err = r.Scan(&p.id, &p.follows, &p.muted)
 		return
 	}, id)
@@ -198,8 +221,8 @@ func timeOrNil(t sql.NullTime) *time.Time {
 // group newest reply first, limit of them after skipping offset.
 func MineOf(ctx context.Context, user uuid.UUID, kinds []string, limit, offset int) ([]Mine, error) {
 	return pgexec.Query(ctx, `
-		SELECT t.id, t.resource_kind, t.resource_uuid, t.last_reply_at, p.last_read_at, p.follow, p.role, `+unreadFor+` AS unread
-		FROM thread_participants p JOIN threads t ON t.id = p.thread_id
+		SELECT t.id, t.resource_kind, t.resource_uuid, t.last_reply_at, p.last_read_at, `+choiceOf+`, p.role, `+unreadFor+` AS unread
+		FROM thread_participants p JOIN threads t ON t.id = p.thread_id`+followJoin+`
 		WHERE p.user_uuid = $1 AND t.resource_kind = ANY($2) AND t.last_reply_at IS NOT NULL AND `+following+`
 		ORDER BY unread DESC, t.last_reply_at DESC, t.id
 		LIMIT $3 OFFSET $4`, scanMine, user, pq.Array(kinds), limit, offset)
@@ -221,8 +244,8 @@ func scanMine(r pgexec.Row) (m Mine, err error) {
 // (business/ChatThread shown).
 func UnreadOf(ctx context.Context, user uuid.UUID, kinds []string, limit int) ([]Mine, error) {
 	return pgexec.Query(ctx, `
-		SELECT t.id, t.resource_kind, t.resource_uuid, t.last_reply_at, p.last_read_at, p.follow, p.role, true
-		FROM thread_participants p JOIN threads t ON t.id = p.thread_id
+		SELECT t.id, t.resource_kind, t.resource_uuid, t.last_reply_at, p.last_read_at, `+choiceOf+`, p.role, true
+		FROM thread_participants p JOIN threads t ON t.id = p.thread_id`+followJoin+`
 		WHERE p.user_uuid = $1 AND t.resource_kind = ANY($2) AND `+following+` AND `+unreadFor+`
 		ORDER BY t.last_reply_at DESC, t.id
 		LIMIT $3`, scanMine, user, pq.Array(kinds), limit)
@@ -237,7 +260,7 @@ func ChoiceOf(ctx context.Context, id, user uuid.UUID) (follow string, follows b
 		read    sql.NullTime
 	}
 	c, found, err := pgexec.QueryOne(ctx, `
-		SELECT p.follow, `+following+`, p.last_read_at FROM thread_participants p WHERE p.thread_id = $1 AND p.user_uuid = $2`,
+		SELECT `+choiceOf+`, `+following+`, p.last_read_at FROM thread_participants p`+followJoin+`WHERE p.thread_id = $1 AND p.user_uuid = $2`,
 		func(r pgexec.Row) (c choice, err error) {
 			err = r.Scan(&c.follow, &c.follows, &c.read)
 			return

@@ -30,36 +30,9 @@ func CreateOrUpdateLastSeenActivity(ctx context.Context, userID uuid.UUID, lastS
 	return
 }
 
-func GetLastSeenActivityByUserId(ctx context.Context, userID uuid.UUID) (lastSeenActivityTime time.Time, err error) {
-	query := `
-		SELECT user_last_seen
-		FROM last_seen_activity
-		WHERE user_id = $1;
-	`
-
-	lastSeenActivityTime, err = models.GetLastSeenActivityByUserId(query, userID)
-
-	if err != nil && err.Error() != "sql: no rows in result set" {
-		helpers.LogErrorWithContext(ctx,
-			"domain/GetLastSeenActivityByUserId Failed to get last seen activity err: %+v",
-			err)
-		return
-	}
-	// If err is "no rows", we return the zero value of time.Time with no error
-	if err != nil && err.Error() == "sql: no rows in result set" {
-		err = nil
-	}
-
-	return
-}
-
-func GetTotalUnreadActivityCount(ctx context.Context, userDgraphId string, userID uuid.UUID) (totalCount uint64, err error) {
-
-	lastSeen, err := GetLastSeenActivityByUserId(ctx, userID)
-	if err != nil {
-		return
-	}
-
+// GetTotalUnreadActivityCount counts what reached the person in the graph
+// since lastSeen, their Inbox's last look (readStateDomain's marks).
+func GetTotalUnreadActivityCount(ctx context.Context, userDgraphId string, userID uuid.UUID, lastSeen time.Time) (totalCount uint64, err error) {
 	variables := make(map[string]string)
 	variables["$user_id"] = userID.String()
 	variables["$user_uid"] = userDgraphId

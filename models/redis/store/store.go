@@ -340,27 +340,36 @@ func DeleteIndexed(ctx context.Context, spec, index registry.Spec, leading ...st
 	return nil
 }
 
+// scanBatch is how many keys one SCAN round trip looks at in the pattern
+// deletes: the whole keyspace is walked, so a small batch means many round
+// trips (a sign-out runs inside a password change's transaction).
+const scanBatch = 1000
+
 // DeletePattern walks all keys matching pattern and deletes them in
 // chunks. Used for bulk invalidations (e.g. all "project:tasks:UUID:*"
-// variants on task CRUD).
+// variants on task CRUD). Its error names every key it couldn't delete, so a
+// sign-out that left a session behind says so.
 //
 // Use sparingly — SCAN is O(N) over the entire keyspace.
 func DeletePattern(ctx context.Context, pattern string) error {
 	if !IsAvailable() {
 		return nil
 	}
-	iter := redisInit.RedisClient.Scan(ctx, 0, pattern, 0).Iterator()
+	var errs []error
+	iter := redisInit.RedisClient.Scan(ctx, 0, pattern, scanBatch).Iterator()
 	for iter.Next(ctx) {
 		if err := redisInit.RedisClient.Del(ctx, iter.Val()).Err(); err != nil {
 			helpers.LogErrorWithContext(ctx, "redis store: DeletePattern Del failed key=%s err=%+v", iter.Val(), err)
+			errs = append(errs, fmt.Errorf("delete %s: %w", iter.Val(), err))
 		}
 	}
-	return iter.Err()
+	return errors.Join(append(errs, iter.Err())...)
 }
 
 // DeletePatternExcept is DeletePattern keeping the keys named in keep. Each
 // key goes on its own, so a kept key is never missing for a moment (as it was
-// when everything was deleted and the kept one written back).
+// when everything was deleted and the kept one written back). Like
+// DeletePattern, its error names every key it couldn't delete.
 func DeletePatternExcept(ctx context.Context, pattern string, keep ...string) error {
 	if !IsAvailable() {
 		return nil
@@ -369,16 +378,18 @@ func DeletePatternExcept(ctx context.Context, pattern string, keep ...string) er
 	for _, k := range keep {
 		kept[k] = true
 	}
-	iter := redisInit.RedisClient.Scan(ctx, 0, pattern, 0).Iterator()
+	var errs []error
+	iter := redisInit.RedisClient.Scan(ctx, 0, pattern, scanBatch).Iterator()
 	for iter.Next(ctx) {
 		if kept[iter.Val()] {
 			continue
 		}
 		if err := redisInit.RedisClient.Del(ctx, iter.Val()).Err(); err != nil {
 			helpers.LogErrorWithContext(ctx, "redis store: DeletePatternExcept Del failed key=%s err=%+v", iter.Val(), err)
+			errs = append(errs, fmt.Errorf("delete %s: %w", iter.Val(), err))
 		}
 	}
-	return iter.Err()
+	return errors.Join(append(errs, iter.Err())...)
 }
 
 // =============================================================================

@@ -5,8 +5,19 @@ import (
 	"testing"
 	"time"
 
+	memoryModels "github.com/akashc777/OneCamp/models/postgres/WorkspaceMemory"
 	"github.com/google/uuid"
 )
+
+// V-1279: the pass tells a whole read from a capped one by its length, so it
+// asks for no more rows than the read gives: past MaxActionableForDigest the
+// read is cut shorter, and that short read would pass for a whole one and
+// close nudges whose signals it never read.
+func TestTheNudgeReadAsksNoMoreThanItGets(t *testing.T) {
+	if nudgeMaxRows > memoryModels.MaxActionableForDigest {
+		t.Errorf("nudgeMaxRows is %d, past memoryModels.MaxActionableForDigest (%d)", nudgeMaxRows, memoryModels.MaxActionableForDigest)
+	}
+}
 
 func TestTrimOneLine(t *testing.T) {
 	cases := []struct {

@@ -9,6 +9,7 @@ import (
 
 	docDomain "github.com/akashc777/OneCamp/domain/Doc"
 	"github.com/akashc777/OneCamp/helpers"
+	"github.com/akashc777/OneCamp/helpers/dgraphquery"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	dgraphModels "github.com/akashc777/OneCamp/models/dgraph/Comment"
 	openSearchStruct "github.com/akashc777/OneCamp/models/openSearch"
@@ -401,6 +402,82 @@ func GetDgraphPostCommentInfoByUUID(ctx context.Context, commentUUID string, use
 	}
 
 	return
+}
+
+// GetDgraphCommentWithPlace reads a thread reply's HTML, its author, and the
+// message it answers with that message's place, a channel's post or a DM's or
+// group's message, and whether the viewer is in that place (and a channel's
+// admin); and a channel reply's live copy in its channel, when it was also
+// sent there ("Also send to #channel"), with the same facts of the copy's own.
+// One read for a reply of either kind: the hide of a reply's link card
+// (business/LinkPreview) decides from it who may change the reply and its
+// copy.
+func GetDgraphCommentWithPlace(ctx context.Context, commentUUID string, userDgraphUID string) (*dgraphStruct.DgraphComment, error) {
+	query, variables := forViewer(`query CommentInfo($id: string, $userId: string){
+				commentInfo(func: eq(comment_uuid, $id)) {
+					uid
+					comment_uuid
+					comment_text
+					comment_deleted_at
+					comment_by {
+						uid
+						user_uuid
+					}
+					comment_post {
+						post_uuid
+						post_deleted_at
+						post_channel {
+							uid
+							ch_uuid
+							ch_deleted_at
+							ch_is_member: count(ch_members @filter(uid($userId)))
+							ch_is_admin: count(ch_moderators @filter(uid($userId)))
+						}
+					}
+					comment_chat {
+						chat_uuid
+						chat_deleted_at
+						chat_from {
+							user_uuid
+							user_deleted_at
+						}
+						chat_to {
+							user_uuid
+							user_deleted_at
+						}
+						chat_dm {
+							dm_grouping_id
+							dm_is_member: count(dm_participants @filter(uid($userId)))
+						}
+					}
+					comment_copy: ~post_broadcast_of (first: 1) @filter(type(Post) AND `+dgraphquery.Live("post_deleted_at")+`) {
+						post_uuid
+						post_text
+						post_kind
+						post_deleted_at
+						post_by {
+							user_uuid
+						}
+						post_channel {
+							ch_uuid
+							ch_deleted_at
+							ch_is_member: count(ch_members @filter(uid($userId)))
+							ch_is_admin: count(ch_moderators @filter(uid($userId)))
+						}
+					}
+				}
+			}`, commentUUID, userDgraphUID,
+		// The reply's place's counts, then its copy's.
+		"ch_is_member: count(ch_members @filter(uid($userId)))",
+		"ch_is_admin: count(ch_moderators @filter(uid($userId)))",
+		"dm_is_member: count(dm_participants @filter(uid($userId)))",
+		"ch_is_member: count(ch_members @filter(uid($userId)))",
+		"ch_is_admin: count(ch_moderators @filter(uid($userId)))")
+	comment, err := dgraphModels.GetDgraphCommentInfoByUUID(ctx, query, variables)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "domain/GetDgraphCommentWithPlace Failed to get the comment err: %+v", err)
+	}
+	return comment, err
 }
 
 func GetDgraphChatCommentInfoByUUID(ctx context.Context, commentUUID string, userDgraphUID string) (dgraphComment *dgraphStruct.DgraphComment, err error) {

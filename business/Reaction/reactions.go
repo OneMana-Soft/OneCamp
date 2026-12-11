@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"time"
 
+	emojiBusiness "github.com/akashc777/OneCamp/business/Emoji"
 	domain "github.com/akashc777/OneCamp/domain/Reaction"
 	"github.com/akashc777/OneCamp/helpers"
 	mqttStruct "github.com/akashc777/OneCamp/models/mqtt"
@@ -68,6 +69,21 @@ var emojiID = regexp.MustCompile(`^[a-z0-9_+:\-]{1,100}$`)
 
 // ValidEmoji is whether id can name an emoji. Pure.
 func ValidEmoji(id string) bool { return emojiID.MatchString(id) }
+
+// customByName is business/Emoji's Resolve, a seam for tests.
+var customByName = emojiBusiness.Resolve
+
+// emojiOf is the emoji a reaction with id is: a workspace's own emoji by its
+// name when id is one of its aliases (chat B25b), so its reactions are one
+// pill whichever name was picked; any other id as it is. A read only for an
+// id that isn't a standard emoji's.
+func emojiOf(ctx context.Context, id string) (string, error) {
+	n, ok, err := customByName(ctx, id)
+	if err != nil || !ok {
+		return id, err
+	}
+	return n, nil
+}
 
 var (
 	errNotAnEmoji = &Refusal{Status: http.StatusBadRequest, Msg: "That isn't an emoji we know."}
@@ -159,6 +175,10 @@ var (
 func Add(ctx context.Context, p Parent, by, emoji string) (Added, error) {
 	if !ValidEmoji(emoji) {
 		return Added{}, errNotAnEmoji
+	}
+	emoji, err := emojiOf(ctx, emoji)
+	if err != nil {
+		return Added{}, err
 	}
 	parentUID, held, err := reactionsOn(ctx, string(p.On), p.UUID)
 	if errors.Is(err, domain.ErrNoParent) {
@@ -253,6 +273,10 @@ func removeEmoji(ctx context.Context, p Parent, parentUID string, uids []string,
 func Replace(ctx context.Context, p Parent, by, old, emoji string) (Added, []Removed, error) {
 	if !ValidEmoji(emoji) {
 		return Added{}, nil, errNotAnEmoji
+	}
+	emoji, err := emojiOf(ctx, emoji)
+	if err != nil {
+		return Added{}, nil, err
 	}
 	parentUID, held, err := reactionsOn(ctx, string(p.On), p.UUID)
 	if errors.Is(err, domain.ErrNoParent) {

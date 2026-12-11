@@ -103,7 +103,7 @@ func (s *stubDocRestore) install(t *testing.T) {
 		s.steps = append(s.steps, "links off "+id)
 		return s.links[id], s.linksErr[id]
 	}
-	restoreDocNodes = func(_ context.Context, ids []string, _ bool) ([]string, error) {
+	restoreDocNodes = func(_ context.Context, ids []string, _ *docDomain.ArchivedBetween) ([]string, error) {
 		s.steps = append(s.steps, "restore")
 		s.restoreAsks = append(s.restoreAsks, ids)
 		return ids, nil
@@ -125,7 +125,7 @@ func TestRestoringAHandedOnDocTellsItsOwnerNotItsMaker(t *testing.T) {
 
 	s := &stubDocRestore{docs: docs, links: map[string]int64{doc.String(): 1}}
 	s.install(t)
-	if _, err := restoreDocs(asAdmin("bea", "Bea Ortiz"), []string{doc.String()}, false); err != nil {
+	if _, err := restoreDocs(asAdmin("bea", "Bea Ortiz"), []string{doc.String()}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(s.told) != 0 {
@@ -134,7 +134,7 @@ func TestRestoringAHandedOnDocTellsItsOwnerNotItsMaker(t *testing.T) {
 
 	s = &stubDocRestore{docs: docs, links: map[string]int64{doc.String(): 1}}
 	s.install(t)
-	if _, err := restoreDocs(asAdmin("sam", "Sam Rivera"), []string{doc.String()}, false); err != nil {
+	if _, err := restoreDocs(asAdmin("sam", "Sam Rivera"), []string{doc.String()}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(s.told) != 1 || !strings.HasPrefix(s.told[0], "bea: ") {
@@ -161,7 +161,7 @@ func TestRestoringADocItsOwnerDeletedTurnsOffItsGuestLinks(t *testing.T) {
 
 	s := &stubDocRestore{docs: docs, links: map[string]int64{deleted.String(): 2}}
 	s.install(t)
-	n, err := restoreDocs(asAdmin("sam", "Sam Rivera"), []string{deleted.String(), archived.String(), noLinks.String()}, false)
+	n, err := restoreDocs(asAdmin("sam", "Sam Rivera"), []string{deleted.String(), archived.String(), noLinks.String()}, nil)
 	if err != nil || n != 3 {
 		t.Fatalf("restoring from the list: %d, %v", n, err)
 	}
@@ -175,7 +175,7 @@ func TestRestoringADocItsOwnerDeletedTurnsOffItsGuestLinks(t *testing.T) {
 	// Undoing a run brings back only archived docs, and their links with them.
 	s = &stubDocRestore{docs: docs}
 	s.install(t)
-	if _, err := restoreDocs(asAdmin("sam", "Sam Rivera"), []string{archived.String()}, true); err != nil {
+	if _, err := restoreDocs(asAdmin("sam", "Sam Rivera"), []string{archived.String()}, &archiveWindow{}); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"restore"}; !slices.Equal(s.steps, want) || len(s.told) != 0 {
@@ -185,7 +185,7 @@ func TestRestoringADocItsOwnerDeletedTurnsOffItsGuestLinks(t *testing.T) {
 	// An owner restoring their own doc is told nothing; its links still go.
 	s = &stubDocRestore{docs: docs[:1], links: map[string]int64{deleted.String(): 1}}
 	s.install(t)
-	if _, err := restoreDocs(asAdmin("dana", "Dana Whitfield"), []string{deleted.String()}, false); err != nil {
+	if _, err := restoreDocs(asAdmin("dana", "Dana Whitfield"), []string{deleted.String()}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"read", "links off " + deleted.String(), "restore"}; !slices.Equal(s.steps, want) || len(s.told) != 0 {
@@ -207,7 +207,7 @@ func TestADocWhoseLinksStayOnStaysDeleted(t *testing.T) {
 	}
 	s := &stubDocRestore{docs: docs, linksErr: map[string]error{stuck.String(): errors.New("postgres is down")}}
 	s.install(t)
-	n, err := restoreDocs(asAdmin("sam", "Sam Rivera"), []string{stuck.String(), archived.String()}, false)
+	n, err := restoreDocs(asAdmin("sam", "Sam Rivera"), []string{stuck.String(), archived.String()}, nil)
 	if err == nil || n != 1 {
 		t.Errorf("restoring with one doc's links stuck on: %d, %v; want the other doc restored and an error", n, err)
 	}
@@ -217,7 +217,7 @@ func TestADocWhoseLinksStayOnStaysDeleted(t *testing.T) {
 
 	s = &stubDocRestore{docs: docs, readErr: errors.New("the graph did not answer")}
 	s.install(t)
-	if n, err := restoreDocs(asAdmin("sam", "Sam Rivera"), []string{stuck.String(), archived.String()}, false); err == nil || n != 0 || len(s.restoreAsks) != 0 {
+	if n, err := restoreDocs(asAdmin("sam", "Sam Rivera"), []string{stuck.String(), archived.String()}, nil); err == nil || n != 0 || len(s.restoreAsks) != 0 {
 		t.Errorf("restoring docs that can't be read: %d, %v, restore asked %v; want nothing restored and an error", n, err, s.restoreAsks)
 	}
 }
@@ -236,5 +236,28 @@ func TestTheOwnerIsToldWhoRestoredTheDocAndThatItsLinksAreOff(t *testing.T) {
 		if heading != "Your doc was restored" || body != c.want {
 			t.Errorf("%q, %q", heading, body)
 		}
+	}
+}
+
+// An undo of a docs run counts as left the run's docs deleted again since:
+// by their owners (no archive mark) or by a later run (a deletion time after
+// the run's window). A doc archived at either end of the window is the run's,
+// and a live one is nobody's to leave.
+func TestAnUndoCountsTheDocsDeletedSinceItsRun(t *testing.T) {
+	from := time.Date(2026, 12, 6, 9, 30, 0, 0, time.UTC)
+	to := from.Add(3 * time.Second)
+	at := func(t time.Time) *time.Time { return &t }
+	zero := time.Time{}
+	docs := []*dgraphStruct.DgraphDoc{
+		{Uuid: "atStart", DeletedAt: at(from), ArchivedAt: at(from)},
+		{Uuid: "atEnd", DeletedAt: at(to), ArchivedAt: at(to)},
+		{Uuid: "live", DeletedAt: &zero},
+		nil,
+		{Uuid: "byItsOwner", DeletedAt: at(to.Add(time.Hour))},
+		{Uuid: "byALaterRun", DeletedAt: at(to.Add(time.Microsecond)), ArchivedAt: at(to.Add(time.Microsecond))},
+		{Uuid: "byAnEarlierRun", DeletedAt: at(from.Add(-time.Microsecond)), ArchivedAt: at(from.Add(-time.Microsecond))},
+	}
+	if got := deletedSinceRun(docs, archiveWindow{From: from, To: to}); got != 3 {
+		t.Errorf("the undo counts %d left; want 3: the owner's, the later run's and the earlier run's", got)
 	}
 }

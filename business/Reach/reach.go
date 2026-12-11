@@ -93,6 +93,9 @@ var (
 		return channelLevels.MemberIDs(ctx, channel, MaxReach)
 	}
 	readPeople = userDomain.GetActiveDgraphUsersByUUIDsLight
+	// devicesOf fills the people read with their live device counts, which
+	// "here" needs: one Redis pipeline for the whole list (H2-E1).
+	devicesOf  = userDomain.DevicesConnectedOf
 	readTeams  = teamDomain.TeamsWithMembers
 	membersMay = func(ctx context.Context, channel string) bool {
 		return policyBusiness.Policies.BoolIn(ctx, policyBusiness.ChatBroadcastMembers, policyBusiness.Scope{Kind: policyBusiness.ScopeChannel, ID: channel})
@@ -162,6 +165,7 @@ func HereOf(ctx context.Context, ids []string) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
+	devicesOf(ctx, people...)
 	for _, p := range people {
 		if presenceBusiness.Here(p) {
 			out[strings.ToLower(p.Uuid)] = true
@@ -282,6 +286,9 @@ func reached(ctx context.Context, in []string, asked Asked, who *userModels.User
 	people, err := readPeople(ctx, ids)
 	if err != nil {
 		return nil, err
+	}
+	if here && !all {
+		devicesOf(ctx, people...)
 	}
 	out := make([]*dgraphStruct.DgraphUser, 0, len(people))
 	for _, p := range people {

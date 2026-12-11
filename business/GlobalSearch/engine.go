@@ -417,12 +417,15 @@ func withExact(first *openSearchStruct.GlobalSearchOpenSearchResp, page []*openS
 
 // keepPage is a page without the hits the graph says the asker can't open
 // now, or whose content is gone: every check today's search makes. The read
-// checks run at once (keepReadable).
+// checks run at once (keepReadable); the rows check names the rows it keeps
+// from the same reads, so naming them reads nothing more (nameTableRows).
 func keepPage(ctx context.Context, reach Reach, hits []*openSearchStruct.GlobalSearchOpenSearchResp) []*openSearchStruct.GlobalSearchOpenSearchResp {
 	hits = keepLiveHits(ctx, hits)
 	hits = demoPeopleHits(reach.Email, hits)
-	hits = keepReadable(ctx, hits, readChecks(reach))
+	rows := &pageRows{}
+	hits = keepReadable(ctx, hits, readChecks(reach, rows))
 	showNextInstances(ctx, hits)
+	nameTableRows(hits, rows)
 	return hits
 }
 
@@ -451,6 +454,10 @@ func kindOfHit(h *openSearchStruct.GlobalSearchOpenSearchResp) string {
 		return KindTeam
 	case openSearchStruct.USER_TYPE:
 		return KindPerson
+	case openSearchStruct.TABLE_TYPE:
+		return KindTable
+	case openSearchStruct.TABLE_ROW_TYPE:
+		return KindRow
 	}
 	return ""
 }
@@ -497,9 +504,13 @@ func sourceQuery(s source, reach Reach, p part) map[string]any {
 // event's notes, the people it is theirs to see and its guests' names (who is
 // invited is the event's to show, as its guests may see), and a transcript
 // line's call session key and room (what its reach is checked by; the player
-// needs neither).
+// needs neither), and a table row's cells (its highlight shows what matched)
+// and its table's creator. Whether a table is shown to the workspace is
+// returned on its hit and its rows' (table_public, row_table_public): whoever
+// a page keeps them for may open the table, and the answer says it as the
+// table's settings do.
 var unreturned = []string{"doc_body", "board_text", "event_notes", "event_people", "event_guest_names",
-	"transcript_session_key", "transcript_room"}
+	"transcript_session_key", "transcript_room", "row_text", "row_table_created_by"}
 
 // highlight marks what matched, as the search page shows it.
 var highlight = map[string]any{
@@ -512,6 +523,7 @@ var highlight = map[string]any{
 		"team_name": map[string]any{}, "ch_name": map[string]any{}, "user_name": map[string]any{},
 		"event_title": map[string]any{}, "event_notes": map[string]any{}, "event_location": map[string]any{},
 		"board_text": map[string]any{}, "transcript_text": map[string]any{},
+		"table_name": map[string]any{}, "table_description": map[string]any{}, "row_title": map[string]any{}, "row_text": map[string]any{},
 	},
 }
 

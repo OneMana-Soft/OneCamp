@@ -205,6 +205,7 @@ func (p *Provider) plan(ctx context.Context, tok string, job uuid.UUID, ids []st
 // its text reads, and its sheets.
 type meta struct {
 	Properties struct {
+		Title    string `json:"title"`
 		Locale   string `json:"locale"`
 		TimeZone string `json:"timeZone"`
 	} `json:"properties"`
@@ -221,7 +222,7 @@ type meta struct {
 	} `json:"sheets"`
 }
 
-const metaFields = "properties(locale,timeZone),sheets(properties(title,hidden,sheetType,gridProperties(rowCount)))"
+const metaFields = "properties(title,locale,timeZone),sheets(properties(title,hidden,sheetType,gridProperties(rowCount)))"
 
 func (p *Provider) spreadsheet(ctx context.Context, tok, id string) (*meta, error) {
 	var m meta
@@ -263,11 +264,14 @@ func (p *Provider) base(ctx context.Context, tok, id string, read func(rows int)
 	// A typed cell says what it holds; the locale only says how a text cell
 	// that looks like a day reads (03/04/2026 is 4 March in en_US).
 	opts := dataTableBusiness.SheetOptions{Signs: formula.PlainSigns, DayFirst: m.Properties.Locale != "en_US", Zone: zone}
-	return dataTableBusiness.SheetsBase(sheets, opts, func(done, _ int) {
+	b, err := dataTableBusiness.SheetsBase(sheets, opts, func(done, _ int) {
 		if read != nil {
 			read(done)
 		}
 	})
+	// Its sheets are made in a base of the spreadsheet's name.
+	b.Name = m.Properties.Title
+	return b, err
 }
 
 // gridPage is one read of a sheet's rows.

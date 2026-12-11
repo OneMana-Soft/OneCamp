@@ -94,8 +94,9 @@ func ListWorkspaceMemory(ctx context.Context, userInfo *userModels.UserInfo, kin
 		Counts: counts,
 	}
 	resolver := newScopeResolver(userInfo)
+	loc, _ := readerZone(ctx)
 	for _, it := range items {
-		v := toMemoryView(it)
+		v := toMemoryView(it, loc)
 		resolver.enrich(&v)
 		resp.Items = append(resp.Items, v)
 	}
@@ -292,7 +293,8 @@ func CaptureWorkspaceMemory(ctx context.Context, userInfo *userModels.UserInfo, 
 		// Persisted fine; just couldn't reload. Synthesize a minimal view.
 		return &adapter.MemoryItemView{ID: id.String(), Kind: kind, Content: content, Status: memoryModels.StatusOpen, Confidence: 100}, nil
 	}
-	v := toMemoryView(created)
+	loc, _ := readerZone(ctx)
+	v := toMemoryView(created, loc)
 	newScopeResolver(userInfo).enrich(&v)
 	return &v, nil
 }
@@ -357,8 +359,8 @@ func UpdateWorkspaceMemoryDue(ctx context.Context, userInfo *userModels.UserInfo
 
 	var dueAt *time.Time
 	if d := strings.TrimSpace(due); d != "" {
-		t, perr := time.Parse("2006-01-02", d)
-		if perr != nil {
+		t, ok := memoryDueAt(d)
+		if !ok {
 			return fmt.Errorf("invalid due date, expected YYYY-MM-DD")
 		}
 		dueAt = &t
@@ -504,7 +506,9 @@ func (s *memoryScopes) readable(items []*memoryModels.MemoryItem) []*memoryModel
 	return out
 }
 
-func toMemoryView(it *memoryModels.MemoryItem) adapter.MemoryItemView {
+// loc is the reader's zone (readerZone): the owner's on the pages that show
+// a commitment's staleness, which are their own.
+func toMemoryView(it *memoryModels.MemoryItem, loc *time.Location) adapter.MemoryItemView {
 	v := adapter.MemoryItemView{
 		ID:         it.ID.String(),
 		Kind:       it.Kind,
@@ -521,11 +525,11 @@ func toMemoryView(it *memoryModels.MemoryItem) adapter.MemoryItemView {
 		v.OwnerID = it.OwnerID.String()
 	}
 	if it.DueAt != nil {
-		v.DueAt = it.DueAt.Format("2006-01-02")
+		v.DueAt = memoryDueDay(*it.DueAt).String()
 	}
 	// A commitment overdue past needing its person now: the memory page asks
 	// "Still relevant?" of it (commitmentIsStale).
-	v.Stale = commitmentIsStale(it, time.Now())
+	v.Stale = commitmentIsStale(it, time.Now(), loc)
 	if it.ChannelUUID != nil {
 		v.ChannelUUID = it.ChannelUUID.String()
 	}

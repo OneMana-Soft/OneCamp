@@ -55,7 +55,7 @@ func TestPriyaToSendTheDeckByFridayIsOneTask(t *testing.T) {
 		t.Fatalf("got %+v", res)
 	}
 	got := res.Tasks[0]
-	if got.Title != "Send the deck" || got.AssigneeUUID != "u-priya" || got.AssigneeName != "Priya Nair" || got.Due != "2026-10-16T17:00:00Z" || got.Priority != "high" {
+	if got.Title != "Send the deck" || got.AssigneeUUID != "u-priya" || got.AssigneeName != "Priya Nair" || got.Due != "2026-10-16T12:00:00Z" || got.Priority != "high" {
 		t.Errorf("task: %+v", got)
 	}
 	if got.BlockID != "b-priya" || got.Quote != "Priya to send the deck by Friday" {

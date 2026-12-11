@@ -74,34 +74,6 @@ func GetLastSeenChannel(ctx context.Context, userID, channelID uuid.UUID) (lastS
 	return lastSeen, true, nil
 }
 
-// GetAllLastSeenChannelsForUser returns a map of channel_id → last-seen for
-// every channel the user has a row for, in ONE query. Used by activity
-// triage to demote items the user has already viewed without N round-trips.
-func GetAllLastSeenChannelsForUser(ctx context.Context, userID uuid.UUID) (map[string]time.Time, error) {
-	cctx, cancel := context.WithTimeout(ctx, postgresInit.DBConn.DBTimeout)
-	defer cancel()
-
-	rows, err := postgresInit.DBConn.SqlDB.QueryContext(cctx,
-		`SELECT channel_id, user_last_seen FROM last_seen_channel WHERE user_id = $1`, userID)
-	if err != nil {
-		helpers.LogErrorWithContext(cctx,
-			"models/GetAllLastSeenChannelsForUser failed err: %+v", err)
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make(map[string]time.Time)
-	for rows.Next() {
-		var chID uuid.UUID
-		var ts time.Time
-		if err := rows.Scan(&chID, &ts); err != nil {
-			return nil, err
-		}
-		out[chID.String()] = ts
-	}
-	return out, rows.Err()
-}
-
 // TimeOfNthNewest runs a query answering one created_at (the Nth newest of
 // some messages), and reports whether there was one.
 func TimeOfNthNewest(ctx context.Context, query string, args ...interface{}) (at time.Time, ok bool, err error) {

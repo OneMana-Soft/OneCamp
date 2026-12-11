@@ -1,14 +1,20 @@
 package helpers
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"io"
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // No compose file may name an image whose contents can change without anyone deciding they should.
@@ -40,7 +46,8 @@ import (
 // for it, but it is also unreadable at a glance and it breaks when upstream prunes it — a loud failure
 // in a customer's install. Versions are legible in review, reproducible in practice, and the thing an
 // operator actually reasons about. tinyproxy is pinned by digest precisely because it is the exception:
-// upstream publishes exactly one tag, so there is no version to name.
+// upstream publishes exactly one tag, so there is no version to name. TestEveryDigestPinStillResolves
+// makes a pruned digest the release gate's failure rather than the customer's.
 const (
 	// floatingLatest is the tag Docker assumes when none is given, which is why a bare `image: foo/bar`
 	// is the same fault as writing it out.
@@ -104,7 +111,12 @@ type imageSite struct {
 // passing, which is the only way that class of bug surfaces.
 //
 // A colon before the last slash is a registry port (registry:5000/image), not a tag.
+//
+// A reference written whole as ${NAME:-<ref>} is read as <ref>, which is what compose runs whenever
+// NAME is unset or empty: the form an image pinned by digest alone takes so that a pruned pin can fall
+// back to its floating tag (scripts/floating-only-images.txt).
 func splitRef(ref string) (repo, version string, hasVersion bool) {
+	ref = wholeRefDefault(ref)
 	if at := strings.Index(ref, "@"); at >= 0 {
 		return ref[:at], ref[at+1:], true
 	}
@@ -123,6 +135,30 @@ func splitRef(ref string) (repo, version string, hasVersion bool) {
 		}
 	}
 	return ref, "", false
+}
+
+// wholeRefDefault returns <ref> for a reference written whole as ${NAME:-<ref>}, and ref otherwise.
+// The opening brace has to be the one that closes last: ${A:-x}:${B:-y} also starts with ${ and ends
+// with }, and it is a repository and a tag, each from a variable, not one reference.
+func wholeRefDefault(ref string) string {
+	m := varWithDefault.FindStringSubmatch(ref)
+	if m == nil {
+		return ref
+	}
+	depth := 0
+	for i := 0; i < len(ref); i++ {
+		switch {
+		case strings.HasPrefix(ref[i:], "${"):
+			depth++
+			i++
+		case ref[i] == '}':
+			depth--
+			if depth == 0 && i != len(ref)-1 {
+				return ref
+			}
+		}
+	}
+	return m[1]
 }
 
 // repository returns the image name without its tag or digest.
@@ -343,6 +379,222 @@ func TestComposeImageVersionsAgreeAcrossFiles(t *testing.T) {
 	}
 }
 
+// Every image pinned by digest must still exist on its registry, and only the registry can say so.
+//
+// V-1382 (21 Nov 2026): hwdsl2/whisper-server was pinned to a manifest digest that upstream had since
+// pruned. Every offline guard here passed (the line was pinned, both stacks agreed), while `make
+// stt_up` failed at the pull on every host without a cached copy, the demo's included. An upstream
+// that publishes only `latest` replaces old manifests, so a digest that was immutable can still vanish.
+//
+// Offline it skips: unit runs have no network, and a registry outage must not fail a commit.
+// scripts/check-image-pins.sh runs it with IMAGE_PINS_ONLINE=1, and scripts/release-check.sh runs that.
+func TestEveryDigestPinStillResolves(t *testing.T) {
+	if os.Getenv("IMAGE_PINS_ONLINE") != "1" {
+		t.Skip("asks the registries: run scripts/check-image-pins.sh")
+	}
+
+	// reference -> where it is written, so each distinct digest is asked about once.
+	where := digestPinRefs(imageSites(t))
+	refs := slices.Sorted(maps.Keys(where))
+
+	for _, ref := range refs {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		var stderr bytes.Buffer
+		cmd := exec.CommandContext(ctx, "docker", "manifest", "inspect", ref)
+		cmd.Stdout, cmd.Stderr = io.Discard, &stderr
+		err := cmd.Run()
+		cancel()
+		if err != nil {
+			t.Errorf("%s does not resolve (%v: %s), so every host without a cached copy fails at the "+
+				"pull. Written at %s. Re-pin it to the digest a published tag carries today, in every "+
+				"file at once, and say in the comment which tag and when.",
+				ref, err, strings.TrimSpace(stderr.String()), strings.Join(where[ref], ", "))
+			continue
+		}
+		t.Logf("resolves: %s (%s)", ref, strings.Join(where[ref], ", "))
+	}
+	t.Logf("%d digest pins asked about", len(refs))
+}
+
+// digestPinRefs maps every reference pinned by digest to where it is written. It is what
+// TestEveryDigestPinStillResolves asks the registries about, so it must hand back a reference docker
+// can resolve (repository@sha256:...), whichever way the compose line writes it.
+func digestPinRefs(sites []imageSite) map[string][]string {
+	where := map[string][]string{}
+	for _, s := range sites {
+		if v, ok := s.version(); ok && strings.HasPrefix(v, "sha256:") {
+			ref := s.repository() + "@" + v
+			where[ref] = append(where[ref], fmt.Sprintf("%s:%d", s.file, s.line))
+		}
+	}
+	return where
+}
+
+// floatingOnlyImages is the ONE list of images pinned by digest alone, each with the floating tag its
+// publisher keeps. scripts/pull-pinned.sh reads it: when the pinned manifest is gone, it pulls
+// <repository>:<tag> instead and says so in one line.
+//
+// V-1382 (21 Nov 2026) and V-1637 (30 Nov 2026): hwdsl2/whisper-server publishes only latest,
+// latest-amd64, latest-arm64 and cuda, re-pushes them often and prunes the manifests it replaces. Its
+// pin was re-made on 21 Nov and was gone again by 30 Nov, and each time `make stt_up` failed at the pull
+// on every host without a cached copy. Re-pinning sooner does not change that a pin of such a publisher
+// decays within days. cgr.dev/chainguard/minio (latest, latest-dev) and vimagick/tinyproxy (latest)
+// are pinned the same way for the same reason, checked 30 Nov.
+//
+// One "<repository> <floating tag>" per line; # starts a comment.
+const floatingOnlyImages = "../scripts/floating-only-images.txt"
+
+var (
+	// ${<NAME>_IMAGE:-<repository>@sha256:<digest>}: the pin by default, a variable for the fallback to
+	// set, and nothing else in the line.
+	overridableDigestPin = regexp.MustCompile(`^\$\{([A-Z][A-Z0-9_]*_IMAGE):-([a-z0-9][a-z0-9./_-]*)@(sha256:[0-9a-f]{64})\}$`)
+	plainRepository      = regexp.MustCompile(`^[a-z0-9][a-z0-9./_-]*$`)
+	plainTag             = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
+)
+
+// readFloatingOnlyImages returns repository -> floating tag, and what is wrong with the file.
+func readFloatingOnlyImages() (map[string]string, []string) {
+	raw, err := os.ReadFile(floatingOnlyImages)
+	if err != nil {
+		return nil, []string{fmt.Sprintf("%s cannot be read (%v): there is no list for the fallback to read",
+			floatingOnlyImages, err)}
+	}
+	registry, problems := map[string]string{}, []string(nil)
+	for i, line := range strings.Split(string(raw), "\n") {
+		if c := strings.Index(line, "#"); c >= 0 {
+			line = line[:c]
+		}
+		f := strings.Fields(line)
+		switch {
+		case len(f) == 0:
+			continue
+		case len(f) != 2 || !plainRepository.MatchString(f[0]) || !plainTag.MatchString(f[1]):
+			problems = append(problems, fmt.Sprintf("%s:%d is not \"<repository> <floating tag>\": %q",
+				floatingOnlyImages, i+1, strings.TrimSpace(line)))
+		case registry[f[0]] != "":
+			problems = append(problems, fmt.Sprintf("%s:%d lists %s twice", floatingOnlyImages, i+1, f[0]))
+		default:
+			registry[f[0]] = f[1]
+		}
+	}
+	return registry, problems
+}
+
+// An image pinned by digest alone must be able to fall back to its floating tag.
+//
+// A digest names no version, so the only reason to write one is a publisher with no version to name,
+// and that publisher prunes. Each such pin is written ${<NAME>_IMAGE:-<repository>@sha256:<digest>}, so
+// the fallback can hand compose another reference without editing the file, and listed in
+// floatingOnlyImages, so the fallback knows which tag to use. A pin with a tag (repo:tag@sha256:...)
+// names a version and is not this case.
+func TestDigestOnlyPinsCanFallBackToTheirFloatingTag(t *testing.T) {
+	registry, problems := readFloatingOnlyImages()
+
+	used := map[string]bool{}
+	variables := map[string]map[string][]string{} // repository -> variable -> where
+	for _, s := range imageSites(t) {
+		v, ok := s.version()
+		if !ok || !strings.HasPrefix(v, "sha256:") {
+			continue
+		}
+		repo := s.repository()
+		if strings.Contains(repo[strings.LastIndex(repo, "/")+1:], ":") {
+			continue // repo:tag@sha256:...: the tag is the version
+		}
+		where := fmt.Sprintf("%s:%d (%s)", s.file, s.line, s.service)
+		m := overridableDigestPin.FindStringSubmatch(s.ref)
+		if m == nil {
+			problems = append(problems, fmt.Sprintf("%s writes %s; write ${<NAME>_IMAGE:-%s@%s} so the "+
+				"fallback can replace it when the publisher prunes the manifest", where, s.ref, repo, v))
+		} else {
+			if variables[repo] == nil {
+				variables[repo] = map[string][]string{}
+			}
+			variables[repo][m[1]] = append(variables[repo][m[1]], where)
+		}
+		if _, ok := registry[repo]; ok {
+			used[repo] = true
+		} else {
+			problems = append(problems, fmt.Sprintf("%s pins %s by digest alone, and %s does not list it, "+
+				"so a pruned manifest fails the install with nothing to fall back to", where, repo,
+				floatingOnlyImages))
+		}
+	}
+
+	for _, repo := range slices.Sorted(maps.Keys(registry)) {
+		if !used[repo] {
+			problems = append(problems, fmt.Sprintf("%s lists %s, which no compose file pins by digest: "+
+				"remove the line", floatingOnlyImages, repo))
+		}
+	}
+	owner := map[string]string{} // variable -> repository
+	for _, repo := range slices.Sorted(maps.Keys(variables)) {
+		names := slices.Sorted(maps.Keys(variables[repo]))
+		if len(names) > 1 {
+			problems = append(problems, fmt.Sprintf("%s is overridden by %d variables (%s): one image, one "+
+				"variable, or the fallback sets one and compose reads another", repo, len(names),
+				strings.Join(names, ", ")))
+		}
+		for _, n := range names {
+			if other, ok := owner[n]; ok {
+				problems = append(problems, fmt.Sprintf("%s names both %s and %s", n, other, repo))
+			}
+			owner[n] = repo
+		}
+	}
+
+	if len(problems) > 0 {
+		t.Errorf("%d problem(s) with images pinned by digest alone:\n  %s", len(problems),
+			strings.Join(problems, "\n  "))
+	}
+}
+
+// The image parser must read the overridable form the way it reads a bare pin: the repository is the
+// repository, the version is the digest, and the reference asked about is one docker can resolve.
+// Otherwise ${WHISPER_IMAGE:-hwdsl2/whisper-server@sha256:...} reads as a repository called
+// "${WHISPER_IMAGE:-hwdsl2/whisper-server", every guard keyed by repository stops matching it, and the
+// release check asks the registry about a string with a brace in it.
+func TestDigestPinParsingReadsTheOverridableForm(t *testing.T) {
+	const d = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	cases := []struct {
+		ref, repo, version, asked string
+		floating                  bool
+	}{
+		{ref: "vimagick/tinyproxy@" + d, repo: "vimagick/tinyproxy", version: d, asked: "vimagick/tinyproxy@" + d},
+		{ref: "${WHISPER_IMAGE:-hwdsl2/whisper-server@" + d + "}", repo: "hwdsl2/whisper-server", version: d,
+			asked: "hwdsl2/whisper-server@" + d},
+		{ref: "${MINIO_IMAGE:-cgr.dev/chainguard/minio@" + d + "}", repo: "cgr.dev/chainguard/minio",
+			version: d, asked: "cgr.dev/chainguard/minio@" + d},
+		{ref: "redis:8.6.7", repo: "redis", version: "8.6.7"},
+		{ref: "ollama/ollama:${OLLAMA_IMAGE_TAG:-0.21.2}", repo: "ollama/ollama",
+			version: "${OLLAMA_IMAGE_TAG:-0.21.2}"},
+		// The overridable form must not become a way to float: a default of :latest, or of no tag at all,
+		// is the fault TestNoComposeImageFloats exists for.
+		{ref: "${WHISPER_IMAGE:-hwdsl2/whisper-server:latest}", repo: "hwdsl2/whisper-server",
+			version: "latest", floating: true},
+	}
+	for _, c := range cases {
+		s := imageSite{file: "case.yml", line: 1, service: "case", ref: c.ref}
+		if got := s.repository(); got != c.repo {
+			t.Errorf("%s: repository %q, want %q", c.ref, got, c.repo)
+		}
+		if got, _ := s.version(); got != c.version {
+			t.Errorf("%s: version %q, want %q", c.ref, got, c.version)
+		}
+		if got, _ := isFloating(s); got != c.floating {
+			t.Errorf("%s: floating %v, want %v", c.ref, got, c.floating)
+		}
+		asked := slices.Sorted(maps.Keys(digestPinRefs([]imageSite{s})))
+		want := []string{}
+		if c.asked != "" {
+			want = []string{c.asked}
+		}
+		if !slices.Equal(asked, want) {
+			t.Errorf("%s: the release check asks the registry about %q, want %q", c.ref, asked, want)
+		}
+	}
+}
+
 // pairedImages must carry the same version as each other, because the software says so.
 //
 // distribute-compose.yml has carried this instruction as a comment on the image line for as long as the
@@ -448,5 +700,40 @@ func TestTraefikCanReadTheDockerDaemon(t *testing.T) {
 	if found == 0 {
 		t.Fatal("no compose file names a traefik image, so this guard checks nothing. If the proxy moved " +
 			"elsewhere, move the floor with it")
+	}
+}
+
+// agentRequirement is one pinned line of livekit-agent/requirements.txt: a
+// package name, optional extras, then == and one exact version.
+var agentRequirement = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])?==[A-Za-z0-9][A-Za-z0-9.+!_-]*$`)
+
+// TestTheAgentRequirementsArePinned keeps every line of the call agent's
+// requirements.txt at an exact version. With the livekit packages unpinned,
+// pip on a fresh image backtracks through their releases for 40 minutes and
+// more (the v2.81.1 VM proof), so `make stt_up`, and an install that turns
+// local AI on, never finishes. Offline: it reads the file and nothing else.
+func TestTheAgentRequirementsArePinned(t *testing.T) {
+	const path = "../livekit-agent/requirements.txt"
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading %s: %v", path, err)
+	}
+	checked := 0
+	for i, line := range strings.Split(string(raw), "\n") {
+		req := strings.TrimSpace(line)
+		if hash := strings.Index(req, "#"); hash >= 0 {
+			req = strings.TrimSpace(req[:hash])
+		}
+		if req == "" {
+			continue
+		}
+		checked++
+		if !agentRequirement.MatchString(req) {
+			t.Errorf("%s:%d: %q is not name==version. Pin it to one exact version: an unpinned line lets pip "+
+				"backtrack for 40+ minutes on a fresh agent build, and `make stt_up` never finishes", path, i+1, req)
+		}
+	}
+	if checked == 0 {
+		t.Fatalf("%s has no requirement lines, so this guard checks nothing", path)
 	}
 }

@@ -35,15 +35,15 @@ func TestSavingAnA2AAgentReadsItsCard(t *testing.T) {
 		}
 		return &ai.A2ACard{Name: "Notes", Endpoint: "https://a.example/rpc", ProtocolVersion: "1.0"}, nil
 	}
-	raw, err := resolveRemoteCard(context.Background(), model.RemoteA2A, "https://a.example", "", "s", true)
+	raw, err := resolveRemoteCard(context.Background(), model.RemoteA2A, "https://a.example", "", "s", true, nil)
 	var card ai.A2ACard
 	if err != nil || json.Unmarshal(raw, &card) != nil || card.Endpoint != "https://a.example/rpc" {
 		t.Fatalf("card not stored: %s %v", raw, err)
 	}
-	if _, err := resolveRemoteCard(context.Background(), model.RemoteA2A, "https://bad.example", "", "s", true); err == nil || !strings.Contains(err.Error(), "404") {
+	if _, err := resolveRemoteCard(context.Background(), model.RemoteA2A, "https://bad.example", "", "s", true, nil); err == nil || !strings.Contains(err.Error(), "404") {
 		t.Fatalf("a bad address must fail with the reason: %v", err)
 	}
-	if raw, err := resolveRemoteCard(context.Background(), model.RemoteAGUI, "https://x", "", "", true); raw != nil || err != nil {
+	if raw, err := resolveRemoteCard(context.Background(), model.RemoteAGUI, "https://x", "", "", true, nil); raw != nil || err != nil {
 		t.Fatal("AG-UI agents have no card")
 	}
 }

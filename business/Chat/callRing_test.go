@@ -98,7 +98,8 @@ func TestWhatStopsACallRinging(t *testing.T) {
 	}{
 		{resourceEventBusiness.CallJoined, "dm", true},
 		{resourceEventBusiness.CallEnded, "group", true},
-		{resourceEventBusiness.CallJoined, "channel", false},
+		{resourceEventBusiness.CallJoined, "channel", true},
+		{resourceEventBusiness.CallEnded, "channel", true},
 		{resourceEventBusiness.CallEnded, "meeting", false},
 		{resourceEventBusiness.CallStarted, "dm", false},
 		{resourceEventBusiness.CallLeft, "dm", false},

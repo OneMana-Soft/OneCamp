@@ -1,0 +1,100 @@
+package fixture
+
+// One positive per shape of class C28: a failed module read answered as a
+// refusal, with nothing logged. readFailureRefusalGuard_test.go must flag each
+// "POS" func here and nothing else.
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+
+	taskBusiness "github.com/akashc777/OneCamp/business/Task"
+	channelDomain "github.com/akashc777/OneCamp/domain/Channel"
+	"github.com/akashc777/OneCamp/helpers"
+	postModels "github.com/akashc777/OneCamp/models/dgraph/Post"
+	"github.com/akashc777/OneCamp/models/pgexec"
+	ai "github.com/akashc777/OneCamp/services/AI"
+)
+
+// POS the err alone, a model read, a refusing sentinel.
+func posSentinel(ctx context.Context, id string) error {
+	p, err := postModels.GetPost(ctx, id)
+	if err != nil {
+		return ErrNotFound
+	}
+	_ = p
+	return nil
+}
+
+// POS ||'d with the missing check, a business read, a typed refusal.
+func posTypedRefusal(ctx context.Context, id string) error {
+	t, err := taskBusiness.GetDgraphBasicTaskInfo(ctx, id)
+	if err != nil || t == nil {
+		return &StatusRefusal{Reason: "that task is gone"}
+	}
+	return nil
+}
+
+// POS a domain read answered as ai.ForPeople(404).
+func posForPeople(ctx context.Context, id, me string) error {
+	ch, err := channelDomain.GetBasicDgraphChannelInfoByUUID(ctx, id, me)
+	if err != nil || ch == nil {
+		return ai.ForPeople(http.StatusNotFound, "channel not found or you don't have access")
+	}
+	return nil
+}
+
+// POS refusal words with no %w, the err set in the if's init.
+func posWords(ctx context.Context, id string) error {
+	if _, err := postModels.GetPost(ctx, id); err != nil {
+		return fmt.Errorf("that post was not found")
+	}
+	return nil
+}
+
+// POS a route that answers a pgexec read's failure with a 403.
+func posWrite(w http.ResponseWriter, r *http.Request) {
+	n, err := pgexec.Count(r.Context(), "members", "x")
+	if err != nil || n == 0 {
+		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": "you are not a member of this channel"})
+		return
+	}
+}
+
+// POS a local read named load...: http.Error with a 404.
+func posLocalRead(w http.ResponseWriter, r *http.Request) {
+	rec, err := loadRecording(r.Context(), "x")
+	if err != nil || rec == nil {
+		http.Error(w, "recording not found", http.StatusNotFound)
+		return
+	}
+}
+
+// POS a method read named ...Of, answered with a 401 header.
+func (s *server) posMethodRead(w http.ResponseWriter, r *http.Request) {
+	m, err := s.memberOf(r.Context(), "x")
+	if err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	_ = m
+}
+
+// POS the read's err discarded, then an if that refuses.
+func posDiscard(ctx context.Context, id string) error {
+	p, _ := postModels.GetPost(ctx, id)
+	if p == nil {
+		return ErrNoSuchPost
+	}
+	return nil
+}
+
+// POS a bool access check that answers no when its read fails, unlogged.
+func canSeePost(ctx context.Context, id string) bool {
+	p, err := postModels.GetPost(ctx, id)
+	if err != nil {
+		return false
+	}
+	return p != nil
+}

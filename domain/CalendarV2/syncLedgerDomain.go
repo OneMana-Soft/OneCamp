@@ -11,7 +11,10 @@ const ledgerProviders = `provider IN ('google', 'microsoft')`
 // people still here: $1 a state and $2 a provider (empty for any), $3 links
 // after the first $4, oldest first. Each comes with how many of its changes
 // the provider refused, and how many of its person's calendar.sync outbox
-// entries died (an entry names its event; the event's owner is the person).
+// entries died (an entry names its event; the event's owner is the person),
+// and how many of its sync conflicts are open (a count only: an admin never
+// reads a conflict's fields), on events not deleted since, as its owner's
+// list (SyncConflictsOf) has them.
 // One statement: the counts are aggregates over the page's links and people
 // only, joined to it, never a read per link.
 const SyncLedger = `WITH page AS (
@@ -24,10 +27,14 @@ const SyncLedger = `WITH page AS (
 	dead AS (SELECT e.created_by, count(*) AS n FROM outbox o
 		JOIN events e ON e.id = CASE WHEN o.topic = 'calendar.sync' THEN (o.entities->>'event')::uuid END
 		WHERE o.topic = 'calendar.sync' AND o.state = 'dead' AND e.created_by IN (SELECT person_id FROM page)
-		GROUP BY e.created_by)
-	SELECT ` + SyncLinkColumns + `, COALESCE(refused.n, 0), COALESCE(dead.n, 0) FROM page
+		GROUP BY e.created_by),
+	conflicts AS (SELECT c.link_id, count(*) AS n FROM calendar_sync_conflicts c
+		WHERE c.resolved_at IS NULL AND c.link_id IN (SELECT id FROM page)
+		  AND EXISTS (SELECT 1 FROM events e WHERE e.id = c.event_id AND e.deleted_at IS NULL) GROUP BY c.link_id)
+	SELECT ` + SyncLinkColumns + `, COALESCE(refused.n, 0), COALESCE(dead.n, 0), COALESCE(conflicts.n, 0) FROM page
 		LEFT JOIN refused ON refused.link_id = page.id
 		LEFT JOIN dead ON dead.created_by = page.person_id
+		LEFT JOIN conflicts ON conflicts.link_id = page.id
 		ORDER BY page.listed_at, page.id`
 
 // BreakSyncLinkByAdmin is an admin's break of a Google or Outlook link ($1),

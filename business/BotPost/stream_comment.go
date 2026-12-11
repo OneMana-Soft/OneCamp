@@ -31,10 +31,12 @@ import (
 	"time"
 
 	commentBusiness "github.com/akashc777/OneCamp/business/Comment"
+	linkPreviewBusiness "github.com/akashc777/OneCamp/business/LinkPreview"
 	mqttBusiness "github.com/akashc777/OneCamp/business/Mqtt"
 	refsBusiness "github.com/akashc777/OneCamp/business/Refs"
 	userBusiness "github.com/akashc777/OneCamp/business/User"
 	commentDomain "github.com/akashc777/OneCamp/domain/Comment"
+	messageDomain "github.com/akashc777/OneCamp/domain/Message"
 	postDomain "github.com/akashc777/OneCamp/domain/Post"
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
@@ -173,6 +175,8 @@ func (s *PostCommentStream) Finalize(ctx context.Context, finalText string) (*Re
 		}
 		s.publishCreate(finalHTML)
 	} else {
+		// A card a channel admin took off while it streamed stays off.
+		finalHTML = linkPreviewBusiness.KeepOff(ctx, messageDomain.CommentText, s.commentUUID, finalHTML)
 		if err := s.writeComment(ctx, finalHTML, false); err != nil {
 			return nil, err
 		}

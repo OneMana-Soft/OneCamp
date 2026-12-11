@@ -87,8 +87,8 @@ func TestDeployedPostgresHasSharedMemoryForParallelReads(t *testing.T) {
 			}
 			sort.Strings(offenders)
 			if len(offenders) > 0 {
-				t.Errorf("%d Postgres service(s) would run their parallel reads out of /dev/shm (SQLSTATE 53100, "+
-					"V-525). Set shm_size to at least %dM:\n  %s", len(offenders), postgresShmFloor>>20, strings.Join(offenders, "\n  "))
+				t.Errorf("%d Postgres service(s) would run their parallel reads out of /dev/shm (SQLSTATE 53100). "+
+					"Set shm_size to at least %dM:\n  %s", len(offenders), postgresShmFloor>>20, strings.Join(offenders, "\n  "))
 			}
 		})
 	}

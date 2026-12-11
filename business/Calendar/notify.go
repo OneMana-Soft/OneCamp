@@ -278,6 +278,12 @@ func (s *service) notice(ctx context.Context, actor *model.UserInfo, kind, ref s
 		noticeUpdated:   notificationBusiness.EventCalendarUpdated,
 		noticeCancelled: notificationBusiness.EventCalendarCancelled,
 	}[kind]
+	// An invitation or a change is asked again of the event at the send; a
+	// cancellation is for those taken off it.
+	var about *notificationBusiness.About
+	if kind != noticeCancelled {
+		about = eventAbout(ref)
+	}
 	for zone, ids := range byZone {
 		loc, err := loadZone(zone)
 		if err != nil {
@@ -292,7 +298,7 @@ func (s *service) notice(ctx context.Context, actor *model.UserInfo, kind, ref s
 		tellNotice(ctx, notificationBusiness.Notice{
 			Kind: kind, ResourceKind: KindEvent, ResourceUUID: t.event.ID.String(), ResourceTitle: ev.Title,
 			Actor: &actorUser, Data: data, DedupKey: key,
-			Title: title, Body: body, Path: eventPath(ref), Email: email,
+			Title: title, Body: body, Path: eventPath(ref), Email: email, About: about,
 			Push: &notificationBusiness.Push{Type: firebaseInit.FIREBASE_PUSH_DATA_TYPE_CALENDAR, ID: ref, Tag: "calendar:" + ref},
 		}, recipients)
 	}
@@ -437,9 +443,16 @@ func (s *service) answerNotice(ctx context.Context, actor *model.UserInfo, ref s
 		Push: &notificationBusiness.Push{Type: firebaseInit.FIREBASE_PUSH_DATA_TYPE_CALENDAR, ID: ref, From: who},
 	}
 	if t.event.EmailOnAnswers {
-		n.Email = notificationBusiness.EventCalendarAnswered
+		n.Email, n.About = notificationBusiness.EventCalendarAnswered, eventAbout(ref)
 	}
 	tellNotice(ctx, n, []notificationBusiness.NoticeRecipient{recipient})
+}
+
+// eventAbout is what an email about the event ref names (an event's uuid or
+// an instance's ref) for the send to ask again: whether its person is still
+// on it and it isn't in the trash (readersOfMany).
+func eventAbout(ref string) *notificationBusiness.About {
+	return &notificationBusiness.About{Kind: notificationBusiness.AboutEvent, Item: ref}
 }
 
 // answerVerb is an answer as a sentence says it ("Jonas is going to …"). Pure.

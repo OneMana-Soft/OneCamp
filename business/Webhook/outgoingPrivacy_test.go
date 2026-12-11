@@ -136,6 +136,21 @@ func TestIDsOnlyCarryNoWords(t *testing.T) {
 	}
 }
 
+// A table's event sent as ids keeps where its change came from, the detail
+// as well as the source (an AI's edit: source "agent", source_detail "ai").
+func TestIDsOnlyKeepWhereAChangeCameFrom(t *testing.T) {
+	data := map[string]interface{}{"table_id": "t1", "table_name": "Salaries", "source": "agent", "source_detail": "ai", "actor_id": "u1"}
+	got := idsOnly(data)
+	for _, key := range []string{"table_id", "source", "source_detail", "actor_id"} {
+		if _, ok := got[key]; !ok {
+			t.Errorf("lost %s: %v", key, got)
+		}
+	}
+	if _, ok := got["table_name"]; ok {
+		t.Errorf("kept the table's name: %v", got)
+	}
+}
+
 // The scope an admin chooses is checked before anything is written.
 func TestAWebhooksScopeIsChecked(t *testing.T) {
 	ctx := context.Background()

@@ -71,8 +71,9 @@ func manageable(ctx context.Context, id uuid.UUID, actor Actor) (*model.McpServe
 
 // validate cleans and checks an input, returning the secret-update intent
 // (whether AuthSecret was provided) so the model can leave a stored secret
-// unchanged on edit.
-func validate(in *ServerInput, addedByAdmin bool) error {
+// unchanged on edit. addedByAdmin and readErr are what the read of whether
+// whoever added the server is an admin answered.
+func validate(ctx context.Context, in *ServerInput, addedByAdmin bool, readErr error) error {
 	in.Name = strings.TrimSpace(in.Name)
 	if in.Name == "" {
 		return fmt.Errorf("name is required")
@@ -90,11 +91,10 @@ func validate(in *ServerInput, addedByAdmin bool) error {
 	// The one address rule, checked now so a refused address is a sentence
 	// on save rather than a failed introspection later. The client checks
 	// again as it connects, which is the check that counts.
-	if _, err := safefetch.CheckEndpoint(in.URL, safefetch.EndpointPolicy(addedByAdmin)); err != nil {
-		if msg := helpers.EndpointRefusal(err, addedByAdmin); msg != "" {
-			return fmt.Errorf("%s", msg)
-		}
-		return fmt.Errorf("url must be a valid http(s) endpoint")
+	if _, err := helpers.ReachRefusedUnless(ctx, "business/AIMCP validate", addedByAdmin, readErr, func(admin bool) error {
+		return urlRefusal(in.URL, admin)
+	}); err != nil {
+		return err
 	}
 
 	if in.Transport == "" {
@@ -168,11 +168,25 @@ func uniqueToolPrefix(ctx context.Context, name string, excludeID uuid.UUID) str
 	return candidate + "_"
 }
 
+// urlRefusal is why a server may not be at url under the one address rule
+// (safefetch.EndpointPolicy) for whoever added it, in words, or nil when it
+// may. The rules that need no lookup: a name is checked as it connects.
+func urlRefusal(url string, addedByAdmin bool) error {
+	_, err := safefetch.CheckEndpoint(url, safefetch.EndpointPolicy(addedByAdmin))
+	if err == nil {
+		return nil
+	}
+	if msg := helpers.EndpointRefusal(err, addedByAdmin); msg != "" {
+		return fmt.Errorf("%s", msg)
+	}
+	return fmt.Errorf("url must be a valid http(s) endpoint")
+}
+
 // CreateServer validates, persists, then introspects + rebuilds the registry.
 // The actor is its creator: an admin's server may be on this server's own
 // network, a member's may not.
 func CreateServer(ctx context.Context, in ServerInput, actor Actor) (*model.McpServer, error) {
-	if err := validate(&in, actor.IsAdmin); err != nil {
+	if err := validate(ctx, &in, actor.IsAdmin, nil); err != nil {
 		return nil, err
 	}
 	createdBy := actor.UserID
@@ -215,7 +229,8 @@ func UpdateServer(ctx context.Context, id uuid.UUID, in ServerInput, updateSecre
 		return nil, err
 	}
 	// What it may reach follows whoever added it, not whoever edits it.
-	if err := validate(&in, creatorIsAdmin(ctx, existing.CreatedBy)); err != nil {
+	admin, readErr := creatorIsAdmin(ctx, existing.CreatedBy)
+	if err := validate(ctx, &in, admin, readErr); err != nil {
 		return nil, err
 	}
 	if in.AuthType == model.AuthNone {
@@ -315,7 +330,11 @@ func TestConnection(ctx context.Context, id uuid.UUID, actor Actor) ([]McpTool, 
 	}
 	tools, terr := introspect(ctx, s)
 	if terr != nil {
-		_ = model.SaveIntrospection(ctx, id, "", terr.Error())
+		// A check whose read failed says nothing about the server: it keeps
+		// its tools and its last error (helpers.IsCheckFailed).
+		if !helpers.IsCheckFailed(terr) {
+			_ = model.SaveIntrospection(ctx, id, "", terr.Error())
+		}
 		return nil, terr
 	}
 	saveIntrospection(ctx, id, tools)
@@ -333,10 +352,7 @@ func introspect(ctx context.Context, s *model.McpServer) ([]McpTool, error) {
 	}
 	tools, err := client.ListTools(ctx)
 	if err != nil {
-		if msg := helpers.EndpointRefusal(err, creatorIsAdmin(ctx, s.CreatedBy)); msg != "" {
-			return nil, fmt.Errorf("could not connect: %s", msg)
-		}
-		return nil, fmt.Errorf("could not connect: %w", err)
+		return nil, client.connectFailed(ctx, err)
 	}
 	return tools, nil
 }
@@ -346,10 +362,14 @@ func introspect(ctx context.Context, s *model.McpServer) ([]McpTool, error) {
 // (last_error) rather than surfaced, since these run in the background.
 func introspectAndRebuild(ctx context.Context, s *model.McpServer) {
 	tools, err := introspect(ctx, s)
-	if err != nil {
+	switch {
+	case err != nil:
+		// A check that failed (helpers.IsCheckFailed) is saved too, in its
+		// plain words: the tools listed before it are no longer known to be
+		// in reach, so none are kept until the next test or edit.
 		_ = model.SaveIntrospection(ctx, s.Id, "", err.Error())
 		helpers.LogErrorWithContext(ctx, "AIMCP introspect server %s failed: %v", s.Id, err)
-	} else {
+	default:
 		saveIntrospection(ctx, s.Id, tools)
 	}
 	if rerr := RebuildRegistry(ctx); rerr != nil {

@@ -567,6 +567,9 @@ func DispatchChannelCall(actorUUID, actorName, actorAvatar string,
 			// Calls are timely; collapse all per-(channel, day) emails into one.
 			DedupKeyParts: []string{"channel_call", channelUUID, helpers.NowDateKey()},
 			Recipients:    recipientsFromStrings(recipientUUIDs),
+			// Asked again at the send: a call rings those in the channel who
+			// hear everything there (business/Notify's call rule).
+			About: &About{Kind: AboutChannel, Place: channelUUID, Heard: notifylevel.Plain},
 		})
 	})
 }

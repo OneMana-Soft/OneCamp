@@ -112,7 +112,9 @@ services:
     # CHAINGUARD'S BUILD, PINNED BY DIGEST, the same as distribute-compose.yml; the reasons
     # are written there. minio/minio can no longer be pulled, and this host ran only
     # because the old image was cached.
-    image: cgr.dev/chainguard/minio@sha256:dc455cdd4db6e390b1b26514f15ff37681a777bf8dab41aac445a0259f751e56
+    # When the publisher prunes this pin, make falls back to :latest and says
+    # so in one line; MINIO_IMAGE (in .env) names another image instead.
+    image: ${MINIO_IMAGE:-cgr.dev/chainguard/minio@sha256:dc455cdd4db6e390b1b26514f15ff37681a777bf8dab41aac445a0259f751e56}
     # ROOT, AS BEFORE: ./data/minio was written as root, and the image's own uid 65532
     # can't write there.
     user: "0:0"
@@ -163,7 +165,7 @@ services:
   # bucket and key were made by hand, it changes nothing.
   minio-init:
     logging: *default-logging
-    image: cgr.dev/chainguard/minio@sha256:dc455cdd4db6e390b1b26514f15ff37681a777bf8dab41aac445a0259f751e56
+    image: ${MINIO_IMAGE:-cgr.dev/chainguard/minio@sha256:dc455cdd4db6e390b1b26514f15ff37681a777bf8dab41aac445a0259f751e56}
     restart: "no"
     entrypoint: ["/bin/bash", "/minio-init.sh"]
     volumes:
@@ -831,7 +833,9 @@ services:
     # deliberately, which is the point. Upstream prunes the manifests it
     # replaces, so the 2026-08-31 pin (V-1382), the 2026-11-15 pin (30 Nov)
     # and the 2026-11-30 pin (2 Dec) stopped pulling.
-    image: hwdsl2/whisper-server@sha256:f6fdb19158c6cecd508f4530b2467fb017c24a5d09148652dae2bbc7198a7bae
+    # When the publisher prunes this pin, make falls back to :latest and says
+    # so in one line; WHISPER_IMAGE (in .env) names another image instead.
+    image: ${WHISPER_IMAGE:-hwdsl2/whisper-server@sha256:f6fdb19158c6cecd508f4530b2467fb017c24a5d09148652dae2bbc7198a7bae}
     restart: unless-stopped
     environment:
       # tiny | base | small | medium | large-v3-turbo | large-v3

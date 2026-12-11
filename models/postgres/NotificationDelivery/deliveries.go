@@ -122,6 +122,12 @@ func Waiting(ctx context.Context, eventID string) ([]string, error) {
 		WHERE event_id = $1 AND delivery = 'push' AND state = 'waiting'`, pgexec.Text, eventID)
 }
 
+// Told is whom the event eventID told (domain Told), by lower-case user id:
+// one statement.
+func Told(ctx context.Context, eventID string) ([]string, error) {
+	return pgexec.Query(ctx, deliveryDomain.Told, pgexec.Text, eventID)
+}
+
 // scanTaken reads a row Retract or ClaimDue changed.
 func scanTaken(r pgexec.Row) (out Row, err error) {
 	err = r.Scan(&out.EventID, &out.UserID, &out.Delivery, &out.State)

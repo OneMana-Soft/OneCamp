@@ -188,6 +188,7 @@ func TestGoogleTellsSyncWhyAChangeWasntTaken(t *testing.T) {
 		"busy":      `403 {"error":{"code":403,"errors":[{"reason":"rateLimitExceeded"}]}}`,
 		"bad":       `400 {"error":{"code":400,"message":"Invalid recurrence rule."}}`,
 		"gone":      `404 {"error":{"code":404,"message":"Not Found"}}`,
+		"deleted":   `410 {"error":{"code":410,"message":"Resource has been deleted"}}`,
 		"revoked":   `401 {"error":{"code":401,"message":"Invalid Credentials"}}`,
 		"down":      `503 {"error":{"code":503,"message":"Backend Error"}}`,
 	}
@@ -199,7 +200,7 @@ func TestGoogleTellsSyncWhyAChangeWasntTaken(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		for summary, answer := range answers {
 			if strings.Contains(string(body), `"summary":"`+summary+`"`) {
-				code := map[string]int{"400": 400, "401": 401, "403": 403, "404": 404, "503": 503}[answer[:3]]
+				code := map[string]int{"400": 400, "401": 401, "403": 403, "404": 404, "410": 410, "503": 503}[answer[:3]]
 				w.WriteHeader(code)
 				w.Write([]byte(answer[4:]))
 				return
@@ -212,19 +213,20 @@ func TestGoogleTellsSyncWhyAChangeWasntTaken(t *testing.T) {
 		_, err := googleAdapter{}.Push(context.Background(), calendarSyncBusiness.Op{Kind: "create", Remote: remote, Event: ICS.Event{UID: summary + "@onecamp", Summary: summary}})
 		return err
 	}
-	for summary, want := range map[string][3]bool{ // revoked, read-only, refused
-		"read-only": {false, true, true},
-		"organiser": {false, false, true},
-		"bad":       {false, false, true},
-		"gone":      {false, false, true},
-		"revoked":   {true, false, false},
-		"busy":      {false, false, false},
-		"down":      {false, false, false},
+	for summary, want := range map[string][4]bool{ // revoked, read-only, refused, gone
+		"read-only": {false, true, true, false},
+		"organiser": {false, false, true, false},
+		"bad":       {false, false, true, false},
+		"gone":      {false, false, true, true},
+		"deleted":   {false, false, true, true},
+		"revoked":   {true, false, false, false},
+		"busy":      {false, false, false, false},
+		"down":      {false, false, false, false},
 	} {
 		err := push(summary)
-		got := [3]bool{errors.Is(err, calendarSyncBusiness.ErrRevoked), errors.Is(err, calendarSyncBusiness.ErrReadOnly), errors.Is(err, calendarSyncBusiness.ErrRefused)}
+		got := [4]bool{errors.Is(err, calendarSyncBusiness.ErrRevoked), errors.Is(err, calendarSyncBusiness.ErrReadOnly), errors.Is(err, calendarSyncBusiness.ErrRefused), errors.Is(err, calendarSyncBusiness.ErrGone)}
 		if err == nil || got != want {
-			t.Errorf("%s: %v reads as revoked, read-only, refused %v, want %v", summary, err, got, want)
+			t.Errorf("%s: %v reads as revoked, read-only, refused, gone %v, want %v", summary, err, got, want)
 		}
 	}
 	// A refresh Google refused, and a link gone here, are accounts it no

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	chatSectionDomain "github.com/akashc777/OneCamp/domain/ChatSection"
 	"regexp"
 	"slices"
 	"strconv"
@@ -216,7 +217,11 @@ func escapeForDgraphRegex(s string) string {
 
 // GetUserListWithSearchText is the members whose display name, full name or
 // @handle contains searchText, without case; a leading @ is the handle's.
-// Each comes with their handle. searchText is as typed (cleaned, not
+// When searchText is a whole email address, it is also the member whose
+// address that is, without case (V-1460): part of an address finds nobody by
+// it. A deactivated member is found by nothing (V-1471): the one filter
+// keeps live nodes only (Live: a live node may carry the zero time). Each
+// comes with their handle. searchText is as typed (cleaned, not
 // escaped): it is escaped here for Dgraph and matched as text in Postgres,
 // where handles are.
 //
@@ -247,26 +252,36 @@ func GetUserListWithSearchText(ctx context.Context, userUUID string, searchText 
 		handleBlock = `byHandle as var(func: eq(user_uuid, [` + list + `]))`
 		handleVar = []string{"byHandle"}
 	}
-	// From the people whose search name matches (and the handles' people)
-	// when the term is long enough for its index, not from every person; the
-	// filter still decides who matches (searchName.go).
-	vars, root := dgraphquery.RegexpUnionRoot(safeSearch, "has(user_uuid)", "named", searchNamePredicates, handleVar...)
+	// A whole address finds its member in the same query, through the same
+	// filter as a name. A variable: an address is never query text.
+	extraVars, emailParam, emailBlock := handleVar, "", ""
+	if addr := searchAddress(searchText); addr != "" {
+		variables["$email"] = addr
+		emailParam = ", $email: string"
+		emailBlock = `byEmail as var(func: eq(user_email_id, $email))`
+		match += ` OR uid(byEmail)`
+		extraVars = append(extraVars, "byEmail")
+	}
+	// From the people whose search name matches (and the handles' and the
+	// address's people) when the term is long enough for its index, not from
+	// every person; the filter still decides who matches (searchName.go).
+	vars, root := dgraphquery.RegexpUnionRoot(safeSearch, "has(user_uuid)", "named", searchNamePredicates, extraVars...)
 	if root == "has(user_uuid)" {
 		handleBlock = ""
 	}
-	query := fmt.Sprintf(`query UserInfo($user_id: string){
+	query := fmt.Sprintf(`query UserInfo($user_id: string%s){
 			%s%s
-			userInfo(func: %s) @filter(has(user_uuid) AND (%s) AND NOT eq(is_external, true)) {
+			%s
+			userInfo(func: %s) @filter(has(user_uuid) AND (%s) AND NOT eq(is_external, true) AND %s) {
 				uid
 				user_uuid
 				user_name
 				user_full_name
 				user_profile_object_key
-				user_device_connected
 				user_email_id
 				user_status
 		  	}
-			}`, vars, handleBlock, root, match)
+			}`, emailParam, vars, handleBlock, emailBlock, root, match, dgraphquery.Live("user_deleted_at"))
 
 	dgraphUsers, err = dgraphModels.GetDgraphUsersList(ctx, query, variables)
 
@@ -279,6 +294,17 @@ func GetUserListWithSearchText(ctx context.Context, userUUID string, searchText 
 	}
 	AttachHandles(ctx, dgraphUsers)
 	return
+}
+
+// searchAddress is term as an address is kept (helpers.NormalizeEmail) when
+// it is a whole email address (helpers.IsEmailAddress), the one a people
+// search finds a member by; "" when it is not, as for part of an address or
+// an @handle.
+func searchAddress(term string) string {
+	if !helpers.IsEmailAddress(term) {
+		return ""
+	}
+	return helpers.NormalizeEmail(term)
 }
 
 // userSearchHandleLimit bounds the members a people search finds by handle.
@@ -344,6 +370,16 @@ func AttachHandles(ctx context.Context, users []*dgraphStruct.DgraphUser) {
 // milliseconds; this is far longer.
 var profileSettle = 2 * time.Second
 
+// forgetsDue is every second forget forgetProfile has asked for that hasn't
+// finished. Like any work handed to the background (helpers/background.go), a
+// shutdown or a one-shot waits for it, so the process doesn't exit before it
+// and leave a read in flight's stale profile cached for the hour, and a test
+// waits for its own setup's before it counts what a call does
+// (helpers.SettleBackground).
+var forgetsDue helpers.Inflight
+
+func init() { helpers.RegisterBackground("profiles' second forgets", forgetsDue.Settle) }
+
 // forgetProfile drops what is cached about each person: their account row,
 // which carries whether they are an admin and whether the account is active
 // (GetActiveUserWithAdminFlagByUserUUID, read on every authenticated request),
@@ -371,8 +407,12 @@ func forgetProfile(ctx context.Context, userUUIDs ...string) {
 	}
 	forget(ctx)
 	later := context.WithoutCancel(ctx)
+	forgetsDue.Add(1)
 	time.AfterFunc(profileSettle, func() {
-		helpers.GoSafeNamed("forgetProfile", func() { forget(later) })
+		helpers.GoSafeNamed("forgetProfile", func() {
+			defer forgetsDue.Add(-1)
+			forget(later)
+		})
 	})
 }
 
@@ -526,30 +566,53 @@ func UpdateDeletedTimeToNullByUUID(ctx context.Context, updateTime *time.Time, u
 			"domain/UpdateDeletedTimeToNullByUUID Failed to update user's delete time name err: %+v",
 			err)
 	}
+	if err == nil {
+		// Whether they may sign in changed: their cached account row goes now,
+		// whatever the graph write after this does (V-1312).
+		forgetProfile(ctx, userUUID.String())
+	}
 	return
 }
 
+// UpdateDeletedTimeByUUID deactivates a user in Postgres, and forgets their
+// cached account row, so their next authenticated request, on any server, is
+// refused whatever the graph write after this does (V-1312). Not cancelled
+// with the request, as reactivation isn't.
 func UpdateDeletedTimeByUUID(ctx context.Context, deleteTime *time.Time, updateTime *time.Time, userUUID uuid.UUID) (err error) {
-	query := `
-        UPDATE users
-        SET deleted_at = $1, updated_at = $2
-		WHERE id = $3
-    `
-
-	err = models.UpdateDeletedTimeByUUID(query, deleteTime, updateTime, userUUID)
-
+	_, err = pgexec.Exec(context.WithoutCancel(ctx), `
+		UPDATE users
+		SET deleted_at = $1, updated_at = $2
+		WHERE id = $3`, deleteTime, updateTime, userUUID)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
 			"domain/UpdateDeletedTimeByUUID Failed to update user's delete time name err: %+v",
 			err)
 		return
 	}
-
+	forgetProfile(ctx, userUUID.String())
 	return
 }
 
-func GetAllAdminUsers(ctx context.Context, pageIndex int, pageSize int) (usersInfo []*models.User, actualLen int, err error) {
+// AdminsScope is which admins GetAllAdminUsers reads.
+type AdminsScope int
+
+const (
+	// LiveAdmins is who holds the admin role now: live people with a live
+	// admin row. The Admins card and every teller (seat refusals, imports,
+	// departures, assignee repairs) read these, as AdminUserIDs.
+	LiveAdmins AdminsScope = iota
+	// HeldAdmins adds the deactivated people whose admin row is kept: a
+	// reactivation brings their role back, so the Members tab says so.
+	HeldAdmins
+)
+
+// GetAllAdminUsers is a page of the workspace's admins, in scope, by address.
+func GetAllAdminUsers(ctx context.Context, scope AdminsScope, pageIndex int, pageSize int) (usersInfo []*models.User, actualLen int, err error) {
 	offset := pageIndex * pageSize
+	live := "WHERE " + softDelete.Live("u")
+	if scope == HeldAdmins {
+		live = ""
+	}
 	query := `
         SELECT 
 		u.id AS user_id,
@@ -560,6 +623,8 @@ func GetAllAdminUsers(ctx context.Context, pageIndex int, pageSize int) (usersIn
 			admin_users a 
 		ON 
 			u.email_id = a.email_id AND ` + softDelete.Live("a") + `
+		` + live + `
+		ORDER BY u.email_id, u.id
 		LIMIT $1 OFFSET $2
     `
 
@@ -898,7 +963,7 @@ func GetUsersListWhoDontBelongToTheTeam(ctx context.Context, teamUUID string) (d
 		var(func: eq(team_uuid, $id)) {
 			team_m as team_members
 		}
-		userInfo(func: has(user_uuid)) @filter(not uid(team_m) AND NOT eq(is_external, true)) {
+		userInfo(func: has(user_uuid)) @filter(not uid(team_m) AND NOT eq(is_external, true) AND ` + dgraphquery.Live("user_deleted_at") + `) {
 			uid
 			user_uuid
 			user_name
@@ -930,7 +995,7 @@ func GetUsersListWhoDontBelongToTheDM(ctx context.Context, dmUID string) (dgraph
 		var(func: uid($id)) {
 			dm_p as dm_participants
 		}
-		userInfo(func: has(user_uuid)) @filter(not uid(dm_p) AND (NOT eq(is_external, true) OR eq(is_bot, true))) {
+		userInfo(func: has(user_uuid)) @filter(not uid(dm_p) AND (NOT eq(is_external, true) OR eq(is_bot, true)) AND ` + dgraphquery.Live("user_deleted_at") + `) {
 			uid
 			user_uuid
 			user_name
@@ -967,7 +1032,7 @@ func GetUsersListWhoDontBelongToTheProjectButBelongToTheTeam(ctx context.Context
 		var(func: eq(project_uuid, $projectUUID)) {
 			p as uid
 		}
-		userInfo(func: has(user_uuid)) @filter(not uid_in(~project_members, uid(p)) AND uid_in(~team_members, uid(t)) AND NOT eq(is_external, true)) {
+		userInfo(func: has(user_uuid)) @filter(not uid_in(~project_members, uid(p)) AND uid_in(~team_members, uid(t)) AND NOT eq(is_external, true) AND ` + dgraphquery.Live("user_deleted_at") + `) {
 			uid
 			user_uuid
 			user_name
@@ -1112,22 +1177,65 @@ func EndUserEmojiStatuses(ctx context.Context, userUUID string, now time.Time) e
 // person either lands first and is read, or aborts this one, which runs
 // again.
 func CreateOrUpdateDgraphUser(ctx context.Context, dgraphUser *dgraphStruct.DgraphUser) (newUserUid string, err error) {
+	return writeDgraphUser(ctx, dgraphUser, false)
+}
+
+// SaveDgraphProfile is CreateOrUpdateDgraphUser for the profile form, which
+// sends every field it shows: a job title or hobbies sent empty are written
+// empty (profileClears), in the same upsert as the rest of the save. The
+// other writers send only what they change, so for them an empty field keeps
+// the one stored; the profile form's empty field is the person clearing it.
+func SaveDgraphProfile(ctx context.Context, dgraphUser *dgraphStruct.DgraphUser) (newUserUid string, err error) {
+	return writeDgraphUser(ctx, dgraphUser, true)
+}
+
+// profileClears is the set that empties the profile's free-text fields u
+// leaves empty, on the person the upsert names `user`, or nil when it leaves
+// none: u's own set leaves an empty field out (omitempty), so it never would.
+func profileClears(u *dgraphStruct.DgraphUser) map[string]any {
+	empties := map[string]any{}
+	if u.Title == "" {
+		empties["user_job_title"] = ""
+	}
+	if u.Hobbies == "" {
+		empties["user_hobbies"] = ""
+	}
+	if len(empties) == 0 {
+		return nil
+	}
+	empties["uid"] = "uid(user)"
+	return empties
+}
+
+// writeDgraphUser is CreateOrUpdateDgraphUser and, when clears, also empties
+// the profile fields u leaves empty (profileClears); the search name is then
+// made without a job title that goes.
+func writeDgraphUser(ctx context.Context, dgraphUser *dgraphStruct.DgraphUser, clears bool) (newUserUid string, err error) {
 
 	dgraphUser.DType = []string{"User"}
 	dgraphUser.Uid = "uid(user)"
 	vars := map[string]string{"$id": dgraphUser.Uuid}
+	var set any = dgraphUser
+	if clears {
+		if empties := profileClears(dgraphUser); empties != nil {
+			set = []any{dgraphUser, empties}
+		}
+	}
 
 	err = dgexec.InTxn(ctx, func(tx *dgexec.Txn) error {
 		stored, err := dgexec.ReadIn[people](tx, storedNamesQuery, vars)
 		if err != nil {
 			return err
 		}
-		was := &dgraphStruct.DgraphUser{}
+		was := dgraphStruct.DgraphUser{}
 		if len(stored.People) > 0 {
-			was = &stored.People[0]
+			was = stored.People[0]
 		}
-		dgraphUser.SearchName = searchNameOf(dgraphUser, was)
-		res, err := tx.Mutate(`query user($id: string) { user as var(func: `+dgraphquery.PersonByUUID("$id")+`) }`, vars, dgexec.Mutation{Set: dgraphUser})
+		if clears && dgraphUser.Title == "" {
+			was.Title = ""
+		}
+		dgraphUser.SearchName = searchNameOf(dgraphUser, &was)
+		res, err := tx.Mutate(`query user($id: string) { user as var(func: `+dgraphquery.PersonByUUID("$id")+`) }`, vars, dgexec.Mutation{Set: set})
 		if err != nil {
 			return err
 		}
@@ -1230,7 +1338,6 @@ func loadActiveDgraphUserInfo(ctx context.Context, userUUID string) (dgraphUser 
 					user_profile_object_key
 					user_job_title
 					user_hobbies
-					user_device_connected
 					user_status
 					` + CurrentEmojiStatus + `
 					user_projects {
@@ -1292,11 +1399,6 @@ func loadActiveDgraphUserInfo(ctx context.Context, userUUID string) (dgraphUser 
 		return
 	}
 
-	zero := 0
-	if dgraphUser != nil && dgraphUser.Status == dgraphStruct.USER_OPT_STATUS_OFFLINE {
-		dgraphUser.DevicesConnected = &zero
-	}
-
 	if dgraphUser != nil {
 		_ = redisStore.SetJSON(ctx, registry.UserDgraphProfile, []string{userUUID}, dgraphUser)
 	}
@@ -1305,8 +1407,8 @@ func loadActiveDgraphUserInfo(ctx context.Context, userUUID string) (dgraphUser 
 }
 
 // InvalidateUserMemberships drops a person's cached graph profile after a
-// write that took a channel, project or team from them. The profile
-// (user:dgraph, kept an hour) lists their channels, projects and teams; every
+// write that took a channel, project, team or group from them. The profile
+// (user:dgraph, kept an hour) lists their channels, projects, teams and groups; every
 // request reads it through the auth middleware, and search, the AI's reach and
 // command delivery are scoped by it. Until it's dropped, someone removed from
 // a private channel keeps finding what's posted there.
@@ -1462,99 +1564,72 @@ func GetDgraphUserBoardCards(ctx context.Context, txn *dgo.Txn, userDgraphUID st
 }
 
 func GetDgraphUserTaskList(ctx context.Context, userUUID string, userDgraphUID string, filterQuery string, sortQuery string, pageSize int, pageIndex int, getAll bool) (dgraphUser *dgraphStruct.DgraphUser, err error) {
-	if len(filterQuery) > 0 {
-		filterQuery = "AND " + filterQuery
-	}
 	// A person's own tasks are theirs to see; anyone else's list, its count
 	// and its sub-task counts leave out the restricted ones the reader may not
-	// (models/taskread).
-	tr, err := taskread.From(ctx)
-	if err != nil {
-		return nil, err
-	}
-	variables := make(map[string]string)
-	variables["$id"] = userUUID
-	variables["$userDgraphUID"] = userDgraphUID
-	order := dgraphquery.TotalOrder(sortQuery, "task_uuid")
+	// (models/taskread). One text with My work's views (workListQuery).
+	return GetDgraphUserWorkList(ctx, WorkAssigned, nil, userUUID, userDgraphUID, filterQuery, sortQuery, pageSize, pageIndex, getAll, false)
+}
 
-	query := func(page dgraphquery.Page) string {
-		return tr.Fill(fmt.Sprintf(`query UserInfo($id: string, $userDgraphUID: string){`+dgraphStruct.ReaderProjectsVar(taskread.ReaderOf(ctx))+`
-				# Tasks of archived projects are not the user's work any more.
-				var(func: eq(user_uuid, $id)) {
-					user_projects @filter(`+dgraphquery.Deleted("project_deleted_at")+`) { archivedProjects as uid }
-				}
-				userInfo(func: eq(user_uuid, $id)) {
-					user_task_count: count(user_tasks @filter(`+dgraphquery.Live("task_deleted_at")+` AND not uid_in(task_project, uid(archivedProjects)) %s @@hidden_tasks@@))
-					user_tasks @filter(`+dgraphquery.Live("task_deleted_at")+` AND not uid_in(task_project, uid(archivedProjects)) %s @@hidden_tasks@@) (%s, %s) {
-						task_uuid
-						task_name
-						task_status
-						task_custom_status
-						task_custom_status_name
-						task_due_date
-						task_start_date
-						task_label
-						task_description
-						task_priority
-						task_estimate_minutes
-						task_project {
-							uid
-							project_uuid
-							project_name
-							project_is_admin: count(project_admins @filter(uid($userDgraphUID)))
-							project_is_member: count(project_members @filter(uid($userDgraphUID)))
-						}
-						task_assignee {
-							uid
+// sidebarChannels and sidebarDMs are the sidebar's channels and conversations
+// as it lists them. The sidebar and the unread summary (GetUnreadPlacesByUUID)
+// read the same blocks, so the two count the same places. They are vars, not
+// consts: dgraphquery.Live is a call.
+//
+// ch_private for the lock beside a private channel's name. The sidebar lists
+// channels by name, so it reads no channel's newest post: that read sorted
+// every post of every channel, and counted deleted ones (F-33). A
+// conversation's newest live message: a deleted one moved its conversation up
+// as if someone had just written (F-33). The query declares $time for
+// CurrentEmojiStatus.
+var (
+	sidebarChannels = `user_channels @filter( ` + dgraphquery.Live("ch_deleted_at") + `){
+					ch_uuid
+					ch_name
+					ch_private
+				}`
+	sidebarDMs = `user_dms {
+						dm_grouping_id
+						dm_name
+						dm_participants {
 							user_uuid
 							user_name
+							user_full_name
+							is_bot
+							is_external
 							user_profile_object_key
+							user_status
+							` + CurrentEmojiStatus + `
 						}
-						`+taskread.SubTaskCounts+`
-						task_comment_count: count(task_comments @filter(`+dgraphquery.Live("comment_deleted_at")+`))
-						`+dgraphStruct.TASK_BLOCKED_OPEN+`
-						task_team {
-							team_name
-							team_uuid
+						dm_chats @filter(` + dgraphquery.Live("chat_deleted_at") + `) (orderdesc: chat_created_at, first: 1) {
+							chat_created_at
 						}
-						task_created_at
-					}
-				}
-			}`, filterQuery, filterQuery, order, page.Args()))
-	}
+					}`
+)
 
-	if !getAll && pageSize > 0 {
-		dgraphUser, err = dgraphModels.GetDgraphUserInfoByUUID(ctx, query(dgraphquery.Page{First: pageSize, Offset: pageIndex * pageSize}), variables)
-	} else {
-		// Everything: one sorted block stops at 1,000, so page through it, in
-		// one snapshot so the pages meet.
-		err = dgraphInit.InSnapshot(ctx, func(txn *dgo.Txn) error {
-			tasks, err := dgraphquery.ReadAll(dgraphquery.ReadAllPage, func(page dgraphquery.Page) ([]*dgraphStruct.DgraphTask, error) {
-				got, err := dgraphModels.GetDgraphUserInfoInTxn(ctx, txn, query(page), variables)
-				if err != nil {
-					return nil, err
-				}
-				if dgraphUser == nil {
-					dgraphUser = got
-				}
-				return got.Tasks, nil
-			})
-			if err == nil {
-				dgraphUser.Tasks = tasks
-			}
-			return err
-		})
+// GetUnreadPlacesByUUID reads only the places the unread summary counts: the
+// person's channels and conversations, from the sidebar's own blocks. None of
+// the sidebar's task counts, docs, boards, projects, teams or Starred.
+func GetUnreadPlacesByUUID(ctx context.Context, userUUID string) (dgraphUser *dgraphStruct.DgraphUser, err error) {
+	variables := map[string]string{
+		"$id":   userUUID,
+		"$time": time.Now().Format(time.RFC3339Nano),
 	}
-
+	query := `query UnreadPlaces($id: string, $time: string){
+				userInfo(func: eq(user_uuid, $id)) {
+					uid
+					user_uuid
+					` + sidebarChannels + `
+					` + sidebarDMs + `
+				}
+			}`
+	dgraphUser, err = dgraphModels.GetDgraphUserInfoByUUID(ctx, query, variables)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
-			"domain/GetDgraphUserTaskList Failed to get user's task list from dgraph err: %+v",
+			"domain/GetUnreadPlacesByUUID Failed to get user in dgraph err: %+v",
 			err,
 		)
-		return nil, err
 	}
 	return
-
 }
 
 func GetDgraphUserInfoByUUIDForSidebarNav(ctx context.Context, userUUID string) (dgraphUser *dgraphStruct.DgraphUser, err error) {
@@ -1576,15 +1651,7 @@ func GetDgraphUserInfoByUUIDForSidebarNav(ctx context.Context, userUUID string) 
 					user_email_id
 					user_status
 					user_profile_object_key
-				# ch_private for the lock beside a private channel's name. The
-				# sidebar lists channels by name, so it reads no channel's newest
-				# post: that read sorted every post of every channel, and counted
-				# deleted ones (F-33).
-				user_channels @filter( ` + dgraphquery.Live("ch_deleted_at") + `){
-					ch_uuid
-					ch_name
-					ch_private
-				}
+				` + sidebarChannels + `
 				# An archived channel leaves Starred as it leaves Channels.
 				user_fav_channels @filter( ` + dgraphquery.Live("ch_deleted_at") + `){
 					ch_uuid
@@ -1596,25 +1663,9 @@ func GetDgraphUserInfoByUUIDForSidebarNav(ctx context.Context, userUUID string) 
 						team_uuid
 					}
 					` + CurrentEmojiStatus + `
-					user_dms {
-						dm_grouping_id
-						dm_name
-						dm_participants {
-							user_uuid
-							user_name
-							user_full_name
-							is_bot
-							user_profile_object_key
-							user_device_connected
-							user_status
-							` + CurrentEmojiStatus + `
-						}
-						# The newest live message: a deleted one moved its
-						# conversation up as if someone had just written (F-33).
-						dm_chats @filter(` + dgraphquery.Live("chat_deleted_at") + `) (orderdesc: chat_created_at, first: 1) {
-							chat_created_at
-						}
-					}
+					` + sidebarDMs + `
+				# Their own sidebar sections (slack-02 B1), in this read.
+				` + chatSectionDomain.SidebarSections + `
 				user_task_count: count(user_tasks @filter(` + dgraphquery.Live("task_deleted_at") + ` AND not uid_in(task_project, uid(archivedProjects)) @@hidden_tasks@@))
 				user_incomplete_task_count: count(user_tasks @filter(` + dgraphquery.Live("task_deleted_at") + ` AND not uid_in(task_project, uid(archivedProjects)) AND ` + dgraphStruct.TASK_OPEN_FILTER + ` AND not eq(task_status, "canceled") @@hidden_tasks@@))
 				user_overdue_task_count: count(user_tasks @filter(` + dgraphquery.Live("task_deleted_at") + ` AND not uid_in(task_project, uid(archivedProjects)) AND ` + dgraphStruct.TASK_OPEN_FILTER + ` AND not eq(task_status, "canceled") AND lt(task_due_date, $time) AND ` + dgraphquery.Deleted("task_due_date") + ` @@hidden_tasks@@))
@@ -1740,7 +1791,6 @@ func GetDgraphUserInfoByUUID(ctx context.Context, userUUID string) (dgraphUser *
 					user_profile_object_key
 					user_job_title
 					user_hobbies
-					user_device_connected
 					user_status
 					user_is_admin
 					is_external
@@ -1764,11 +1814,6 @@ func GetDgraphUserInfoByUUID(ctx context.Context, userUUID string) (dgraphUser *
 			err,
 		)
 		return
-	}
-
-	zero := 0
-	if dgraphUser != nil && dgraphUser.Status == dgraphStruct.USER_OPT_STATUS_OFFLINE {
-		dgraphUser.DevicesConnected = &zero
 	}
 
 	return
@@ -1846,8 +1891,10 @@ func GetDgraphUserInfoByUUIDForMQTTConfig(ctx context.Context, userUUID string) 
 
 func GetDgraphUserInfoByUUIDs(ctx context.Context, userUUIDs []string) (dgraphUser []*dgraphStruct.DgraphUser, err error) {
 	// Despite the name these are graph uids, written into the query below.
+	// Anything else came from the asker (a mention in what they wrote), so it
+	// is refused in words for them, never answered as the graph failing.
 	if !dgraphquery.AllUIDs(userUUIDs) {
-		return nil, errors.New("not a list of user ids")
+		return nil, helpers.Refused("A mention in it isn't one of this workspace's people.")
 	}
 
 	variables := make(map[string]string)
@@ -1893,7 +1940,7 @@ func DgraphUsersListNotExistInGivenChannel(ctx context.Context, channelUUID stri
 				var(func: eq(ch_uuid, $ch_id)) {
 				   c as uid
 				}
-				userInfo(func: has(user_uuid)) @filter(not uid_in(~ch_members, uid(c)) AND NOT eq(is_external, true)) {
+				userInfo(func: has(user_uuid)) @filter(not uid_in(~ch_members, uid(c)) AND NOT eq(is_external, true) AND ` + dgraphquery.Live("user_deleted_at") + `) {
 					user_uuid
 					user_name
 					user_email_id
@@ -1941,7 +1988,7 @@ func GetDgraphUsersFirst(ctx context.Context, first int) (dgraphUsers []*dgraphS
 	variables := make(map[string]string)
 	query := fmt.Sprintf(`query UserInfo(){
 
-				userInfo(func: has(user_uuid), first: %d) @filter(NOT eq(is_external, true) OR eq(is_bot, true)) {
+				userInfo(func: has(user_uuid), first: %d) @filter((NOT eq(is_external, true) OR eq(is_bot, true)) AND `+dgraphquery.Live("user_deleted_at")+`) {
 					uid
 					user_uuid
 					user_name
@@ -1980,7 +2027,6 @@ func GetAllUsersListFromDgraph(ctx context.Context, pageIndex int, pageSize int)
 				userInfo(func: has(user_uuid), first: $first, offset: $offset, orderdesc: user_created_at) @filter(NOT eq(is_external, true)) {
 					user_uuid
 					user_profile_object_key
-					user_device_connected
 					user_email_id
 					user_status
 					user_name
@@ -2053,7 +2099,6 @@ func GetMembersPage(ctx context.Context, first, offset int, f MembersFilter) ([]
 		userInfo(func: uid(matched), first: $first, offset: $offset, orderdesc: user_created_at) {
 			user_uuid
 			user_profile_object_key
-			user_device_connected
 			user_email_id
 			user_status
 			user_name
@@ -2575,6 +2620,20 @@ func GetInvitationByEmail(ctx context.Context, email string) (*models.Invitation
 	return inv, nil
 }
 
+// InvitationLockKey names the transaction lock an address's invitation is
+// judged and written under: the address as NormalizeEmail writes it, so two
+// casings of one mailbox wait on one lock.
+func InvitationLockKey(email string) string {
+	return "invitations:" + helpers.NormalizeEmail(email)
+}
+
+// ClaimInvitationAddress takes email's invitation lock in the transaction ctx
+// carries (pgexec.InTx), until it ends: the newest invitation read after it
+// (GetInvitationByEmail) is still the newest when the invitation is written.
+func ClaimInvitationAddress(ctx context.Context, email string) error {
+	return pgexec.LockXact(ctx, InvitationLockKey(email))
+}
+
 // HasUsableInvitation reports whether email holds an invitation that can
 // still let someone in, as models.Invitation.LiveAt decides: the rows are
 // read and judged by that one predicate, not by a copy of it in SQL.
@@ -2781,7 +2840,6 @@ func GetActiveDgraphUsersByUUIDsLight(ctx context.Context, userUUIDs []string) (
 			user_email_id
 			user_profile_object_key
 			is_bot
-			user_device_connected
 			user_status
 		}
 	}`, list)
@@ -2957,11 +3015,26 @@ const peopleSearchMaxResults = 15
 // now. No id, a deleted account or a failed lookup is false, so a rule that
 // grants admins more fails closed.
 func IsActiveAdmin(ctx context.Context, id *uuid.UUID) bool {
+	admin, err := ActiveAdmin(ctx, id)
+	return admin && err == nil
+}
+
+// ActiveAdmin is IsActiveAdmin that tells a no from a lookup that failed: no
+// id, or no live account by it (a deleted one), is (false, nil); a read that
+// failed is its error, for a caller that answers it as ours rather than as
+// the person's (helpers.RefusedUnless).
+func ActiveAdmin(ctx context.Context, id *uuid.UUID) (bool, error) {
 	if id == nil || *id == uuid.Nil {
-		return false
+		return false, nil
 	}
 	u, err := GetActiveUserWithAdminFlagByUserUUID(ctx, *id)
-	return err == nil && u != nil && u.Id == *id && u.IsAdmin
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return u != nil && u.Id == *id && u.IsAdmin, nil
 }
 
 // IsActiveAdminUUID is IsActiveAdmin for an id as text: anything that isn't

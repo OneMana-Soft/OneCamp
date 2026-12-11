@@ -481,14 +481,15 @@ func hasOtherPeople(ctx context.Context, _ userModels.UserInfo) bool {
 	return err == nil && len(users) > 1
 }
 
-// emailWorks reports whether outbound mail is configured. Without it an invitation
-// is created and never arrives, which looks to the admin like the invite failed
-// and to the invitee like nothing happened.
+// emailWorks reports whether an invitation can arrive: the one send rule
+// (EssentialEmailEnabled: a key, and not the public demo). Without it an
+// invitation is created and never arrives, which looks to the admin like the
+// invite failed and to the invitee like nothing happened.
 // Imported directly rather than through the feature registry, unlike AI: email
 // is present in BOTH editions, so there is no edition to hide it from and the
 // inversion would buy nothing.
 func emailWorks(_ context.Context, _ userModels.UserInfo) bool {
-	return emailService.IsEmailEnabled()
+	return emailService.EssentialEmailEnabled()
 }
 
 // isDismissed reads the workspace flag, treating any read failure as "not

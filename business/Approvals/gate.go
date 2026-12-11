@@ -51,17 +51,54 @@ func wentOn(ctx context.Context, taskID uuid.UUID, deleted bool) {
 }
 
 // whoMay is whether a rule's who lets someone (by uuid) move tasks to its
-// status: anyone; the project's admins (manage, asked only then); or the
-// people it names. The gate asks it of a move, and a board's read of each
-// rule for its reader (MoveInto).
-func whoMay(rule *model.StatusRule, byUUID string, manage func() bool) bool {
+// status: anyone; the project's admins; the people it names; or the roles it
+// names (jira-14), the project's admins with them. held, how they stand in
+// the project, is asked only of a rule that's for admins or roles. The gate
+// asks it of a move, and a board's read of each rule for its reader
+// (MoveInto).
+func whoMay(rule *model.StatusRule, byUUID string, held func() roleHeld) bool {
 	switch rule.Who {
 	case "admins":
-		return manage()
+		return held().manages
 	case "people":
 		return slices.Contains(rule.People, byUUID)
+	case "roles":
+		h := held()
+		return h.manages || h.holdsOneOf(rule.Roles)
 	}
 	return true
+}
+
+// roleHeld is how a mover stands in a task's project, as a rule asks it:
+// whether they run it, their role there, and the workspace's own role they
+// hold there (its id, "" for none).
+type roleHeld struct {
+	manages      bool
+	role, custom string
+}
+
+// holdsOneOf is whether the role they hold is among roles: their custom role
+// by its id when they hold one (not its floor's name: a rule for Commenters
+// isn't one for QA), else their built-in role by name. Pure.
+func (h roleHeld) holdsOneOf(roles []string) bool {
+	if h.custom != "" {
+		return slices.Contains(roles, h.custom)
+	}
+	return h.role != "" && slices.Contains(roles, h.role)
+}
+
+// heldBy is roleHeld from a standing; a standing that couldn't be read holds
+// nothing. Pure.
+func heldBy(s workAccess.Standing, err error) roleHeld {
+	if err != nil {
+		return roleHeld{}
+	}
+	return roleHeld{manages: s.Can(workAccess.NeedManage), role: string(s.Role), custom: s.Custom}
+}
+
+// asksStanding is whether a rule's who is decided by the mover's standing.
+func asksStanding(rule *model.StatusRule) bool {
+	return rule != nil && (rule.Who == "admins" || rule.Who == "roles")
 }
 
 // The fields a rule may require, and how they read.
@@ -180,12 +217,17 @@ func placed(task *dgraphStruct.DgraphTask) (projectID, taskID uuid.UUID, ok bool
 }
 
 // allowed is a rule's say on a move into its status (name) by who makes it
-// and what the task has (whoMay, missing): nil, or why not in words. manage
-// is asked only of a rule that's for admins.
-func allowed(rule *model.StatusRule, task *dgraphStruct.DgraphTask, name string, by *dgraphStruct.DgraphUser, manage func() bool) error {
-	if !whoMay(rule, by.Uuid, manage) {
-		if rule.Who == "admins" {
+// and what the task has (whoMay, missing): nil, or why not in words; a rule
+// for roles refuses with them unworded (rolesRefusal: worded names them,
+// one read, after any loop over a batch). held is asked only of a rule
+// that's for admins or roles. Pure but for held.
+func allowed(rule *model.StatusRule, task *dgraphStruct.DgraphTask, name string, by *dgraphStruct.DgraphUser, held func() roleHeld) error {
+	if !whoMay(rule, by.Uuid, held) {
+		switch rule.Who {
+		case "admins":
 			return &taskBusiness.StatusRefusal{Why: fmt.Sprintf("Only the project's admins move tasks to %s.", name)}
+		case "roles":
+			return &rolesRefusal{roles: rule.Roles, status: name}
 		}
 		return &taskBusiness.StatusRefusal{Why: fmt.Sprintf("Only the people this project names move tasks to %s.", name)}
 	}
@@ -200,7 +242,7 @@ func allowed(rule *model.StatusRule, task *dgraphStruct.DgraphTask, name string,
 // gate judges a move into its first status (pick, then allowed), from one
 // read of the project's rules for every status the batch asks for. The
 // maker's standing is the same for each of them, so it is read once, and
-// only for a rule that's for admins. The first refusal refuses the batch;
+// only for a rule that's for admins or roles. The first refusal refuses the batch;
 // else a status that wants approval answers ErrWantsApproval.
 func firstStatuses(ctx context.Context, drafts []*dgraphStruct.DgraphTask, next []taskStatusBusiness.Resolved, by *dgraphStruct.DgraphUser) error {
 	projectID, _, ok := placed(drafts[0])
@@ -218,25 +260,28 @@ func firstStatuses(ctx context.Context, drafts []*dgraphStruct.DgraphTask, next 
 		return &taskBusiness.StatusRefusal{Why: cantCheck}
 	}
 	met := make([]*model.StatusRule, len(drafts))
-	admins := false
+	asks := false
 	for i := range drafts {
 		met[i] = pick(rules, next[i])
-		admins = admins || (met[i] != nil && met[i].Who == "admins")
+		asks = asks || asksStanding(met[i])
 	}
-	manages := false
-	if admins {
-		s, err := standingOf(ctx, by, drafts[0])
-		manages = err == nil && s.Can(workAccess.NeedManage)
+	var held roleHeld
+	if asks {
+		held = heldBy(standingOf(ctx, by, drafts[0]))
 	}
 	wants := false
+	var refused error
 	for i, rule := range met {
 		if rule == nil {
 			continue
 		}
-		if err := allowed(rule, drafts[i], next[i].Display(), by, func() bool { return manages }); err != nil {
-			return err
+		if refused = allowed(rule, drafts[i], next[i].Display(), by, func() roleHeld { return held }); refused != nil {
+			break
 		}
 		wants = wants || rule.WantsApproval()
+	}
+	if refused != nil {
+		return worded(ctx, refused)
 	}
 	if wants {
 		return taskBusiness.ErrWantsApproval
@@ -262,12 +307,9 @@ func gate(ctx context.Context, task *dgraphStruct.DgraphTask, prev, next taskSta
 		return nil
 	}
 	name := next.Display()
-	manage := func() bool {
-		s, err := standingOf(ctx, by, task)
-		return err == nil && s.Can(workAccess.NeedManage)
-	}
-	if err := allowed(rule, task, name, by, manage); err != nil {
-		return err
+	held := func() roleHeld { return heldBy(standingOf(ctx, by, task)) }
+	if err := allowed(rule, task, name, by, held); err != nil {
+		return worded(ctx, err)
 	}
 	if !rule.WantsApproval() || approvedMove(ctx) {
 		return nil

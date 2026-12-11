@@ -222,7 +222,7 @@ func (s *service) legacyCreate(ctx context.Context, who *model.UserInfo, in adap
 	if err := keepKind(e, "", personOf(who), nil, &wanted); err != nil {
 		return nil, err
 	}
-	created, guests, err := s.create(ctx, who, e, wanted, nil, in.SyncToGoogleCalendar)
+	created, guests, err := s.create(ctx, who, personOf(who), e, wanted, nil, in.SyncToGoogleCalendar)
 	if err != nil {
 		return nil, err
 	}
@@ -250,7 +250,10 @@ func (s *service) legacyUpdateAt(ctx context.Context, ref string, in adapter.Cre
 	return held.change(ctx, in, who)
 }
 
-// toChange is the event ref names, resolved once for who's change of it.
+// toChange is the event ref names, resolved once for who's change of it. Its
+// event carries its guests as participants, as the graph's does: a
+// booking's move and cancel tell the people on it, and a collective
+// booking's move checks its hosts on it (bookingPeople).
 func (s *service) toChange(ctx context.Context, who *model.UserInfo, ref string) (*changingEvent, error) {
 	if err := s.ready(ctx); err != nil {
 		return nil, err
@@ -259,7 +262,8 @@ func (s *service) toChange(ctx context.Context, who *model.UserInfo, ref string)
 	if err != nil {
 		return nil, err
 	}
-	return &changingEvent{ev: legacyOfInstance(inst, nil, nil, personOf(who), webDates), s: s, inst: inst, guests: guests}, nil
+	ev := legacyOfInstance(inst, map[string][]models.Attendee{inst.ref: guests}, nil, personOf(who), webDates)
+	return &changingEvent{ev: ev, s: s, inst: inst, guests: guests}, nil
 }
 
 // legacyChange is legacyUpdateAt of the instance resolved, with its guests.
@@ -375,6 +379,13 @@ func (s *service) legacyLeaveAt(ctx context.Context, ref string, who *model.User
 func legacyOfInstance(inst instance, occ map[string][]models.Attendee, names map[string]*dgraphStruct.DgraphUser, reader uuid.UUID, at allDayAt) *dgraphStruct.DgraphEvent {
 	ev := legacyOf(inst.Event, occ[inst.ref], names, reader, at)
 	ev.Uuid = inst.ref
+	// An occurrence changed on its own (an override) keeps no Google id of
+	// its own (newOverride); on Google it is still an occurrence of its
+	// series' copy, the copy every unchanged occurrence shows (cloneEvent).
+	if ev.GoogleCalendarEventId == nil && inst.override && inst.series != nil && inst.series.GoogleEventID != "" {
+		gid := inst.series.GoogleEventID
+		ev.GoogleCalendarEventId = &gid
+	}
 	ev.Room = roomView(inst.owner(), inst.ref, false)
 	return ev
 }

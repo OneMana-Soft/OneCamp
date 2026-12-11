@@ -3,6 +3,7 @@ package business
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -149,14 +150,21 @@ const (
 
 // publishTo is every publish (D1): the message {kind, data} is marshalled
 // once and sent, never retained, to each distinct topic at qos, and a
-// goroutine waits for the broker's answer and logs a failure. With no broker
-// connected (a test, a tool, a one-shot command) nobody is listening, so it
-// sends nothing. what names the publisher in the log.
+// goroutine waits for the broker's answer and logs a failure. With no client
+// (MqttClient nil) it sends nothing. A client that never connected (a test's,
+// a tool's or a one-shot command's) refuses each publish at once ("not
+// Connected"), and the refusal is logged as any failure. One that lost its
+// broker after connecting reconnects by itself (mqttInit, SetAutoReconnect)
+// and counts as connected meanwhile: a qos 1 publish is queued and sent on
+// reconnect, and one still unanswered after PublishWait is not logged. what
+// names the publisher in the log. A nil list
+// in data goes out as [], as in an answer (helpers.EmptyListsInResponse,
+// V-1485).
 func publishTo(ctx context.Context, topics []string, qos byte, kind int8, data any, what string) {
 	if mqttInit.MqttClient == nil || len(topics) == 0 {
 		return
 	}
-	payload, err := json.Marshal(mqttStruct.Message{Type: kind, Data: data})
+	payload, err := payloadOf(kind, data)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/%s marshal err: %+v", what, err)
 		return
@@ -174,6 +182,94 @@ func publishTo(ctx context.Context, topics []string, qos byte, kind int8, data a
 				helpers.LogErrorWithContext(ctx, "business/%s publish to %s err: %+v", what, topic, res.Error())
 			}
 		})
+	}
+}
+
+// payloadOf is the message {kind, data} as every publish sends it. A nil
+// list in data goes out as [], as in an answer (helpers.EmptyListsInResponse).
+func payloadOf(kind int8, data any) ([]byte, error) {
+	return json.Marshal(mqttStruct.Message{Type: kind, Data: helpers.EmptyListsInResponse(data)})
+}
+
+// errNoAnswer is a send the broker didn't answer in time: in activityWait,
+// or by the sink's deadline.
+var errNoAnswer = errors.New("the broker didn't answer in time")
+
+// activityWait is how long SendActivities waits for the broker, in all:
+// PublishWait, a variable so tests can shorten it.
+var activityWait = mqttInit.PublishWait
+
+// SendActivities is PublishActivity for each of activities that waits for
+// the broker: each goes, at least once, to its person's own activity topic,
+// and the answers are waited for together, PublishWait in all and never past
+// ctx's deadline (the sink's lease) or its cancel. It says whose didn't go, by
+// person, for a sink that sends those again on its retry. With no client
+// (MqttClient nil) it sends nothing and nothing failed. A client that never
+// connected refuses each send at once, and each is said to have failed; one
+// reconnecting after it lost its broker queues each (publishTo), and a send
+// still unanswered by the deadline is said to have failed (errNoAnswer).
+func SendActivities(ctx context.Context, activities []*mqttStruct.MqttActivity) map[string]error {
+	if mqttInit.MqttClient == nil || len(activities) == 0 {
+		return nil
+	}
+	type pending struct {
+		user string
+		res  interface {
+			Done() <-chan struct{}
+			Error() error
+		}
+	}
+	failed := map[string]error{}
+	sent := make([]pending, 0, len(activities))
+	for _, a := range activities {
+		payload, err := payloadOf(mqttStruct.MESSAGE_ACTIVITY, a)
+		if err != nil {
+			failed[a.UserUuid] = err
+			continue
+		}
+		sent = append(sent, pending{a.UserUuid, mqttInit.MqttClient.Publish(helpers.GetMqttTopicForUserActivity(a.UserUuid), qosAtLeastOnce, false, payload)})
+	}
+	by := time.Now().Add(activityWait)
+	if d, ok := ctx.Deadline(); ok && d.Before(by) {
+		by = d
+	}
+	for _, p := range sent {
+		if !answered(ctx, p.res.Done(), by) {
+			failed[p.user] = errNoAnswer
+		} else if err := p.res.Error(); err != nil {
+			failed[p.user] = err
+		}
+	}
+	return failed
+}
+
+// answered is whether done (a send's answer) closes by the time by, before
+// ctx is done. An answer already in counts, however late it is looked at:
+// paho's WaitTimeout, given no time left, picks between its answer and its
+// spent timer at random, and a send reported failed is sent again.
+func answered(ctx context.Context, done <-chan struct{}, by time.Time) bool {
+	select {
+	case <-done:
+		return true
+	default:
+	}
+	left := time.Until(by)
+	if left <= 0 {
+		return false
+	}
+	timer := time.NewTimer(left)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	select {
+	case <-done:
+		return true
+	default:
+		return false
 	}
 }
 

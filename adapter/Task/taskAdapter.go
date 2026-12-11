@@ -24,6 +24,17 @@ type CreateOrUpdateTaskInput struct {
 	GitHubPRNum      *int                             `json:"task_github_pr_number,omitempty"`
 	GitHubPRURL      *string                          `json:"task_github_pr_url,omitempty"`
 	GitHubBranch     *string                          `json:"task_github_branch,omitempty"`
+	// SendToTriage is the chat door (business/Triage chat.go): the message
+	// the task is sent to its project's triage from, by the app's "Send to
+	// triage" beside "Make a task". Without it a task is made as ever.
+	SendToTriage *MessageRef `json:"task_send_to_triage,omitempty"`
+}
+
+// MessageRef names a message: "post" (in a channel) or "chat" (a direct or
+// group message), and its id.
+type MessageRef struct {
+	Kind string `json:"kind"`
+	ID   string `json:"id"`
 }
 
 type InputUpdateReactionForCommentInTask struct {

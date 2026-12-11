@@ -49,6 +49,7 @@ func mentionOf(id string) string {
 // quietWorld is the stores a doc's saves reach, the events they emit (each
 // with whether it came from a bulk import's context), and Sam, who writes.
 type quietWorld struct {
+	dg   *integration.DgraphEnv // the graph, where the people a body mentions are
 	sam  *dgraphStruct.DgraphUser
 	bus  *bulkSeen
 	seen int
@@ -79,6 +80,7 @@ func newQuietWorld(t *testing.T) *quietWorld {
 	uid := dg.Mutate(t, []map[string]any{{"uid": "_:sam", "dgraph.type": "User", "user_uuid": sam, "user_name": "sam",
 		"user_full_name": "Sam", "user_deleted_at": "0001-01-01T00:00:00Z"}})["sam"]
 	w.sam = &dgraphStruct.DgraphUser{Uid: uid, Uuid: sam, UserName: "sam", UserFullName: "Sam"}
+	w.dg = dg
 	return w
 }
 
@@ -181,6 +183,7 @@ func (s *collabSaves) Seed(ctx context.Context, docUUID, html string, o collab.O
 func TestAQuietSaveTellsNobodyAndKeepsWhoItMentions(t *testing.T) {
 	w := newQuietWorld(t)
 	maya, jo, ana := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	w.inGraph(t, maya, jo, ana)
 	doc := w.page(t, "Copy of Launch", "")
 
 	w.save(t, doc, "<p>"+mentionOf(maya)+" owns the launch.</p>", true)
@@ -203,6 +206,7 @@ func TestAQuietSaveTellsNobodyAndKeepsWhoItMentions(t *testing.T) {
 func TestACopyTellsNobodyWhomItsSourceMentions(t *testing.T) {
 	w := newQuietWorld(t)
 	maya, ana := uuid.NewString(), uuid.NewString()
+	w.inGraph(t, maya, ana)
 	body := "<p>" + mentionOf(maya) + " owns the launch.</p>"
 	source := w.page(t, "Launch", body)
 	service := &collabSaves{}
@@ -235,6 +239,7 @@ func TestACopyTellsNobodyWhomItsSourceMentions(t *testing.T) {
 func TestACopysSeedSavedLoudTellsOnlyWhomItAdds(t *testing.T) {
 	w := newQuietWorld(t)
 	maya, ana := uuid.NewString(), uuid.NewString()
+	w.inGraph(t, maya, ana)
 	body := "<p>" + mentionOf(maya) + " owns the launch.</p>"
 	source := w.page(t, "Launch", body)
 	collab.Live = &collabSaves{markLost: true, typed: "<p>Ask " + mentionOf(ana) + ".</p>"}
@@ -253,6 +258,7 @@ func TestACopysSeedSavedLoudTellsOnlyWhomItAdds(t *testing.T) {
 func TestACopyMadeWithTheServiceDownTellsNobody(t *testing.T) {
 	w := newQuietWorld(t)
 	maya, ana := uuid.NewString(), uuid.NewString()
+	w.inGraph(t, maya, ana)
 	body := "<p>" + mentionOf(maya) + " owns the launch.</p>"
 	source := w.page(t, "Launch", body)
 	// The service's own client, with no secret to call it by: unavailable.
@@ -286,6 +292,7 @@ func (b oneTemplate) Body(context.Context, string) (string, error) { return stri
 func TestADocFromATemplateTellsWhomItMentions(t *testing.T) {
 	w := newQuietWorld(t)
 	maya := uuid.NewString()
+	w.inGraph(t, maya)
 	oldTemplates := Templates
 	Templates = oneTemplate("<p>Kickoff with " + mentionOf(maya) + ".</p>")
 	t.Cleanup(func() { Templates = oldTemplates })
@@ -322,6 +329,7 @@ func TestASeedIntoAFolderWritesNothing(t *testing.T) {
 	t.Setenv("INTERNAL_SECRET", "")
 
 	maya := uuid.NewString()
+	w.inGraph(t, maya)
 	if _, err := seedBodyWith(ctx, folder.Uuid, "<p>"+mentionOf(maya)+" owns the plan.</p>", collab.Options{By: collab.By{UserUUID: w.sam.Uuid}, Quiet: true}); !errors.Is(err, ErrNotAPage) {
 		t.Fatalf("a seed into a folder answered %v, want ErrNotAPage", err)
 	}
@@ -362,4 +370,15 @@ func TestACopyOfAFolderIsNotSeeded(t *testing.T) {
 	if err != nil || stored == nil || stored.Body != "" || stored.NodeKind != NodeFolder {
 		t.Fatalf("the folder's copy: %+v, %v; want a folder with no body", stored, err)
 	}
+}
+
+// inGraph puts people in the graph by uuid: a doc's Mention node names the
+// people its body mentions by uid, so only people in the graph are kept.
+func (w *quietWorld) inGraph(t *testing.T, ids ...string) {
+	t.Helper()
+	var nodes []map[string]any
+	for _, id := range ids {
+		nodes = append(nodes, map[string]any{"uid": "_:" + id, "dgraph.type": "User", "user_uuid": id})
+	}
+	w.dg.Mutate(t, nodes)
 }

@@ -28,10 +28,10 @@ func TestA1MountsItsRoutes(t *testing.T) {
 	if got, want := routes(project), "GET /{project_uuid}/policies,POST /{project_uuid}/members/{user_uuid}/role,PUT /{project_uuid}/policies/{key}"; got != want {
 		t.Errorf("project routes: %s, want %s", got, want)
 	}
-	if got, want := routes(admin), "POST /teams/{team_uuid}/admins/me"; got != want {
+	if got, want := routes(admin), "POST /teams/{team_uuid}/admins/me,POST /workRoles,POST /workRoles/{role_id}/delete,PUT /workRoles/{role_id}"; got != want {
 		t.Errorf("admin routes: %s, want %s", got, want)
 	}
-	if got, want := routes(member), "GET /notices,POST /notices/{key}/seen"; got != want {
+	if got, want := routes(member), "GET /notices,GET /workRoles,POST /notices/{key}/seen"; got != want {
 		t.Errorf("member routes: %s, want %s", got, want)
 	}
 }

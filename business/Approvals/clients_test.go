@@ -10,13 +10,19 @@ import (
 
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	model "github.com/akashc777/OneCamp/models/postgres/Approvals"
+	guestModel "github.com/akashc777/OneCamp/models/postgres/Guest"
 )
 
 // clientWorld answers a client's verdict on w.a, the item's open request.
 func (w *decideWorld) clients(t *testing.T) {
 	w.use(t)
-	oldP, oldD, oldS := pendingForItem, decideAs, statusName
-	t.Cleanup(func() { pendingForItem, decideAs, statusName = oldP, oldD, oldS })
+	oldP, oldD, oldS, oldO := pendingForItem, decideAs, statusName, openDecided
+	t.Cleanup(func() { pendingForItem, decideAs, statusName, openDecided = oldP, oldD, oldS, oldO })
+	openDecided = func(_ context.Context, a *model.Approval, by model.Decider, verdict, note string) (*model.ClientVerdict, error) {
+		a.Decisions = []model.Decision{{GrantID: by.Grant, Client: true, Name: by.Name, Verdict: verdict, Comment: note}}
+		w.own = append(w.own, a)
+		return &model.ClientVerdict{ResourceID: a.ResourceID, Verdict: verdict, Name: by.Name, Comment: note}, nil
+	}
 	pendingForItem = func(_ context.Context, kind, id string) (*model.Approval, error) {
 		if w.a.State != model.Pending || kind != w.a.ResourceKind || id != w.a.ResourceID {
 			return nil, model.ErrNotFound
@@ -50,15 +56,21 @@ func TestAClientsApprovalCountsOnlyOnARequestNamingTheirLink(t *testing.T) {
 	w := &decideWorld{a: clientRequest(0, nil, ours)}
 	w.clients(t)
 	ctx := context.Background()
-	clientVerdict(ctx, theirs, model.KindTask, w.a.ResourceID, "Ship it", "approved", "Dana", "")
+	clientVerdict(ctx, &guestModel.GuestGrant{Id: theirs}, uuid.Nil, model.KindTask, w.a.ResourceID, "Ship it", "approved", "Dana", "")
 	if len(w.a.Decisions) != 0 || w.a.State != model.Pending {
 		t.Fatalf("another link's verdict counted: %+v", w.a)
 	}
-	clientVerdict(ctx, ours, model.KindTask, uuid.NewString(), "Other", "approved", "Dana", "")
+	clientVerdict(ctx, &guestModel.GuestGrant{Id: ours}, uuid.Nil, model.KindTask, uuid.NewString(), "Other", "approved", "Dana", "")
 	if len(w.a.Decisions) != 0 {
 		t.Fatalf("a verdict on another item counted: %+v", w.a.Decisions)
 	}
-	clientVerdict(ctx, ours, model.KindTask, w.a.ResourceID, "Ship it", "approved", "Dana", "Lovely")
+	// Each is kept all the same, as a request of its own that it settles
+	// (store audit F3: the decisions are the one ledger).
+	if len(w.own) != 2 || w.own[0].ResourceID != w.a.ResourceID || w.own[0].State != model.Approved || w.own[1].ResourceID == w.a.ResourceID ||
+		w.own[1].TaskID.String() != w.own[1].ResourceID || len(w.own[1].ClientGrants) != 1 || w.own[1].ClientGrants[0] != ours.String() {
+		t.Fatalf("the verdicts no open request names their link for: %+v", w.own)
+	}
+	clientVerdict(ctx, &guestModel.GuestGrant{Id: ours}, uuid.Nil, model.KindTask, w.a.ResourceID, "Ship it", "approved", "Dana", "Lovely")
 	if len(w.a.Decisions) != 1 || w.a.Decisions[0].GrantID != ours || w.a.Decisions[0].Name != "Dana" || w.a.State != model.Approved {
 		t.Fatalf("the named link's approval: %+v", w.a)
 	}
@@ -82,7 +94,7 @@ func TestARequestThatWantsTheClientWaitsForThem(t *testing.T) {
 	if v, err := Decide(ctx, member, w.a.TaskID, w.a.ID, model.VerdictApprove, ""); err != nil || v.State != model.Pending || len(w.moved) != 0 {
 		t.Fatalf("the member alone: %+v %v moved %v", v, err, w.moved)
 	}
-	clientVerdict(ctx, link, model.KindTask, w.a.ResourceID, "Ship it", "approved", "", "")
+	clientVerdict(ctx, &guestModel.GuestGrant{Id: link}, uuid.Nil, model.KindTask, w.a.ResourceID, "Ship it", "approved", "", "")
 	if w.a.State != model.Approved || len(w.moved) != 1 {
 		t.Fatalf("with the client too: %+v moved %v", w.a, w.moved)
 	}
@@ -97,7 +109,7 @@ func TestAClientsChangesCloseTheRequest(t *testing.T) {
 	link := uuid.New()
 	w := &decideWorld{a: clientRequest(0, nil, link)}
 	w.clients(t)
-	clientVerdict(context.Background(), link, model.KindTask, w.a.ResourceID, "Ship it", "changes", "Dana", "The logo is too small")
+	clientVerdict(context.Background(), &guestModel.GuestGrant{Id: link}, uuid.Nil, model.KindTask, w.a.ResourceID, "Ship it", "changes", "Dana", "The logo is too small")
 	if w.a.State != model.Changes || len(w.moved) != 0 {
 		t.Fatalf("%+v moved %v", w.a, w.moved)
 	}
@@ -118,7 +130,7 @@ func TestAClientsAnswerThatFailsToSaveChangesNothing(t *testing.T) {
 	decideAs = func(context.Context, uuid.UUID, model.Decider, string, string) (*model.Approval, error) {
 		return nil, errors.New("connection reset by peer")
 	}
-	clientVerdict(context.Background(), link, model.KindTask, w.a.ResourceID, "Ship it", "approved", "Dana", "")
+	clientVerdict(context.Background(), &guestModel.GuestGrant{Id: link}, uuid.Nil, model.KindTask, w.a.ResourceID, "Ship it", "approved", "Dana", "")
 	if w.a.State != model.Pending || len(w.a.Decisions) != 0 || len(w.moved) != 0 || len(w.told) != 0 || len(w.events) != 0 {
 		t.Errorf("%+v moved %v told %v events %v", w.a, w.moved, w.told, w.events)
 	}

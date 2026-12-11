@@ -127,6 +127,18 @@ type Attendee struct {
 	// OutOfOffice says a member's decline is their out of office's: they
 	// were away with a rule that declines when the occurrence starts (head 5c).
 	OutOfOffice bool `json:"out_of_office,omitempty"`
+	// EarlierAnswer is what they answered before the event's time last
+	// moved, when that answer no longer stands (V-816): Response then reads
+	// needs_action. Shown only where their answer is (guestsShown).
+	EarlierAnswer *EarlierAnswer `json:"earlier_answer,omitempty"`
+}
+
+// EarlierAnswer is an answer given for a time the event no longer has, and
+// when it was given ("declined the old time on Tue").
+type EarlierAnswer struct {
+	Response string `json:"response"`
+	// AnsweredAt is nil when the answer has no recorded time (unknown).
+	AnsweredAt *time.Time `json:"answered_at,omitempty"`
 }
 
 // Recurrence is how a series repeats: its RFC 5545 rule and the rule in
@@ -199,6 +211,10 @@ type Event struct {
 	DeletedAt *time.Time              `json:"deleted_at,omitempty"`
 	// DeletedBy is who put it in the trash, when its row says so.
 	DeletedBy *Person `json:"deleted_by,omitempty"`
+	// SetBy is the admin who set this person's time off for them (V-1705),
+	// to whoever reads its details; absent when the person set it, or since
+	// changed it themselves, and for a Busy block.
+	SetBy *Person `json:"set_by,omitempty"`
 	// OutOfOffice is an out-of-office event's decline rule, read by its
 	// owner alone (head 5b).
 	OutOfOffice *OOOView `json:"out_of_office,omitempty"`
@@ -326,7 +342,7 @@ func (in AnswerInput) noteTooLong() bool {
 }
 
 // inputError is an EventInputError, said in words.
-func inputError(msg string) error { return &EventInputError{msg} }
+func inputError(msg string) error { return &EventInputError{msg: msg} }
 
 // refusal is an EventRefusal, said in words.
 func refusal(msg string) error { return &EventRefusal{msg} }
@@ -404,7 +420,9 @@ func setWhen(e *models.Event, start, end When) error {
 		if startZone == "" {
 			startZone = e.TZ
 		}
-		s, en := start.At.UTC(), end.At.UTC()
+		// The database keeps microseconds: a time re-sent with finer digits
+		// is the time it has, never a move (V-816).
+		s, en := start.At.UTC().Truncate(time.Microsecond), end.At.UTC().Truncate(time.Microsecond)
 		e.StartAt, e.EndAt = &s, &en
 		e.StartDate, e.EndDate = "", ""
 		e.TZ = zoneOrUTC(startZone)

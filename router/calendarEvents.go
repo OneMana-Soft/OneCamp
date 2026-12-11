@@ -22,6 +22,10 @@ func mountCalendarEvents(rt calendarRouters) {
 	rt.Member.Get("/calendar/insights", eventController.YourWeek)
 	rt.Member.Get("/calendar/sync/{provider}", eventController.SyncStatus)
 	rt.Member.Post("/calendar/sync/{provider}/move", eventController.MoveFrom)
+	// The caller's own sync conflicts (gcal-8 H3a): a 404 for another's.
+	rt.Member.Get("/calendar/sync/conflicts", eventController.CalendarSyncConflicts)
+	rt.Member.Post("/calendar/sync/conflicts/{conflictId}/keep", eventController.KeepMineInSyncConflict)
+	rt.Member.Post("/calendar/sync/conflicts/{conflictId}/dismiss", eventController.DismissSyncConflict)
 	rt.Member.Post("/calendar/projects/{projectId}/calendar", eventController.ProjectCalendar)
 	rt.Member.Post("/calendar/channels/{channelId}/calendar", eventController.ChannelCalendar)
 	rt.Member.Post("/calendar/teams/{teamId}/calendar", eventController.TeamCalendar)

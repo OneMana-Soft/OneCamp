@@ -18,6 +18,7 @@ import (
 	taskWriter "github.com/akashc777/OneCamp/business/TaskWriter"
 	workAccess "github.com/akashc777/OneCamp/business/WorkAccess"
 	taskDomain "github.com/akashc777/OneCamp/domain/Task"
+	triageDomain "github.com/akashc777/OneCamp/domain/Triage"
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	triageModel "github.com/akashc777/OneCamp/models/postgres/Triage"
@@ -66,23 +67,36 @@ const (
 )
 
 // Sources is every door, as migration 595's check on triage_items.source
-// takes them.
-var Sources = []Source{FromForm, FromAPI, FromAgent, FromGitHub, FromChat, FromImport, FromMail}
+// takes them: domain/Triage Doors, the one list (business/SLA's rules read it
+// too), each named above.
+var Sources = func() []Source {
+	out := make([]Source, len(triageDomain.Doors))
+	for i, d := range triageDomain.Doors {
+		out[i] = Source(d)
+	}
+	return out
+}()
 
 // Requester is who asked for a task: a member, or a form's visitor by the
-// name and email they gave (either may be empty).
+// name and email they gave (either may be empty); and for the chat door, the
+// message it was sent from (chat.go), else none.
 type Requester struct {
 	UserUUID *uuid.UUID
 	Name     string
 	Email    string
+	Message  MessageRef
 }
 
 // Request is a task waiting in triage as its queue shows it: the item, and
-// the task's name and status as the reader may read them.
+// the task's name and status as the reader may read them; where its SLA timer
+// stands, for a reader who reads the project's SLA state; and the message it
+// was sent from, for a reader who may read that message (chat.go).
 type Request struct {
 	triageModel.Item
-	Name   string `json:"name"`
-	Status string `json:"status"`
+	Name    string                `json:"name"`
+	Status  string                `json:"status"`
+	SLA     *dgraphStruct.TaskSLA `json:"sla,omitempty"`
+	Message *SentFrom             `json:"message,omitempty"`
 }
 
 // Seams for tests.
@@ -162,6 +176,9 @@ func HoldAll(ctx context.Context, projectID uuid.UUID, src Source, in []Arrival)
 		items[i] = triageModel.Item{
 			TaskUUID: a.TaskID, ProjectUUID: projectID, Source: string(src),
 			RequesterUUID: a.From.UserUUID, RequesterName: bounded(a.From.Name, 200), RequesterEmail: bounded(a.From.Email, 320),
+		}
+		if entityKind(a.From.Message.Kind) != "" && a.From.Message.ID != "" {
+			items[i].MessageKind, items[i].MessageID = a.From.Message.Kind, a.From.Message.ID
 		}
 	}
 	if err := put(ctx, items); err != nil {
@@ -303,12 +320,23 @@ func (queue) Waiting(ctx context.Context, who *userModels.UserInfo, projectID uu
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Request, 0, len(items))
+	shown := make([]triageModel.Item, 0, len(items))
 	for _, it := range items {
 		// A task deleted while it waited, or kept from this reader, isn't shown.
-		if t, ok := tasks[it.TaskUUID.String()]; ok {
-			out = append(out, Request{Item: it, Name: t.Name, Status: t.Status})
+		if _, ok := tasks[it.TaskUUID.String()]; ok {
+			shown = append(shown, it)
 		}
+	}
+	if len(shown) == 0 {
+		return []Request{}, nil
+	}
+	// What only some readers see of what is shown: the timers (the project's
+	// members) and the messages (whoever may read each), one read each.
+	timers, messages := timersOf(ctx, projectID, shown), sentFrom(ctx, who, shown)
+	out := make([]Request, 0, len(shown))
+	for _, it := range shown {
+		t := tasks[it.TaskUUID.String()]
+		out = append(out, Request{Item: it, Name: t.Name, Status: t.Status, SLA: timers[it.TaskUUID.String()], Message: messages[it.TaskUUID]})
 	}
 	return out, nil
 }
@@ -407,8 +435,11 @@ func (queue) Decide(ctx context.Context, who *userModels.UserInfo, taskID uuid.U
 // in their Inbox, while they may read the task now (taskDomain.Readers, the
 // one rule, as business/Approvals tells its requester): a decline with its
 // reason, a duplicate naming the original while they may read it too
-// (originalFor). A form's visitor or an issue's opener is nobody the
-// workspace knows; one who decided it themselves knows;
+// (originalFor). One who may not read it (a message's author sent to a
+// project they aren't in, by the chat door) is told only that it was taken
+// or closed, by whom: a closed notice that names nothing of the task or its
+// project and opens nothing (Notice.Closed). A form's visitor or an issue's
+// opener is nobody the workspace knows; one who decided it themselves knows;
 // a snooze decides nothing yet. The words are plain text, as people wrote
 // them: the Inbox and the email escape what they show.
 func tellRequester(ctx context.Context, who *userModels.UserInfo, task *dgraphStruct.DgraphTask, requester *uuid.UUID, c Choice, original *dgraphStruct.DgraphTask) {
@@ -421,11 +452,21 @@ func tellRequester(ctx context.Context, who *userModels.UserInfo, task *dgraphSt
 		helpers.LogErrorWithContext(ctx, "business/Triage: who may read task %s couldn't be read, so nobody is told: %+v", task.Uuid, err)
 		return
 	}
+	by := who.UserDgraphInfo.DisplayName()
 	if !readers[to] {
+		words := by + " took up your request"
+		switch c.Decision {
+		case Decline, Duplicate:
+			words = by + " closed your request"
+		}
+		tell(ctx, notificationBusiness.Notice{
+			Kind: "work.triage.decided", ResourceKind: workAccess.KindTask, ResourceUUID: task.Uuid,
+			Actor: &who.UserDgraphInfo, Data: map[string]string{"decision": string(c.Decision)},
+			DedupKey: "triage|" + task.Uuid + "|" + string(c.Decision), Title: words, Closed: true,
+		}, []notificationBusiness.NoticeRecipient{{UserUUID: to, Reason: "subject"}})
 		return
 	}
 	title := named(ctx, task.Uuid, task.Name)
-	by := who.UserDgraphInfo.DisplayName()
 	words, body := by+" accepted your request "+title, c.Reason
 	switch c.Decision {
 	case Decline:

@@ -11,6 +11,7 @@ package business
 import (
 	"context"
 	"errors"
+	"time"
 
 	policyBusiness "github.com/akashc777/OneCamp/business/Policy"
 	projectDomain "github.com/akashc777/OneCamp/domain/Project"
@@ -94,8 +95,19 @@ func layRead(ctx context.Context, reader string, shown []*dgraphStruct.DgraphTas
 		if !ok || !reads[timer.ProjectID.String()] {
 			continue
 		}
-		if s := StateAt(timer, now); s != None {
-			t.SLA = &dgraphStruct.TaskSLA{State: string(s), DueAt: timer.DueAt, RiskAt: timer.RiskAt}
+		if sla := laid(timer, now); sla != nil {
+			t.SLA = sla
 		}
 	}
+}
+
+// laid is where timer stands at now as a reader who reads it is shown it:
+// its state, when it is due and when it is at risk from; nil where it stands
+// nowhere (none, or ended). The one shape the lists and the triage queue
+// (StatesOf) both lay, so their chips draw one band.
+func laid(timer model.Timer, now time.Time) *dgraphStruct.TaskSLA {
+	if s := StateAt(timer, now); s != None {
+		return &dgraphStruct.TaskSLA{State: string(s), DueAt: timer.DueAt, RiskAt: timer.RiskAt}
+	}
+	return nil
 }

@@ -147,6 +147,9 @@ func (googleAdapter) Pull(ctx context.Context, cal calendarSyncBusiness.Remote, 
 // (syncErr).
 func (googleAdapter) Push(ctx context.Context, op calendarSyncBusiness.Op) (calendarSyncBusiness.Ref, error) {
 	ref, err := push(ctx, op)
+	if gerr := (*googleapi.Error)(nil); errors.As(err, &gerr) && gerr.Code == http.StatusGone {
+		return ref, fmt.Errorf("%w: %w", calendarSyncBusiness.ErrGone, err) // deleted there
+	}
 	return ref, syncErr(err)
 }
 
@@ -242,7 +245,7 @@ func syncErr(err error) error {
 		}
 		return fmt.Errorf("%w: %w", calendarSyncBusiness.ErrRefused, err)
 	case connectorBusiness.ProblemNotFound:
-		return fmt.Errorf("%w: %w", calendarSyncBusiness.ErrRefused, err)
+		return fmt.Errorf("%w: %w", calendarSyncBusiness.ErrGone, err)
 	}
 	if errors.As(err, &gerr) && gerr.Code == http.StatusBadRequest {
 		return fmt.Errorf("%w: %w", calendarSyncBusiness.ErrRefused, err)

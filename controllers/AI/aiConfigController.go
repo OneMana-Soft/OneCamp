@@ -584,8 +584,7 @@ func PullModelStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		helpers.WriteJSON(w, http.StatusInternalServerError, helpers.Envolope{"msg": "streaming not supported"})
 		return
 	}
@@ -597,9 +596,7 @@ func PullModelStream(w http.ResponseWriter, r *http.Request) {
 		if isUpdateRequired(err) {
 			payload["update_required"] = true
 		}
-		b, _ := json.Marshal(payload)
-		fmt.Fprintf(w, "data: %s\n\n", string(b))
-		flusher.Flush()
+		helpers.WriteSSEFrame(w, payload)
 		return
 	}
 
@@ -608,9 +605,7 @@ func PullModelStream(w http.ResponseWriter, r *http.Request) {
 	recordAIChange(r, "ai.model.pull_started", "Started pulling a model onto an AI provider", aiMeta{"provider_id": id, "model": req.Model})
 
 	for p := range progress {
-		b, _ := json.Marshal(p)
-		fmt.Fprintf(w, "data: %s\n\n", string(b))
-		flusher.Flush()
+		helpers.WriteSSEFrame(w, p)
 		if p.Done {
 			break
 		}

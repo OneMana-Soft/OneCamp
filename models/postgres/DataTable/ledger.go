@@ -60,6 +60,32 @@ type ChangeSet struct {
 	// turns write into the one change set): its Changes are added to it,
 	// after those it has, and an undone one takes no more (ErrUndone).
 	Append bool
+	// Linked is the links the write made its new rows with, which no change
+	// says (a new row's change is its cells). It is never stored: the write's
+	// Committing reads it, with the "#links:" changes, through LinksChanged.
+	Linked []FieldLinks
+}
+
+// LinksChanged is every link cs's write made or took away, by the field that
+// holds them: each "#links:" change's (a link's, its undo's, put back's), then
+// those its new rows were made with (Linked). Pure.
+func (cs *ChangeSet) LinksChanged() []FieldLinks {
+	var out []FieldLinks
+	links := func(ls []storedLink) []Link {
+		out := make([]Link, len(ls))
+		for i, l := range ls {
+			out[i] = Link{From: l.From, To: l.To}
+		}
+		return out
+	}
+	for _, c := range cs.Changes {
+		var lc linkChange
+		if !strings.HasPrefix(c.Field, LinksPrefix) || json.Unmarshal(c.After, &lc) != nil {
+			continue
+		}
+		out = append(out, FieldLinks{Field: lc.Field, Add: links(lc.Add), Remove: links(lc.Remove)})
+	}
+	return append(out, cs.Linked...)
 }
 
 // Stored is whether a write through ledgerTx stored cs, once it's done: one
@@ -256,35 +282,26 @@ func recordTx(ctx context.Context, tx *sql.Tx, cs *ChangeSet) error {
 
 // appendTx adds cs's changes to the change set cs.ID, stored already, in tx,
 // after the changes it has, and counts them into its rows and fields. The
-// change set is locked first, as ApplyInverse locks it, so a write and an
-// undo of it take turns: one undone already takes nothing more (ErrUndone),
-// and the write rolls back with it. Each write of a fill is of rows it
-// hasn't written before (it walks the table once), so its rows are added
-// to the count as they come.
+// count is the statement that reads whether the change set was undone
+// (tableDomain.AppendToChangeSetSQL), and it locks the set as ApplyInverse's
+// mark does, so a write and an undo of it take turns: one undone already
+// takes nothing more (ErrUndone), and the write rolls back with it; a turn
+// of a write's autofill queued before that write's undo writes nothing. Each
+// write of a fill is of rows it hasn't written before (it walks the table
+// once), so its rows are added to the count as they come.
 func appendTx(ctx context.Context, tx *sql.Tx, cs *ChangeSet) error {
 	ctx = pgexec.WithTx(ctx, tx)
-	undone, _, err := pgexec.QueryOne(ctx, `SELECT undone_by FROM data_table_change_sets WHERE id = $1 AND table_id = $2 FOR UPDATE`,
-		func(r pgexec.Row) (uuid.NullUUID, error) {
-			var u uuid.NullUUID
-			return u, r.Scan(&u)
-		}, cs.ID, cs.TableID)
-	if err != nil {
-		return err
-	}
-	if undone.Valid {
-		return ErrUndone
-	}
 	rows, fields := rowsAndFields(cs.Changes)
 	// Its fields, in the order they first came, each once.
-	at, _, err := pgexec.QueryOne(ctx, `UPDATE data_table_change_sets SET rows = rows + $2,
-			fields = (SELECT COALESCE(array_agg(u.f ORDER BY u.o), '{}') FROM (
-				SELECT f, MIN(o) AS o FROM unnest(fields || $3::text[]) WITH ORDINALITY AS a(f, o) GROUP BY f) u)
-		WHERE id = $1 RETURNING at`, func(r pgexec.Row) (time.Time, error) {
+	at, live, err := pgexec.QueryOne(ctx, tableDomain.AppendToChangeSetSQL, func(r pgexec.Row) (time.Time, error) {
 		var t time.Time
 		return t, r.Scan(&t)
-	}, cs.ID, rows, pq.Array(fields))
+	}, cs.ID, rows, pq.Array(fields), cs.TableID)
 	if err != nil {
 		return err
+	}
+	if !live {
+		return ErrUndone
 	}
 	cs.At, cs.Rows, cs.Fields = at, rows, fields // this write's, as its observers hear it
 	ids := make([]uuid.UUID, len(cs.Changes))
@@ -512,8 +529,12 @@ func createRowsTx(ctx context.Context, tx *sql.Tx, table, by uuid.UUID, rows []N
 		if err != nil {
 			return nil, err
 		}
-		if _, err := changeLinksMade(ctx, tx, links, live, maxPerRow); err != nil {
+		made, err := changeLinksMade(ctx, tx, links, live, maxPerRow)
+		if err != nil {
 			return nil, err
+		}
+		if cs != nil {
+			cs.Linked = append(cs.Linked, byField(made)...)
 		}
 	}
 	out := make([]*Row, len(ids))
@@ -858,6 +879,16 @@ func deleteRows(ctx context.Context, tx *sql.Tx, table, by uuid.UUID, ids []uuid
 // deleteRowsAt is deleteRows with a version for each row (versions; a row not
 // in it takes version, and 0 is any).
 func deleteRowsAt(ctx context.Context, tx *sql.Tx, table, by uuid.UUID, ids []uuid.UUID, versions map[uuid.UUID]int64, version int64, cs *ChangeSet) (map[uuid.UUID]bool, error) {
+	return deleteRowsSince(ctx, tx, table, by, ids, versions, version, uuid.Nil, cs)
+}
+
+// deleteRowsSince is deleteRowsAt where a row's writes in change set own
+// count as none (uuid.Nil: none do): the undo of a write that made rows
+// deletes each while the only writes to it since are that write's own
+// autofill (AutofillOf). Its rows are locked first, so the count of own's
+// writes the delete reads is the rows' last (tableDomain.DeleteRowsAtSQL),
+// in one statement however many rows.
+func deleteRowsSince(ctx context.Context, tx *sql.Tx, table, by uuid.UUID, ids []uuid.UUID, versions map[uuid.UUID]int64, version int64, own uuid.UUID, cs *ChangeSet) (map[uuid.UUID]bool, error) {
 	want := make([]int64, len(ids))
 	for i, id := range ids {
 		want[i] = version
@@ -865,37 +896,30 @@ func deleteRowsAt(ctx context.Context, tx *sql.Tx, table, by uuid.UUID, ids []uu
 			want[i] = v
 		}
 	}
-	// Locked in id order, as every write of many rows locks them.
-	rs, err := tx.QueryContext(ctx, `WITH p AS (SELECT * FROM unnest($2::uuid[], $4::bigint[]) AS p(id, want)),
-		l AS (SELECT r.id FROM data_table_rows r JOIN p ON p.id = r.id WHERE r.table_id = $1 AND r.deleted_at IS NULL
-			ORDER BY r.id FOR UPDATE OF r)
-		UPDATE data_table_rows r SET deleted_at = NOW(), deleted_by = $3, updated_at = NOW(), version = r.version + 1
-		FROM p JOIN l ON l.id = p.id WHERE r.id = p.id AND (p.want = 0 OR r.version = p.want)
-		RETURNING r.id, r.values, r.position_key, r.row_no, r.version`, table, ids, nullUUID(by), want)
-	if err != nil {
-		return nil, err
+	txc := pgexec.WithTx(ctx, tx)
+	if own != uuid.Nil {
+		if _, err := pgexec.Exec(txc, tableDomain.LockLiveRowsSQL, table, ids); err != nil {
+			return nil, err
+		}
 	}
 	type was struct {
+		id      uuid.UUID
 		values  string
 		key     sql.NullString
 		no      sql.NullInt64
 		version int64
 	}
-	gone := map[uuid.UUID]was{}
-	var order []uuid.UUID
-	for rs.Next() {
-		var id uuid.UUID
-		var w was
-		if err := rs.Scan(&id, &w.values, &w.key, &w.no, &w.version); err != nil {
-			rs.Close()
-			return nil, err
-		}
-		gone[id] = w
-		order = append(order, id)
-	}
-	rs.Close()
-	if err := rs.Err(); err != nil {
+	rs, err := pgexec.Query(txc, tableDomain.DeleteRowsAtSQL, func(r pgexec.Row) (w was, err error) {
+		err = r.Scan(&w.id, &w.values, &w.key, &w.no, &w.version)
+		return w, err
+	}, table, ids, nullUUID(by), want, own)
+	if err != nil {
 		return nil, err
+	}
+	gone := make(map[uuid.UUID]was, len(rs))
+	order := make([]uuid.UUID, len(rs))
+	for i, w := range rs {
+		gone[w.id], order[i] = w, w.id
 	}
 	out := make(map[uuid.UUID]bool, len(gone))
 	if len(gone) == 0 {
@@ -1218,6 +1242,23 @@ func changeRowLinksTx(ctx context.Context, tx *sql.Tx, row, shown uuid.UUID, cha
 	return len(made), len(gone), nil
 }
 
+// byField is links made, as the links each field made, fields in the order
+// they first come. Pure.
+func byField(made []storedLink) []FieldLinks {
+	var out []FieldLinks
+	at := map[uuid.UUID]int{}
+	for _, l := range made {
+		i, seen := at[l.Field]
+		if !seen {
+			i = len(out)
+			at[l.Field] = i
+			out = append(out, FieldLinks{Field: l.Field})
+		}
+		out[i].Add = append(out[i].Add, Link{From: l.From, To: l.To})
+	}
+	return out
+}
+
 // removeLinks takes away a field's links that change removes, in tx, and
 // says which it took.
 func removeLinks(ctx context.Context, tx *sql.Tx, change FieldLinks) ([]storedLink, error) {
@@ -1432,6 +1473,22 @@ func LatestToRedo(ctx context.Context, table, actor uuid.UUID) (*ChangeSet, erro
 // ErrUndone is a change set undone already.
 var ErrUndone = errors.New("that change was undone already")
 
+// autofillSpace names the change sets of writes' autofills (AutofillOf).
+var autofillSpace = uuid.MustParse("6f1c2a4e-8b3d-4f5a-9c7e-1d2b3a4c5e6f")
+
+// AutofillOf is the id of the change set of write's autofill (the AI
+// columns a write's rows fill, business/DataTable autofillCells), named
+// after the write so that its undo finds it without a read: each write
+// starts one autofill at most, and one change set of it. An undo of a write
+// that made rows removes those its autofill alone wrote since, and stops it
+// (ApplyInverse). uuid.Nil for a write with no change set: a new id.
+func AutofillOf(write uuid.UUID) uuid.UUID {
+	if write == uuid.Nil {
+		return uuid.New()
+	}
+	return uuid.NewSHA1(autofillSpace, write[:])
+}
+
 // Reversal is what an undo or a redo did: how many of the change set's
 // changes it reversed, and how many it left, as what they changed had
 // changed again since.
@@ -1445,7 +1502,9 @@ type Reversal struct {
 //
 //   - a cell goes back to its value before only while it holds its value after;
 //   - a row made is deleted, and a row brought back deleted again, only while
-//     its version is the one target left it at (nobody has written it since);
+//     its version is the one target left it at (nobody has written it since),
+//     or, for a row made, that and one a write of target's own autofill
+//     (AutofillOf), which this undo stops: its queued turns write nothing;
 //   - a row deleted comes back only while it's deleted at the version target
 //     left it at, with its links whose other row is live;
 //   - a row moved goes back only while it's where target put it;
@@ -1508,8 +1567,14 @@ func ApplyInverse(ctx context.Context, table, by uuid.UUID, target uuid.UUID, ma
 			return err
 		}
 		done.Reversed += n
-		// Rows made, or brought back, go again while nobody has written them since.
-		for _, group := range [][]Change{made, restored} {
+		// Rows made, or brought back, go again while nobody has written them
+		// since: nobody but, for rows target made, target's own autofill
+		// (CR-644 F1), which stops with this undo (MarkUndoneSQL below).
+		var autofill uuid.UUID
+		if len(made) > 0 {
+			autofill = AutofillOf(target)
+		}
+		for g, group := range [][]Change{made, restored} {
 			if len(group) == 0 {
 				continue
 			}
@@ -1520,7 +1585,11 @@ func ApplyInverse(ctx context.Context, table, by uuid.UUID, target uuid.UUID, ma
 				_ = json.Unmarshal(c.After, &a)
 				ids[i], versions[c.Row] = c.Row, a.Version
 			}
-			gone, err := deleteRowsAt(ctx, tx, table, by, ids, versions, 0, cs)
+			own := autofill
+			if g > 0 {
+				own = uuid.Nil
+			}
+			gone, err := deleteRowsSince(ctx, tx, table, by, ids, versions, 0, own, cs)
 			if err != nil {
 				return err
 			}
@@ -1574,7 +1643,7 @@ func ApplyInverse(ctx context.Context, table, by uuid.UUID, target uuid.UUID, ma
 				}
 			}
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE data_table_change_sets SET undone_by = $2 WHERE id = $1`, target, cs.ID)
+		_, err = tx.ExecContext(ctx, tableDomain.MarkUndoneSQL, target, cs.ID, autofill)
 		return err
 	})
 	if err != nil {
@@ -1939,13 +2008,14 @@ func restoreField(ctx context.Context, db execer, f *Field) error {
 	return nil
 }
 
-// DeletedTables is the deleted tables a person may bring back (their own, or
-// every one for an admin), newest first, at most limit.
+// DeletedTables is the deleted tables a person may bring back (their own in
+// a base that opens to them, or every one for an admin), newest first, at
+// most limit (tableDomain.DeletedTablesWhere).
 func DeletedTables(ctx context.Context, user uuid.UUID, isAdmin bool, limit int) ([]*DataTable, map[uuid.UUID]uuid.UUID, error) {
 	dbctx, cancel := context.WithTimeout(ctx, postgresInit.DBConn.DBTimeout)
 	defer cancel()
 	rs, err := postgresInit.DBConn.SqlDB.QueryContext(dbctx, `SELECT `+tableColumns+`, deleted_by FROM data_tables
-		WHERE deleted_at IS NOT NULL AND purge_at IS NULL AND ($2 OR created_by = $1) ORDER BY deleted_at DESC, id DESC LIMIT $3`, user, isAdmin, limit)
+		WHERE `+tableDomain.DeletedTablesWhere+` ORDER BY deleted_at DESC, id DESC LIMIT $3`, user, isAdmin, limit)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "models/DeletedTables err: %+v", err)
 		return nil, nil, err
@@ -1974,18 +2044,18 @@ func GetDeletedTable(ctx context.Context, id uuid.UUID) (*DataTable, error) {
 	return t, err
 }
 
-// RestoreTable brings a deleted table back.
-func RestoreTable(ctx context.Context, id uuid.UUID) error {
-	n, err := pgexec.Exec(ctx, `UPDATE data_tables SET deleted_at = NULL, deleted_by = NULL, updated_at = NOW()
-		WHERE id = $1 AND deleted_at IS NOT NULL AND purge_at IS NULL`, id)
+// RestoreTableInto brings deleted table id back into live base, holding the
+// base until the transaction commits (tableDomain.RestoreTableIntoSQL):
+// false when the base is gone, or the table isn't in the trash.
+func RestoreTableInto(ctx context.Context, id, base uuid.UUID) (bool, error) {
+	_, done, err := pgexec.QueryOne(ctx, tableDomain.RestoreTableIntoSQL, func(r pgexec.Row) (uuid.UUID, error) {
+		var got uuid.UUID
+		return got, r.Scan(&got)
+	}, id, base)
 	if err != nil {
-		helpers.LogErrorWithContext(ctx, "models/RestoreTable err: %+v", err)
-		return err
+		helpers.LogErrorWithContext(ctx, "models/RestoreTableInto err: %+v", err)
 	}
-	if n == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
+	return done, err
 }
 
 // ───────────────────────── upkeep ─────────────────────────

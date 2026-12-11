@@ -28,7 +28,18 @@ var (
 	}
 	// The person's fetch window (business.AllowFetch, FetchesPerMinute).
 	allowFetch = business.AllowFetch
+	// A message link card's picture (chat P4).
+	cardPicture = business.CardPicture
+	// linkPreviewsOn is the workspace's chat.link_previews: on unless an
+	// admin turned it off (O16).
+	linkPreviewsOn = func(ctx context.Context) bool {
+		return policyBusiness.Policies.Bool(ctx, policyBusiness.ChatLinkPreviews)
+	}
 )
+
+// inMessage is the preview asked for a message's card (?in=message), which
+// the workspace's chat.link_previews switch governs; a doc's bookmark isn't.
+func inMessage(r *http.Request) bool { return r.URL.Query().Get("in") == "message" }
 
 // errLimited is a person over their fetches for the minute.
 type errLimited struct{ retryAfter int }
@@ -86,6 +97,13 @@ func Unfurl(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Previews in messages switched off: nothing is fetched, and the card
+	// says why, so the message shows its link as a link.
+	if inMessage(r) && !linkPreviewsOn(r.Context()) {
+		w.Header().Set("Cache-Control", "private, max-age=600")
+		helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": business.Card{URL: r.URL.Query().Get("url"), Reason: business.ReasonOff}})
+		return
+	}
 	card, err := unfurlCard(r.Context(), r.URL.Query().Get("url"), budget(r, "preview", person.UserUUID))
 	if errors.Is(err, business.ErrInvalidURL) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Give a link that starts with http:// or https://."})
@@ -132,6 +150,8 @@ type storeRequest struct {
 // notStoredMessages say why a picture wasn't kept, and what to do.
 var notStoredMessages = map[string]string{
 	business.ReasonBlocked:     "That picture is on an address inside your network, so it can't be added from a link. Upload the file instead.",
+	business.ReasonPort:        "Pictures can only come from ordinary web addresses (port 80 or 443). Upload the file instead.",
+	business.ReasonRedirects:   "That link redirects too many times. Upload the file instead.",
 	business.ReasonUnreachable: "Your server couldn't reach that picture. Upload the file instead.",
 	business.ReasonTimeout:     "That picture took too long to arrive. Try again, or upload the file.",
 	business.ReasonBadStatus:   "The site didn't send that picture. Check the link, or upload the file.",
@@ -175,4 +195,50 @@ func StoreRemote(w http.ResponseWriter, r *http.Request) {
 		helpers.LogErrorWithContext(r.Context(), "controllers/Unfurl/StoreRemote err: %+v", err)
 		helpers.WriteRetryLater(w, "The picture couldn't be added.")
 	}
+}
+
+// pictureCSP lets a picture served here do nothing but be a picture: no
+// script, no style, no frame, no form, even if it were opened as a page.
+const pictureCSP = "default-src 'none'; sandbox"
+
+// Picture GET /unfurl/picture?url=&kind=thumb|icon serves the thumbnail or
+// icon of the card for a link in a message (chat P4), read by this server
+// through safefetch and kept a day, so no reader's browser asks the site.
+// Only a picture from the link's own card: never a picture address the
+// client names. Previews switched off answer 404, and nothing is fetched.
+func Picture(w http.ResponseWriter, r *http.Request) {
+	person, ok := who(w, r)
+	if !ok {
+		return
+	}
+	if !linkPreviewsOn(r.Context()) {
+		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "Link previews are off in this workspace."})
+		return
+	}
+	q := r.URL.Query()
+	pic, err := cardPicture(r.Context(), q.Get("url"), q.Get("kind"), budget(r, "picture", person.UserUUID))
+	switch {
+	case errors.Is(err, business.ErrInvalidURL) || errors.Is(err, business.ErrBadKind):
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Give a link that starts with http:// or https://, and a kind of thumb or icon."})
+		return
+	case limited(w, err):
+		return
+	case errors.Is(err, business.ErrNoPicture):
+		w.Header().Set("Cache-Control", "private, max-age=600")
+		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "This link has no picture."})
+		return
+	case err != nil:
+		helpers.LogErrorWithContext(r.Context(), "controllers/Unfurl/Picture err: %+v", err)
+		helpers.WriteRetryLater(w, "The picture couldn't be read.")
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", pic.ContentType)
+	h.Set("Content-Length", strconv.Itoa(len(pic.Body)))
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", pictureCSP)
+	h.Set("Content-Disposition", "inline")
+	h.Set("Cache-Control", "private, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pic.Body)
 }

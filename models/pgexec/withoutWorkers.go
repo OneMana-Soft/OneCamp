@@ -77,6 +77,21 @@ func plannedForItsRun(ctx context.Context, args []any) []any {
 	if !ranWithoutWorkers(ctx) {
 		return args
 	}
+	return PlannedEachRun(args...)
+}
+
+// PlannedEachRun is a read's arguments with pgx's QueryExecModeDescribeExec
+// ahead of them, wherever it runs: Postgres plans the read for each run, with
+// its own arguments, rather than running the plan its pooled session
+// prepared, which after five runs may be the generic plan, made for no
+// argument in particular (plan_cache_mode auto). It is for a read whose best
+// plan turns on its arguments: a view's find, whose text is the same for
+// every table and word (models/postgres/DataTable rowQueryModel.go). Arguments
+// that already carry it are given back as they are.
+func PlannedEachRun(args ...any) []any {
+	if len(args) > 0 && args[0] == pgx.QueryExecModeDescribeExec {
+		return args
+	}
 	return append([]any{pgx.QueryExecModeDescribeExec}, args...)
 }
 

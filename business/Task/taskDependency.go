@@ -40,28 +40,88 @@ var (
 
 // mayChangeInTxn is whether user may take a dependency or a parent off task,
 // as read inside the change's transaction for them, by the rule (Work
-// Access's MayUnlink: an archived project's tasks are read-only).
+// Access's MayUnlink: an archived project's tasks are read-only). A task they
+// can't see is not there (ErrDependencyMissing).
 func mayChangeInTxn(ctx context.Context, task *dgraphStruct.DgraphTask, user *dgraphStruct.DgraphUser) error {
 	s, f, err := workAccess.OfTask(ctx, user.Uuid, user.Uid, task)
 	if err != nil {
 		return err
 	}
-	return workAccess.MayUnlink(workAccess.VerdictOf(s, f))
+	v := workAccess.VerdictOf(s, f)
+	if err := hiddenIsMissing(v); err != nil {
+		return err
+	}
+	return workAccess.MayUnlink(v)
 }
 
 // mayLinkInTxn is whether user may make task wait on blocker, as read inside
 // the dependency's transaction, by Work Access's dependency rule (DG10): in
 // one project, changing the task is enough; across two, changing tasks in
-// both. A blocker they can't see is not there (ErrDependencyMissing).
+// both. A task or a blocker they can't see is not there
+// (ErrDependencyMissing).
 func mayLinkInTxn(ctx context.Context, task, blocker *dgraphStruct.DgraphTask, user *dgraphStruct.DgraphUser) error {
-	verdicts, err := workAccess.JudgeTasks(ctx, user.Uuid, user.Uid, task, blocker)
+	waiting, other, err := judgeEnds(ctx, task, blocker, user)
 	if err != nil {
 		return err
 	}
-	same := strings.EqualFold(task.Project.Uuid, blocker.Project.Uuid)
-	err = workAccess.MayLink(verdicts[strings.ToLower(task.Uuid)], verdicts[strings.ToLower(blocker.Uuid)], same)
-	if errors.Is(err, workAccess.ErrHiddenEnd) {
-		return ErrDependencyMissing
+	return mayLink(waiting, other, strings.EqualFold(task.Project.Uuid, blocker.Project.Uuid))
+}
+
+// judgeEnds is user's verdict on each task of a link, task's and other's, as
+// read inside the change's transaction (Work Access's JudgeTasks: one read
+// for both).
+func judgeEnds(ctx context.Context, task, other *dgraphStruct.DgraphTask, user *dgraphStruct.DgraphUser) (workAccess.Verdict, workAccess.Verdict, error) {
+	verdicts, err := workAccess.JudgeTasks(ctx, user.Uuid, user.Uid, task, other)
+	if err != nil {
+		return workAccess.Verdict{}, workAccess.Verdict{}, err
+	}
+	return verdicts[strings.ToLower(task.Uuid)], verdicts[strings.ToLower(other.Uuid)], nil
+}
+
+// mayLink is mayLinkInTxn on the verdicts already read: the waiting task's
+// (waiting) and the blocker's (other); sameProject says whether both are in
+// one project. A task they can't see, at either end, is not there before any
+// change rule is asked, so a refusal of the waiting task never says the
+// other end exists. Pure.
+func mayLink(waiting, other workAccess.Verdict, sameProject bool) error {
+	if err := hiddenIsMissing(waiting); err != nil {
+		return err
+	}
+	if err := hiddenIsMissing(other); err != nil {
+		return err
+	}
+	return workAccess.MayLink(waiting, other, sameProject)
+}
+
+// unseenFirst is nil when the person sees both tasks of a link (verdicts
+// waiting and other), else mayLink's answer for a task they can't see: it
+// is not there. A door asks it before its own checks of the tasks (a
+// sub-task, a task in no project), so no answer says what a task they can't
+// see is. Pure.
+func unseenFirst(waiting, other workAccess.Verdict) error {
+	if waiting.See && other.See {
+		return nil
+	}
+	return mayLink(waiting, other, false)
+}
+
+// hiddenIsMissing is nil when the person sees the task of verdict v, else
+// ErrDependencyMissing, before any change rule is asked: a task they can't
+// see is not there for them, so no answer (a refusal in words) says it
+// exists. Pure.
+func hiddenIsMissing(v workAccess.Verdict) error {
+	if v.See {
+		return nil
+	}
+	return ErrDependencyMissing
+}
+
+// asNotVisible is err, with ErrDependencyMissing (a task the person can't
+// see, or that isn't there) as ErrTaskNotVisible, for the doors whose missing
+// task is ErrTaskNotVisible (a typed link, a parent).
+func asNotVisible(err error) error {
+	if errors.Is(err, ErrDependencyMissing) {
+		return ErrTaskNotVisible
 	}
 	return err
 }
@@ -93,7 +153,8 @@ func live(t *dgraphStruct.DgraphTask) bool {
 // AddTaskDependency makes taskUUID wait on blockerUUID in the way kind says
 // (empty is finish to start), lag days after (negative: ahead). Both must be
 // live top-level tasks of projects: of one, where the person may change the
-// task, or of two, where they may change tasks in both (DG10). The blocker
+// task, or of two, where they may change tasks in both (DG10); a task they
+// can't see is not there, whatever it is. The blocker
 // must not already wait on the task, however indirectly. Adding a
 // dependency that's already there changes how it waits, if that's different;
 // it goes into the task's history only when it's new.
@@ -113,6 +174,15 @@ func AddTaskDependency(ctx context.Context, taskUUID, blockerUUID, kind string, 
 		if !live(pair.Task) || !live(pair.Blocker) {
 			return ErrDependencyMissing
 		}
+		// The see-check comes first: a task the person can't see is not
+		// there, so the checks of what it is come after.
+		waiting, other, err := judgeEnds(ctx, pair.Task, pair.Blocker, user)
+		if err != nil {
+			return err
+		}
+		if err := unseenFirst(waiting, other); err != nil {
+			return err
+		}
 		// A task in an epic takes dependencies; a sub-task doesn't.
 		if pair.Task.ParentTask != nil || pair.Blocker.ParentTask != nil {
 			sub, err := anySubTask(ctx, taskUUID, blockerUUID)
@@ -126,7 +196,7 @@ func AddTaskDependency(ctx context.Context, taskUUID, blockerUUID, kind string, 
 		if pair.Task.Project == nil || pair.Blocker.Project == nil || pair.Task.Project.Uuid == "" || pair.Blocker.Project.Uuid == "" {
 			return ErrDependencyProject
 		}
-		if err := mayLinkInTxn(ctx, pair.Task, pair.Blocker, user); err != nil {
+		if err := mayLink(waiting, other, strings.EqualFold(pair.Task.Project.Uuid, pair.Blocker.Project.Uuid)); err != nil {
 			return err
 		}
 		if pair.Upstream[taskUUID] {
@@ -260,8 +330,10 @@ type movePlan struct {
 }
 
 // planMove works out a move from the tasks read (the moved one and those
-// waiting on it): the moved task to dates (nil: as it is), and the tasks the
-// person may change pushed along.
+// waiting on it): the moved task to dates (nil: as it is), as a change of its
+// dates (NeedSetDates: its assignee's own-task right included, P1-A), and the
+// tasks the person may change (Verdict.Move) pushed along; those they may not
+// stay put.
 func planMove(ctx context.Context, all []*dgraphStruct.DgraphTask, movedUUID string, dates *TaskDates, loc *time.Location, user *dgraphStruct.DgraphUser) (*movePlan, error) {
 	verdicts, err := shiftSeams.judge(ctx, user.Uuid, user.Uid, all...)
 	if err != nil {
@@ -289,7 +361,7 @@ func planMove(ctx context.Context, all []*dgraphStruct.DgraphTask, movedUUID str
 		return nil, ErrDependencyMissing
 	}
 	v := verdicts[strings.ToLower(moved.Uuid)]
-	if err := v.Standing.CheckTask(workAccess.NeedEditTask, v.Facts); err != nil {
+	if err := v.Standing.CheckTaskOn(ctx, workAccess.NeedSetDates, v.Facts, moved.Uuid); err != nil {
 		return nil, err
 	}
 	planned := moved

@@ -8,7 +8,7 @@ import (
 	"time"
 
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
-	reviewModel "github.com/akashc777/OneCamp/models/postgres/ClientReview"
+	approvalsModel "github.com/akashc777/OneCamp/models/postgres/Approvals"
 	guestModel "github.com/akashc777/OneCamp/models/postgres/Guest"
 	"github.com/google/uuid"
 )
@@ -128,27 +128,31 @@ func TestOnlySomeoneWhoMayCommentAnswersAGuestAndNeverAnAgent(t *testing.T) {
 }
 
 func TestAClientGivesADocAVerdictOnlyThroughACommentLink(t *testing.T) {
-	prevAdd, prevPost, prevOn := addDocReview, postGuestNote, guestAccessOn
-	t.Cleanup(func() { addDocReview, postGuestNote, guestAccessOn = prevAdd, prevPost, prevOn })
+	prevAdd, prevPost, prevOn := ClientVerdict, postGuestNote, guestAccessOn
+	t.Cleanup(func() { ClientVerdict, postGuestNote, guestAccessOn = prevAdd, prevPost, prevOn })
 	guestAccessOn = func() bool { return true }
 	var said string
-	addDocReview = func(doc string, _ uuid.UUID, decision, name, note string) (*reviewModel.DocReview, error) {
-		return &reviewModel.DocReview{DocUUID: doc, Decision: decision, Name: name, Note: note, CreatedAt: time.Now()}, nil
+	ClientVerdict = func(_ context.Context, _ *guestModel.GuestGrant, _ uuid.UUID, kind, doc, _, decision, name, note string) (*approvalsModel.ClientVerdict, error) {
+		if kind != approvalsModel.KindDoc {
+			t.Errorf("a doc's verdict kept as a %s's", kind)
+		}
+		verdict := map[string]string{reviewApproved: approvalsModel.VerdictApprove, reviewChanges: approvalsModel.VerdictChanges}[decision]
+		return &approvalsModel.ClientVerdict{ResourceID: doc, Verdict: verdict, Name: name, Comment: note, DecidedAt: time.Now()}, nil
 	}
 	postGuestNote = func(_ context.Context, _ *guestModel.GuestGrant, _ string, text string) (*GuestCommentView, error) {
 		said = text
 		return &GuestCommentView{}, nil
 	}
 	view := &guestModel.GuestGrant{Id: uuid.New(), ResourceType: guestModel.ResourceDoc, ResourceID: "d", Capability: guestModel.CapabilityView}
-	if _, err := ReviewDocAsGuest(context.Background(), view, "Dana", reviewModel.Approved, ""); !errors.Is(err, ErrForbidden) {
+	if _, err := ReviewDocAsGuest(context.Background(), view, "Dana", reviewApproved, ""); !errors.Is(err, ErrForbidden) {
 		t.Errorf("a view link gave a verdict: %v", err)
 	}
 	comment := &guestModel.GuestGrant{Id: uuid.New(), ResourceType: guestModel.ResourceDoc, ResourceID: "d", Capability: guestModel.CapabilityComment}
-	got, err := ReviewDocAsGuest(context.Background(), comment, "Dana", reviewModel.Changes, "The second section is wrong")
-	if err != nil || got.Decision != reviewModel.Changes || said != "Changes requested: The second section is wrong" {
+	got, err := ReviewDocAsGuest(context.Background(), comment, "Dana", reviewChanges, "The second section is wrong")
+	if err != nil || got.Decision != reviewChanges || said != "Changes requested: The second section is wrong" {
 		t.Errorf("a verdict: %+v %v, said %q", got, err, said)
 	}
-	if _, err := ReviewDocAsGuest(context.Background(), comment, "Dana", reviewModel.Changes, ""); err == nil {
+	if _, err := ReviewDocAsGuest(context.Background(), comment, "Dana", reviewChanges, ""); err == nil {
 		t.Error("changes asked for without saying which")
 	}
 }

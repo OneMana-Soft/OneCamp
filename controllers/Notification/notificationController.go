@@ -20,6 +20,7 @@ import (
 
 	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
 	settingsBusiness "github.com/akashc777/OneCamp/business/Settings"
+	"github.com/akashc777/OneCamp/controllers/httpx"
 	userDomain "github.com/akashc777/OneCamp/domain/User"
 	prefDomain "github.com/akashc777/OneCamp/domain/UserNotificationPreference"
 	"github.com/akashc777/OneCamp/helpers"
@@ -630,20 +631,17 @@ func validHHMM(s string) bool {
 }
 
 // TeammateNotificationStatus says whether a teammate's notifications are held
-// (paused, or quiet hours) and until when, so a DM can say so.
-// GET /user/notificationStatus/{user_uuid}
+// (paused, focus time, quiet hours, or time off) and until when, so a DM can
+// say so: time off, as the day back alone, only to a teammate in the app
+// (notificationBusiness.HeldStatusFor). GET /user/notificationStatus/{user_uuid}
 func TeammateNotificationStatus(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(chi.URLParam(r, "user_uuid"))
 	if err != nil {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "That isn't a person."})
 		return
 	}
-	status, err := notificationBusiness.HeldStatusOf(id, time.Now())
-	if err != nil {
-		helpers.WriteJSON(w, http.StatusServiceUnavailable, helpers.Envolope{"msg": "Couldn't check. Try again."})
-		return
-	}
-	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": status})
+	viewer, _ := httpx.UserFrom(r) // none: nobody a teammate (ActsAsPerson)
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": notificationBusiness.HeldStatusFor(r.Context(), viewer, id, time.Now())})
 }
 
 // NotifyAnyway sends one urgent ping through a teammate's pause or quiet

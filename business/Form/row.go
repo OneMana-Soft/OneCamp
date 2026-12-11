@@ -233,16 +233,20 @@ func rowsOpen(ctx context.Context, l *live) bool {
 	return err == nil && d.Edit
 }
 
+// errTableRefused is a form's answer to a row its table refuses.
+const errTableRefused = "This form can't take answers right now: the table it fills has changed. Try again later."
+
 // submitRow adds the submission's row to the form's table, as the form's
-// owner, and keeps the submission with the row. A row the table refuses
+// owner, and answers the row's id (Submit keeps the submission with it). A
+// row the table refuses
 // (a column made required since, a choice since removed) is nothing the
 // visitor can fix: the form says it can't take answers, and the reason is
 // logged for the team.
-func submitRow(ctx context.Context, l *live, answers []Answer) error {
+func submitRow(ctx context.Context, l *live, answers []Answer) (uuid.UUID, error) {
 	table := *l.form.TargetTable
 	cols, err := tableColumns(ctx, table)
 	if err != nil {
-		return err
+		return uuid.Nil, err
 	}
 	by := rowLedger.By{Who: ownerWho(l), Kind: rowLedger.ActorForm}
 	rows, err := writeRows(ctx, by, table, []rowLedger.RowInput{{Cells: Cells(l.fields, answers, cols)}}, rowLedger.Position{})
@@ -250,17 +254,21 @@ func submitRow(ctx context.Context, l *live, answers []Answer) error {
 		var refused fieldTypes.CellErrors
 		if errors.As(err, &refused) {
 			helpers.LogWarnWithContext(ctx, "business/Form %s: its table %s refused a row: %v", l.form.Id, table, err)
-			return &FormError{"This form can't take answers right now: the table it fills has changed. Try again later."}
+			return uuid.Nil, &FormError{errTableRefused}
 		}
-		return err
+		// The table's edit rules lock a column the form fills for its owner
+		// (business/DataTable editRules.go). Whoever answers may not see the
+		// table, so they never learn that a rule exists: the form gives the
+		// same answer as to any row its table refuses, and only the log keeps
+		// the rule's words, which name members, for the team.
+		if words, locked := tableAccess.RefusalWords(err); locked {
+			helpers.LogWarnWithContext(ctx, "business/Form %s: its table %s's edit rules refused a row: %s", l.form.Id, table, words)
+			return uuid.Nil, &FormError{errTableRefused}
+		}
+		return uuid.Nil, err
 	}
 	if len(rows) == 0 || rows[0] == nil {
-		return errors.New("forms: the table wrote no row")
+		return uuid.Nil, errors.New("forms: the table wrote no row")
 	}
-	row := rows[0].Id
-	stored, _ := json.Marshal(answers)
-	if _, err := recordSubmission(ctx, l.form.Id, nil, &row, stored); err != nil {
-		helpers.LogErrorWithContext(ctx, "business/Form/Submit record err: %+v", err)
-	}
-	return nil
+	return rows[0].Id, nil
 }

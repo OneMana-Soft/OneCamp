@@ -27,6 +27,7 @@ import (
 	apiTokenBusiness "github.com/akashc777/OneCamp/business/ApiToken"
 	dataTable "github.com/akashc777/OneCamp/business/DataTable"
 	docBusiness "github.com/akashc777/OneCamp/business/Doc"
+	outboxBusiness "github.com/akashc777/OneCamp/business/Outbox"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/dgraphInit"
 	"github.com/akashc777/OneCamp/initializers/mqttInit"
@@ -79,7 +80,7 @@ func TestEveryStoreTapCountsOneCallOnce(t *testing.T) {
 			t.Fatalf("the measured call: %v", callErr)
 		}
 		if w.Sync != want || w.Async != wantAsync {
-			t.Errorf("counted sync %v, async %v; want sync %v, async %v", w.Sync, w.Async, want, wantAsync)
+			t.Errorf("counted sync %v, async %v; want sync %v, async %v (sync calls %q, async calls %q)", w.Sync, w.Async, want, wantAsync, w.SyncCalls, w.AsyncCalls)
 		}
 	}
 	var none integration.Counts
@@ -148,6 +149,26 @@ func TestEveryStoreTapCountsOneCallOnce(t *testing.T) {
 				return nil
 			})
 			return err
+		})
+	})
+	// The outbox's claims (slack-23 1a, CR-729 F2): however many an event
+	// has, claiming them is one round trip, and so is settling them.
+	t.Run("the outbox's ClaimMany of three is one round trip", func(t *testing.T) {
+		ev := outboxBusiness.Event{EventID: uuid.NewString()}
+		check(t, only(integration.StoreRedis, 1), none, func() error {
+			got := outboxBusiness.ClaimMany(ctx, ev, "storebudget", []string{"a", "b", "c"}, time.Minute)
+			if !slices.Equal(got, []outboxBusiness.Claim{outboxBusiness.Mine, outboxBusiness.Mine, outboxBusiness.Mine}) {
+				return fmt.Errorf("a fresh event's three claims were %v, want all Mine", got)
+			}
+			return nil
+		})
+	})
+	t.Run("the outbox's Settle of two done and one given back is one round trip", func(t *testing.T) {
+		ev := outboxBusiness.Event{EventID: uuid.NewString()}
+		outboxBusiness.ClaimMany(ctx, ev, "storebudget", []string{"a", "b", "c"}, time.Minute)
+		check(t, only(integration.StoreRedis, 1), none, func() error {
+			outboxBusiness.Settle(ctx, ev, "storebudget", []string{"a", "b"}, []string{"c"})
+			return nil
 		})
 	})
 	t.Run("mqtt", func(t *testing.T) {
@@ -225,6 +246,21 @@ type budgetRow struct {
 	// before readies what the row reads, ahead of each of its calls (the
 	// warm one and the measured one), outside the window.
 	before func(t *testing.T)
+	// do, when set, is the row's work instead of a request: an event the
+	// server handles that no route carries (a device's MQTT connect).
+	do func(t *testing.T)
+	// calls, when set, checks the row's measured sync calls in every run, for
+	// what its counts alone can't say: which statements they are.
+	calls func(t *testing.T, sync []string)
+}
+
+// run makes the row's call, or does its work (200 when it has no answer).
+func (r budgetRow) run(t *testing.T, call func(token bool, method, path, body string) (int, string)) (int, string) {
+	if r.do != nil {
+		r.do(t)
+		return http.StatusOK, ""
+	}
+	return call(r.apiToken, r.method, r.path, r.body)
 }
 
 // storeBudgetRuns is how many times the whole set runs, in one process: each
@@ -299,6 +335,7 @@ func TestStoreBudgets(t *testing.T) {
 		return fmt.Sprintf(`{"task_uuid":%q,"task_status":%q,"before_task_uuid":"","after_task_uuid":""}`, task, status)
 	}
 	text := `"<p>What the launch still needs</p>"`
+	deviceOwner := f.People[len(f.People)-1].UUID
 	later := strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10) // an older page's edge past every message
 	post := generalPost(t, f)
 	rows := []budgetRow{
@@ -312,6 +349,10 @@ func TestStoreBudgets(t *testing.T) {
 		{name: "sidebarNav", method: "GET", path: "/user/sidebarNav", target: 9},
 		{name: "activity/unread", method: "GET", path: "/activity/unread", target: -1},
 		{name: "activity/unified", method: "GET", path: "/activity/unified", target: -1},
+		// Later (linear-45 P2): the list, one entry per snooze group, and the
+		// snooze of a folded row of three notices: one write for the row.
+		{name: "later", method: "GET", path: "/later", target: -1},
+		{name: "later/save snooze", method: "POST", path: "/later/save", body: `{"item_type":"inbox","keys":["MENTION|id|0xb1","MENTION|id|0xb2","MENTION|id|0xb3"],"link":"/app/activity","title":"Folded row","remind_at":"` + time.Now().Add(time.Hour).UTC().Format(time.RFC3339) + `"}`, target: -1},
 		{name: "chat-threads/unread", method: "GET", path: "/chat-threads/unread", target: -1},
 		// A search keeps the calendars its reader reaches for 30 s, until a
 		// calendar writer moves ReachWrites: "search" is the first one, after a
@@ -357,9 +398,19 @@ func TestStoreBudgets(t *testing.T) {
 					t.Fatalf("clearing the grant's end: %v", err)
 				}
 			}},
+		// A person's device connecting and disconnecting, as the broker's
+		// events drive the handlers (H2-E1): the person is one no other row
+		// reads, so the profile forgets these made before H2-E1 reached no
+		// other row. Last, for the same reason.
+		{name: "mqtt connect", target: -1, do: func(t *testing.T) {
+			mqttInit.DeviceConnected(ctx, deviceOwner, "store-budget-laptop")
+		}},
+		{name: "mqtt disconnect", target: -1, do: func(t *testing.T) {
+			mqttInit.DeviceDisconnected(ctx, deviceOwner, "store-budget-laptop")
+		}},
 	}
 
-	rows = append(rows, tableRows(t, viewer)...)
+	rows = append(rows, tableRows(t, viewer, uuid.MustParse(f.SuperPoster.UUID))...)
 
 	// Nothing called, the window counts no sync call: no loop or leftover
 	// work of the setup lands in a row's own goroutine. What it counts async
@@ -396,7 +447,7 @@ func TestStoreBudgets(t *testing.T) {
 			if r.before != nil {
 				r.before(t)
 			}
-			if code, out := call(r.apiToken, r.method, r.path, r.body); code < 200 || code > 299 {
+			if code, out := r.run(t, call); code < 200 || code > 299 {
 				release()
 				t.Errorf("run %d, %s: warming up, %s %s answered %d: %.300s", run+1, r.name, r.method, r.path, code, out)
 				continue
@@ -409,7 +460,7 @@ func TestStoreBudgets(t *testing.T) {
 			}
 			var code int
 			var out string
-			w, err := taps.Measure(func() { code, out = call(r.apiToken, r.method, r.path, r.body) })
+			w, err := taps.Measure(func() { code, out = r.run(t, call) })
 			release()
 			if err != nil {
 				t.Fatalf("run %d, %s: %v", run+1, r.name, err)
@@ -420,6 +471,9 @@ func TestStoreBudgets(t *testing.T) {
 			}
 			if r.after != nil {
 				r.after(t, asViewer)
+			}
+			if r.calls != nil {
+				r.calls(t, w.SyncCalls)
 			}
 			measured[run] = append(measured[run], integration.Budget{Route: r.name, Sync: w.Sync, Async: w.Async.Total(), Target: r.target})
 			windows[run] = append(windows[run], w)
@@ -700,9 +754,11 @@ func askCorpus(t *testing.T, f *dgfixture.Fixture, post, task string) {
 //   - "table rows page": the vendors' rows page (a relation, two rollups);
 //   - "table paste": three orders pasted at once, each linking a vendor and
 //     a project (the batch write);
+//   - "table paste, locked default": the same write in a table owner owns,
+//     where the viewer's paste is ruled (lockedDefaultPaste);
 //   - "table cell edit": an order's amount changed, after it was set to
 //     another value outside the window.
-func tableRows(t *testing.T, viewer uuid.UUID) []budgetRow {
+func tableRows(t *testing.T, viewer, owner uuid.UUID) []budgetRow {
 	t.Helper()
 	ctx := context.Background()
 	me := dataTable.Actor{UserID: viewer}
@@ -767,6 +823,7 @@ func tableRows(t *testing.T, viewer uuid.UUID) []budgetRow {
 	return []budgetRow{
 		{name: "table rows page", method: "POST", path: "/tables/" + vendors.String() + "/query", body: `{"n":50}`, target: -1},
 		{name: "table paste", method: "POST", path: "/tables/" + orders.String() + "/rows/batch", body: string(paste), target: -1},
+		lockedDefaultPaste(t, owner),
 		{name: "table cell edit", method: "POST", path: "/tables/" + orders.String() + "/rows/" + edited.String() + "/patch",
 			body: `{"values":{"` + amount.String() + `":42}}`, target: -1,
 			before: func(t *testing.T) {
@@ -775,4 +832,71 @@ func tableRows(t *testing.T, viewer uuid.UUID) []budgetRow {
 				}
 			}},
 	}
+}
+
+// fieldsRead is the text the taps keep of a read of tables' fields
+// (ListFields, FieldsOfTables, LiveFields): the same columns first, so the
+// same first 90 bytes, whichever tables it reads.
+const fieldsRead = "pg SELECT id, table_id, name, type, config, position, description, required, default_value"
+
+// lockedDefaultPaste is "table paste, locked default": owner's Requests,
+// whose Status is locked to its managers and starts as "New", each request
+// linking a team (two-way, to owner's Teams). The viewer, who manages
+// neither, pastes two requests: each new row's Status takes its default, a
+// locked cell the rules allow as the default (decideEdits), and its links
+// are ruled at both ends (linksEditRules). The write read Requests' fields
+// for its cells, and its rules take those (the defaults, and which field
+// shows a link where), so the window reads fields once: Requests', for the
+// cells. V-1660: the rules read them again in the write's transaction, once
+// for the defaults and once for the links.
+func lockedDefaultPaste(t *testing.T, owner uuid.UUID) budgetRow {
+	t.Helper()
+	ctx := context.Background()
+	theirs := dataTable.Actor{UserID: owner}
+	table := func(name string) (uuid.UUID, uuid.UUID) {
+		tb, err := dataTable.CreateTable(ctx, dataTable.TableInput{Name: name, Visibility: "workspace"}, theirs)
+		if err != nil {
+			t.Fatalf("the %s table: %v", name, err)
+		}
+		fields, err := tableModel.ListFields(ctx, tb.Id)
+		if err != nil || len(fields) == 0 {
+			t.Fatalf("the %s table's name field: %v", name, err)
+		}
+		return tb.Id, fields[0].Id
+	}
+	teams, tName := table("Teams")
+	requests, rName := table("Requests")
+	team, err := dataTable.CreateField(ctx, requests, dataTable.FieldInput{Name: "Team", Type: "relation",
+		Config: map[string]interface{}{"relation_target": "table", "table_id": teams.String(), "two_way": true}}, theirs)
+	if err != nil {
+		t.Fatalf("the requests' Team field: %v", err)
+	}
+	status, err := dataTable.CreateField(ctx, requests, dataTable.FieldInput{Name: "Status", Type: "text", Default: json.RawMessage(`"New"`)}, theirs)
+	if err != nil {
+		t.Fatalf("the requests' Status field: %v", err)
+	}
+	lock := tableModel.EditRules{RowsBy: tableModel.RowsByAnyone, Columns: map[string][]uuid.UUID{status.Id.String(): {}}}
+	if _, _, err := dataTable.SetEditRules(ctx, requests, lock, theirs); err != nil {
+		t.Fatalf("locking the requests' Status: %v", err)
+	}
+	platform, err := dataTable.CreateRow(ctx, teams, dataTable.RowInput{Values: map[string]interface{}{tName.String(): "Platform"}}, theirs)
+	if err != nil {
+		t.Fatalf("a team: %v", err)
+	}
+	paste, _ := json.Marshal(map[string]interface{}{"create": []interface{}{
+		map[string]interface{}{"values": map[string]interface{}{rName.String(): "Request 1", team.Id.String(): []string{platform.Id.String()}}},
+		map[string]interface{}{"values": map[string]interface{}{rName.String(): "Request 2", team.Id.String(): []string{platform.Id.String()}}},
+	}})
+	return budgetRow{name: "table paste, locked default", method: "POST", path: "/tables/" + requests.String() + "/rows/batch", body: string(paste), target: -1,
+		calls: func(t *testing.T, sync []string) {
+			var reads []string
+			for _, c := range sync {
+				if strings.HasPrefix(c, fieldsRead) {
+					reads = append(reads, c)
+				}
+			}
+			if len(reads) != 1 {
+				t.Errorf("table paste, locked default: tables' fields read %d times; want once, the pasted table's for its cells, which its edit rules take (V-1660); sync calls %q", len(reads), sync)
+			}
+		}}
 }

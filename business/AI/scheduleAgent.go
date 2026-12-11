@@ -23,14 +23,19 @@ package business
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	adapter "github.com/akashc777/OneCamp/adapter/AI"
 	calendarAdapter "github.com/akashc777/OneCamp/adapter/Calendar"
+	availabilityBusiness "github.com/akashc777/OneCamp/business/Availability"
 	calendarBusiness "github.com/akashc777/OneCamp/business/Calendar"
+	weekHours "github.com/akashc777/OneCamp/business/WeekHours"
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
@@ -46,8 +51,6 @@ const (
 	scheduleMaxDuration     = 480
 	scheduleDefaultWindow   = 7
 	scheduleMaxWindow       = 30
-	scheduleDefaultBHStart  = 9
-	scheduleDefaultBHEnd    = 18
 )
 
 // busyInterval is a single occupied [start,end) window (UTC). Pure value type.
@@ -62,10 +65,12 @@ func overlaps(aStart, aEnd, bStart, bEnd time.Time) bool {
 
 // readBusy is the calendar's one busy engine (business/Calendar.ReadBusy):
 // OneCamp events and Google calendars, the same answer Find a time and
-// booking pages give. A seam for tests.
+// booking pages give. moveTimes is the Availability Engine's answer for a
+// meeting being moved. Seams for tests.
 var (
 	readBusy     = calendarBusiness.ReadBusy
 	peopleSeenBy = calendarBusiness.PeopleSeenBy
+	moveTimes    = availabilityBusiness.Moving
 )
 
 // gatherFreeBusy reads each user's busy windows in [from,to) through the
@@ -73,13 +78,14 @@ var (
 // It read OneCamp events alone, never Google, and took a calendar it couldn't
 // read for a free one. Now someone whose calendar can't be read, wholly or in
 // part, is in unread: their time is unknown, and no slot counts them free.
-// except, when set, is the event being moved, which is no clash with itself.
+// except, when set, is an event being moved, which is no clash with itself.
 // Only those whose busy times asker (the person asking) may see are read: the
 // calendar's one rule (PeopleSeenBy: the workspace's policy, then whether
 // they are a member now), the one Find a time asks. The rest are not counted
 // at all, as Find a time counts them: counted is who the slots count, and
-// when the rule can't be read nobody's time counts as free. Shared by
-// propose and reschedule.
+// when the rule can't be read nobody's time counts as free. ProposeSchedule
+// reads through it; the reschedule offer asks the Availability Engine
+// (rescheduleSlots).
 func gatherFreeBusy(ctx context.Context, asker string, userIDs []string, from, to time.Time, except *dgraphStruct.DgraphEvent) (map[string][]busyInterval, map[string]bool, []string) {
 	busyByUser := make(map[string][]busyInterval, len(userIDs))
 	unread := map[string]bool{}
@@ -119,6 +125,125 @@ func scheduleZone(ctx context.Context, timezone string, utcOffsetMins int) *time
 		return loc
 	}
 	return time.FixedZone("", utcOffsetMins*60)
+}
+
+// scheduleBusinessHours is a request's business hours, the hour its day
+// starts and the hour it ends (exclusive), and where they came from: the
+// default hours (weekHours.DefaultStartHour, DefaultEndHour) for a request
+// that gives none (both 0, HoursNotGiven); else each its default when out of
+// range, the end too when it isn't after the start, and both when the start
+// is still not before the end (HoursAskedInvalid), so the hours searched are
+// never empty or unbounded; else the pair as given (HoursAsked; a start of 0
+// with a real end is midnight). Pure.
+func scheduleBusinessHours(start, end int) (int, int, calendarBusiness.HoursSource) {
+	if start == 0 && end == 0 {
+		return weekHours.DefaultStartHour, weekHours.DefaultEndHour, calendarBusiness.HoursNotGiven
+	}
+	from := calendarBusiness.HoursAsked
+	if start < 0 || start > 23 {
+		start, from = weekHours.DefaultStartHour, calendarBusiness.HoursAskedInvalid
+	}
+	if end <= start || end > 24 {
+		end, from = weekHours.DefaultEndHour, calendarBusiness.HoursAskedInvalid
+	}
+	if start >= end {
+		start, end, from = weekHours.DefaultStartHour, weekHours.DefaultEndHour, calendarBusiness.HoursAskedInvalid
+	}
+	return start, end, from
+}
+
+// hoursUsedNote says which hours were searched for the asker when they
+// aren't ones the asker chose, from the engine's account of them alone
+// (searched: the hours and where they came from), read where the asker is
+// (hoursOnADay): in the request's zone (loc), except the default hours in
+// place of saved hours that can't be used, which are the asker's saved
+// zone's (KeptHoursOf, searched.Hours.TZ), read there and named, unless
+// they are defaults, the default hours where the request is (askedHours(loc,
+// 0, 0), as handed to the engine): the saved zone's when it is the
+// request's, or those the engine searched when the saved zone can't be
+// loaded here (SearchedHours.NoZone), read in loc as "your time zone";
+// else "". Pure.
+func hoursUsedNote(searched calendarBusiness.SearchedHours, defaults calendarBusiness.WorkingHours, loc *time.Location, now time.Time) string {
+	var why string
+	where := "in your time zone"
+	switch searched.Source {
+	case calendarBusiness.HoursNotGiven:
+		why = "No working hours were given"
+	case calendarBusiness.HoursAskedInvalid:
+		why = "The working hours given weren't valid"
+	case calendarBusiness.HoursKeptInvalid:
+		why = "Your saved working hours weren't valid"
+		if saved, err := searched.Hours.Check(); err == nil && !reflect.DeepEqual(searched.Hours, defaults) {
+			loc, where = saved, fmt.Sprintf("in your saved time zone (%s)", saved)
+		}
+	default:
+		return ""
+	}
+	start, end, ok := hoursOnADay(searched.Hours, loc, now)
+	if !ok {
+		return why + "."
+	}
+	return fmt.Sprintf("%s, so I looked between %s and %s, Monday to Friday, %s.", why, start, end, where)
+}
+
+// hoursOnADay is the first stretch of time h covers on one day, the first
+// from now's that it covers any of within a week, as loc's clock shows its
+// start and its end ("24:00" for a stretch to that day's end): h read where
+// the asker is, whatever zone it is written in (askedHours writes a fixed
+// offset's hours in UTC, a day's hours split at midnight there). ok is false
+// when h covers no time that week. Pure.
+func hoursOnADay(h calendarBusiness.WorkingHours, loc *time.Location, now time.Time) (string, string, bool) {
+	local := now.In(loc)
+	today := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc)
+	for i := 0; i < 7; i++ {
+		from, to := today.AddDate(0, 0, i), today.AddDate(0, 0, i+1)
+		stretches := weekHours.Windows(h, from, to)
+		if len(stretches) == 0 {
+			continue
+		}
+		start, end := stretches[0].Start, stretches[0].End
+		for _, s := range stretches[1:] {
+			if !s.Start.Equal(end) {
+				break
+			}
+			end = s.End
+		}
+		shut := end.In(loc).Format("15:04")
+		if end.Equal(to) {
+			shut = "24:00"
+		}
+		return start.In(loc).Format("15:04"), shut, true
+	}
+	return "", "", false
+}
+
+// askedHours is a reschedule request's business hours as the engine reads a
+// person's own: Monday to Friday, bhStart to bhEnd (scheduleBusinessHours),
+// in loc (scheduleZone) by its name; or, when loc is a fixed UTC offset (no
+// zone name carries one), the same hours written in UTC, a day's hours that
+// cross midnight there split across the two days. The engine asks them for
+// the asker until the asker keeps hours of their own. Pure.
+func askedHours(loc *time.Location, bhStart, bhEnd int) calendarBusiness.WorkingHours {
+	bhStart, bhEnd, _ = scheduleBusinessHours(bhStart, bhEnd)
+	clock := func(m int) string { return fmt.Sprintf("%02d:%02d", m/60, m%60) }
+	if name := loc.String(); name != "" {
+		return weekHours.Weekdays(name, bhStart, bhEnd)
+	}
+	// Minutes after Sunday 00:00 UTC, around the week.
+	const day, week = 24 * 60, 7 * 24 * 60
+	_, off := time.Unix(0, 0).In(loc).Zone()
+	shift := ((-off/60)%week + week) % week
+	spans := map[string][]calendarBusiness.Span{}
+	for d := 1; d <= 5; d++ {
+		at, left := (d*day+bhStart*60+shift)%week, (bhEnd-bhStart)*60
+		for left > 0 {
+			key, from := strconv.Itoa(at/day), at%day
+			n := min(left, day-from)
+			spans[key] = append(spans[key], calendarBusiness.Span{Start: clock(from), End: clock(from + n)})
+			at, left = (at+n)%week, left-n
+		}
+	}
+	return calendarBusiness.WorkingHours{Week: spans, TZ: "UTC"}
 }
 
 // unreadNote says whose calendars couldn't be read, by the names the answer
@@ -184,14 +309,6 @@ func ProposeSchedule(ctx context.Context, userInfo *userModels.UserInfo, req ada
 	if windowDays <= 0 || windowDays > scheduleMaxWindow {
 		windowDays = scheduleDefaultWindow
 	}
-	bhStart := req.BusinessStart
-	if bhStart < 0 || bhStart > 23 {
-		bhStart = scheduleDefaultBHStart
-	}
-	bhEnd := req.BusinessEnd
-	if bhEnd <= bhStart || bhEnd > 24 {
-		bhEnd = scheduleDefaultBHEnd
-	}
 	resp.DurationMins = duration
 
 	// Resolve invitees. The requester is always included so the result is a
@@ -226,17 +343,21 @@ func ProposeSchedule(ctx context.Context, userInfo *userModels.UserInfo, req ada
 		resp.Participants = append(resp.Participants, adapter.ScheduleParticipant{UUID: u.Uuid, Name: name})
 	}
 
-	proposeSlots(ctx, resp, requesterUUID, userIDs, time.Now().UTC(), windowDays, duration, scheduleZone(ctx, req.Timezone, req.UTCOffsetMins), bhStart, bhEnd)
+	proposeSlots(ctx, resp, requesterUUID, userIDs, time.Now().UTC(), windowDays, duration, scheduleZone(ctx, req.Timezone, req.UTCOffsetMins), req.BusinessStart, req.BusinessEnd)
 	return resp, nil
 }
 
 // proposeSlots fills an answer's candidates and note for the people in
 // resp.Participants (userIDs, in the same order), from the busy times over the
-// next windowDays of those asker (the person asking) may see.
+// next windowDays of those asker (the person asking) may see. bhStart and
+// bhEnd are the request's hours as given (0 and 0 when it gave none):
+// proposeSlots makes them the hours it searches with scheduleBusinessHours,
+// its one call for this flow, as rescheduleSlots does.
 func proposeSlots(ctx context.Context, resp *adapter.ScheduleProposeResponse, asker string, userIDs []string, now time.Time, windowDays, duration int, loc *time.Location, bhStart, bhEnd int) {
 	busyByUser, unread, counted := gatherFreeBusy(ctx, asker, userIDs, now, now.AddDate(0, 0, windowDays), nil)
 
-	resp.Candidates = computeCandidateSlots(now, windowDays, duration, loc, bhStart, bhEnd, scheduleMaxCandidates, busyByUser, unread, counted)
+	usedStart, usedEnd, _ := scheduleBusinessHours(bhStart, bhEnd)
+	resp.Candidates = computeCandidateSlots(now, windowDays, duration, loc, usedStart, usedEnd, scheduleMaxCandidates, busyByUser, unread, counted)
 	noSlots := ""
 	if len(resp.Candidates) == 0 {
 		noSlots = fmt.Sprintf("No open slots in the next %d days during business hours. Try a longer window or a shorter meeting.", windowDays)
@@ -379,8 +500,12 @@ func ConfirmSchedule(ctx context.Context, userInfo *userModels.UserInfo, req ada
 // RescheduleOptions reports who currently has a conflict at an event's time and
 // proposes alternative slots that work across its participants. Read-only.
 // Visible to the event's creator or a participant; only the creator may apply
-// (ConfirmReschedule enforces that). Reuses the same free/busy + slot core as
-// ProposeSchedule, excluding the event itself so its own slot isn't a conflict.
+// (ConfirmReschedule enforces that). The slots and "Currently" are one read
+// of the Availability Engine (rescheduleSlots): each person's own hours and
+// zone, the event itself left out so its own slot isn't a conflict. The
+// request's business hours in its zone (Monday to Friday) stand for the
+// asker's own until the asker keeps some (the engine's rule); everyone else is
+// in their own.
 func RescheduleOptions(ctx context.Context, userInfo *userModels.UserInfo, req adapter.ScheduleRescheduleRequest) (*adapter.ScheduleRescheduleResponse, error) {
 	resp := &adapter.ScheduleRescheduleResponse{
 		Enabled:      false,
@@ -432,24 +557,25 @@ func RescheduleOptions(ctx context.Context, userInfo *userModels.UserInfo, req a
 	if windowDays <= 0 || windowDays > scheduleMaxWindow {
 		windowDays = scheduleDefaultWindow
 	}
-	bhStart := req.BusinessStart
-	if bhStart < 0 || bhStart > 23 {
-		bhStart = scheduleDefaultBHStart
-	}
-	bhEnd := req.BusinessEnd
-	if bhEnd <= bhStart || bhEnd > 24 {
-		bhEnd = scheduleDefaultBHEnd
-	}
 
-	rescheduleSlots(ctx, resp, me, event, time.Now().UTC(), windowDays, duration, scheduleZone(ctx, req.Timezone, req.UTCOffsetMins), bhStart, bhEnd)
+	rescheduleSlots(ctx, resp, me, event, time.Now().UTC(), windowDays, duration, scheduleZone(ctx, req.Timezone, req.UTCOffsetMins), req.BusinessStart, req.BusinessEnd)
 	return resp, nil
 }
 
 // rescheduleSlots fills a reschedule answer's participants, the conflicts at
-// the event's current time, its candidates and its note, from the busy times
-// over the next windowDays of those me (the person asking) may see.
+// the event's current time, its candidates and its note from one read of the
+// Availability Engine (availabilityBusiness.Moving): each person in their own
+// hours and zone, only those me (the person asking) may see counted (the
+// calendar's PeopleSeenBy rule), the event itself left out of everyone's busy
+// times, over the next windowDays as far as the engine searches (14 days),
+// the request's business hours in loc (askedHours) standing for the asker's
+// until they keep their own; when the hours searched for the asker aren't
+// ones they chose, the note says which, from the engine's own account of
+// them (hoursUsedNote). Someone whose Google calendar couldn't be read
+// is named and never counted free; someone kept private isn't counted at all.
+// A meeting of more people than the engine compares, or an engine that
+// couldn't read the calendars, gets no times and plain words, naming no one.
 func rescheduleSlots(ctx context.Context, resp *adapter.ScheduleRescheduleResponse, me string, event *dgraphStruct.DgraphEvent, now time.Time, windowDays, duration int, loc *time.Location, bhStart, bhEnd int) {
-	curStart, curEnd := event.StartTime.UTC(), event.EndTime.UTC()
 	// Build the invitee set (creator + participants) and a name lookup.
 	userIDs := make([]string, 0, len(event.Participants)+1)
 	nameByID := map[string]string{}
@@ -478,42 +604,94 @@ func rescheduleSlots(ctx context.Context, resp *adapter.ScheduleRescheduleRespon
 		}
 	}
 
-	windowEnd := now.AddDate(0, 0, windowDays)
-	// Free/busy EXCLUDING this event, so its own slot is never a conflict and
-	// the current time can be re-proposed if everyone is actually free.
-	busyByUser, unread, counted := gatherFreeBusy(ctx, me, userIDs, minTime(now, curStart), windowEnd, event)
-
-	// Conflict detection at the CURRENT time. Someone whose calendar couldn't
-	// be read has no known conflict; the note names them.
+	// The engine's cap, asked before anything is read (as calendar_find_time
+	// asks it), in words for a meeting the person can't make smaller here.
+	if availabilityBusiness.PeopleOverCap(len(userIDs)) != nil {
+		resp.Note = fmt.Sprintf("This meeting has more than %d people, so I can't find a time that suits everyone.", availabilityBusiness.MaxPeople)
+		return
+	}
+	from, to := availabilityBusiness.SearchedRange(now, now.AddDate(0, 0, windowDays), now)
+	days := int(to.Sub(from) / (24 * time.Hour))
+	usedStart, usedEnd, given := scheduleBusinessHours(bhStart, bhEnd)
+	// The default hours where the request is, for an asker whose saved zone
+	// can't be loaded here (FindTimeInput.DefaultHours), and the words for them.
+	defaults := askedHours(loc, 0, 0)
+	// The engine asks about meetings of its shortest length or more; a
+	// shorter meeting fits wherever that does.
+	move, err := moveTimes(ctx, me, calendarBusiness.FindTimeInput{
+		Participants:    userIDs,
+		DurationMinutes: max(duration, availabilityBusiness.MinMeetingMinutes),
+		From:            from,
+		To:              to,
+		Hours:           askedHours(loc, usedStart, usedEnd),
+		HoursFrom:       given,
+		DefaultHours:    defaults,
+	}, event, now)
+	if err != nil {
+		var refusal *availabilityBusiness.Refusal
+		if errors.As(err, &refusal) {
+			resp.Note = refusal.Msg
+			return
+		}
+		// Nobody's time is known, so no time is offered and nobody is
+		// counted or named: whom the asker may see is the engine's answer
+		// (PeopleSeenBy), and it didn't give one.
+		helpers.LogErrorWithContext(ctx, "business/AI/rescheduleSlots: the calendars couldn't be read: %v", err)
+		resp.Note = "I couldn't read the calendars just now, so I can't suggest a time."
+		return
+	}
+	unread := map[string]bool{}
+	for _, id := range move.Unread {
+		unread[id] = true
+	}
 	var unreadNames []string
 	for _, p := range resp.Participants {
 		if unread[p.UUID] {
 			unreadNames = append(unreadNames, p.Name)
 		}
 	}
-	for _, uid := range counted {
-		for _, iv := range busyByUser[uid] {
-			if overlaps(curStart, curEnd, iv.start, iv.end) {
-				name := nameByID[uid]
-				if uid == me {
-					name = "You"
-				}
-				if name == "" {
-					name = "Someone"
-				}
-				resp.Conflicts = append(resp.Conflicts, name)
-				break
+
+	// "Currently": who can't make the event's own time, from the same read.
+	away := map[string]bool{}
+	for _, id := range move.Now.Away {
+		away[id] = true
+	}
+	for _, p := range resp.Participants {
+		if away[p.UUID] {
+			name := p.Name
+			if name == "" {
+				name = "Someone"
 			}
+			resp.Conflicts = append(resp.Conflicts, name)
 		}
 	}
 	resp.ConflictCount = len(resp.Conflicts)
 
-	resp.Candidates = computeCandidateSlots(now, windowDays, duration, loc, bhStart, bhEnd, scheduleMaxCandidates, busyByUser, unread, counted)
+	// The engine's times in its order (everyone free first), each counting
+	// only those whose times were read, an unread calendar never free.
+	for _, s := range move.Suggestions {
+		if len(resp.Candidates) == scheduleMaxCandidates {
+			break
+		}
+		free := 0
+		for _, id := range s.Free {
+			if !unread[id] {
+				free++
+			}
+		}
+		resp.Candidates = append(resp.Candidates, adapter.ScheduleCandidate{
+			Start:     s.Start.UTC().Format(time.RFC3339),
+			End:       s.Start.Add(time.Duration(duration) * time.Minute).UTC().Format(time.RFC3339),
+			AllFree:   free == len(move.Read),
+			FreeCount: free,
+			Total:     len(move.Read),
+		})
+	}
 	noSlots := ""
 	if len(resp.Candidates) == 0 {
-		noSlots = fmt.Sprintf("No open slots in the next %d days during business hours.", windowDays)
+		noSlots = fmt.Sprintf("No open slots in the next %d days within everyone's working hours.", days)
 	}
-	resp.Note = joinNotes(noSlots, unreadNote(unreadNames), uncountedNote(counted, userIDs))
+	resp.Note = joinNotes(hoursUsedNote(move.AskerHours, defaults, loc, now), noSlots, unreadNote(unreadNames), uncountedNote(move.Read, userIDs))
 }
 
 // ConfirmReschedule moves the event to the chosen slot through the normal
@@ -581,12 +759,4 @@ func ConfirmReschedule(ctx context.Context, userInfo *userModels.UserInfo, req a
 // whose address isn't at hand: display name, else full name.
 func displayName(userName, fullName string) string {
 	return helpers.PersonDisplayName(userName, fullName, "")
-}
-
-// minTime returns the earlier of two times.
-func minTime(a, b time.Time) time.Time {
-	if a.Before(b) {
-		return a
-	}
-	return b
 }

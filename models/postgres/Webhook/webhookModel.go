@@ -8,6 +8,7 @@ import (
 
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
+	"github.com/akashc777/OneCamp/models/pgexec"
 	"github.com/google/uuid"
 )
 
@@ -391,4 +392,40 @@ func UpdateWebhookTriggerInfo(query string, lastTriggeredAt time.Time, failureCo
 	}
 
 	return nil
+}
+
+// Held is what we hold for a webhook that its far end could echo: its
+// signing secret and its address.
+type Held struct {
+	Secret string
+	URL    string
+}
+
+// GetWebhookSecretsHeld runs domain's query of what we hold for webhooks
+// (SecretsHeld): its one parameter is the ids as text, and each row an id as
+// text, its secret and its address.
+func GetWebhookSecretsHeld(ctx context.Context, query string, ids []uuid.UUID) (map[uuid.UUID]Held, error) {
+	texts := make([]string, len(ids))
+	for i, id := range ids {
+		texts[i] = id.String()
+	}
+	type row struct {
+		id string
+		Held
+	}
+	rows, err := pgexec.Query(ctx, query, func(r pgexec.Row) (row, error) {
+		var x row
+		err := r.Scan(&x.id, &x.Secret, &x.URL)
+		return x, err
+	}, pgexec.Array(texts))
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[uuid.UUID]Held, len(rows))
+	for _, x := range rows {
+		if u, err := uuid.Parse(x.id); err == nil {
+			out[u] = x.Held
+		}
+	}
+	return out, nil
 }

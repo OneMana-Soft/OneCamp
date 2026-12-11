@@ -14,12 +14,15 @@ type OutputCreateChannel struct {
 }
 
 type UpdateChannelInfo struct {
-	ChannelUuid       string `json:"channel_uuid,omitempty"`
-	ChannelName       string `json:"channel_name,omitempty"`
-	ChannelAbout      string `json:"channel_about,omitempty"`
-	ChannelPrivate    bool   `json:"channel_private,omitempty"`
-	ChannelArchived   bool   `json:"channel_archived,omitempty"`
-	ChannelProfileKey string `json:"channel_profile_key"`
+	ChannelUuid string `json:"channel_uuid,omitempty"`
+	ChannelName string `json:"channel_name,omitempty"`
+	// ChannelAbout is the topic: nil (not sent) leaves it as it is, "" (sent
+	// empty) removes it, anything else sets it. An update that isn't about
+	// the topic (a restore, an archive, a seed) never clears one.
+	ChannelAbout      *string `json:"channel_about,omitempty"`
+	ChannelPrivate    bool    `json:"channel_private,omitempty"`
+	ChannelArchived   bool    `json:"channel_archived,omitempty"`
+	ChannelProfileKey string  `json:"channel_profile_key"`
 	// PostPolicy ("everyone"|"admins_only") lets the edit dialog save the
 	// announcement-channel setting in the same request as name/privacy/archive.
 	// Empty means "leave the existing policy untouched" (backward compatible

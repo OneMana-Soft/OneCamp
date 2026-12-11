@@ -33,6 +33,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +41,7 @@ import (
 	_ "github.com/akashc777/OneCamp/business/Board" // the board read rule
 	calendarBusiness "github.com/akashc777/OneCamp/business/Calendar"
 	_ "github.com/akashc777/OneCamp/business/Doc" // the doc read rule
+	entityLinkBusiness "github.com/akashc777/OneCamp/business/EntityLink"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	eventController "github.com/akashc777/OneCamp/controllers/Calendar"
 	entityLinkController "github.com/akashc777/OneCamp/controllers/EntityLink"
@@ -131,13 +133,15 @@ func TestAnEventsFilesOverHTTP(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
 		return rec.Code, out
 	}
-	rows := func(kind, id string) (n int, live int) {
+	// linked is whether the event's node links kind id (store audit D3: an
+	// event's files are EntityLink edges, read in one request).
+	linked := func(kind, id string) bool {
 		t.Helper()
-		if err := env.PG.QueryRow(`SELECT count(*), count(*) FILTER (WHERE deleted_at IS NULL) FROM calendar_event_files
-			WHERE event_id = $1 AND ref_kind = $2 AND ref_uuid = $3`, e.ID, kind, id).Scan(&n, &live); err != nil {
+		got, err := entityLinkBusiness.EventLinks(ctx, []string{e.ID})
+		if err != nil {
 			t.Fatal(err)
 		}
-		return n, live
+		return slices.ContainsFunc(got[e.ID], func(l entityLinkBusiness.Link) bool { return l.Kind == kind && l.ID == id })
 	}
 	liveTo := func() []string {
 		t.Helper()
@@ -171,8 +175,8 @@ func TestAnEventsFilesOverHTTP(t *testing.T) {
 				t.Fatalf("%s: %d %v", f[0], code, body)
 			}
 		}
-		if n, l := rows("doc", brief); n != 1 || l != 1 {
-			t.Errorf("the brief's rows: %d, %d live", n, l)
+		if !linked("doc", brief) {
+			t.Error("the brief isn't linked")
 		}
 	})
 
@@ -242,8 +246,8 @@ func TestAnEventsFilesOverHTTP(t *testing.T) {
 		if code, body := add(bea, "doc", brief); code != http.StatusNotFound {
 			t.Errorf("Bea, not on it: %d %v", code, body)
 		}
-		if n, _ := rows("doc", beasSecret); n != 0 {
-			t.Error("a refused file has a row")
+		if linked("doc", beasSecret) {
+			t.Error("a refused file is linked")
 		}
 	})
 
@@ -266,11 +270,19 @@ func TestAnEventsFilesOverHTTP(t *testing.T) {
 		if err := env.PG.QueryRow(`SELECT count(*) FROM events WHERE title = $1`, title).Scan(&made); err != nil {
 			t.Fatal(err)
 		}
-		if err := env.PG.QueryRow(`SELECT count(*) FROM calendar_event_files WHERE ref_uuid = $1`, beasSecret).Scan(&files); err != nil {
+		var linkers struct {
+			Q []struct {
+				N int `json:"n"`
+			} `json:"q"`
+		}
+		if err := json.Unmarshal(dg.Query(t, `{ q(func: eq(doc_uuid, "`+beasSecret+`")) { n: count(~linked_docs) } }`), &linkers); err != nil {
 			t.Fatal(err)
 		}
+		if len(linkers.Q) > 0 {
+			files = linkers.Q[0].N
+		}
 		if made != 0 || files != 0 {
-			t.Errorf("a refused create made %d events and %d file rows", made, files)
+			t.Errorf("a refused create made %d events and %d file links", made, files)
 		}
 	})
 
@@ -279,8 +291,8 @@ func TestAnEventsFilesOverHTTP(t *testing.T) {
 		if got := fileList(filesIn(t, body)); code != http.StatusOK || got != "doc:"+samsOwn+",board:"+retro {
 			t.Fatalf("taken off: %d %s", code, got)
 		}
-		if n, l := rows("doc", brief); n != 1 || l != 0 {
-			t.Errorf("taken off, the brief's rows: %d, %d live", n, l)
+		if linked("doc", brief) {
+			t.Error("taken off, the brief is still linked")
 		}
 		if got := liveTo(); !containsString(got, topic(maya)) || containsString(got, topic(bea)) {
 			t.Errorf("told of the removal: %v", got)
@@ -288,17 +300,22 @@ func TestAnEventsFilesOverHTTP(t *testing.T) {
 		if code, body := add(sam, "doc", brief); code != http.StatusOK || !strings.Contains(fileList(filesIn(t, body)), brief) {
 			t.Fatalf("added again: %d %v", code, body)
 		}
-		if n, l := rows("doc", brief); n != 1 || l != 1 {
-			t.Errorf("added again, the brief's rows: %d, %d live", n, l)
+		if !linked("doc", brief) {
+			t.Error("added again, the brief isn't linked")
 		}
 	})
 
 	t.Run("an event carries 25 files at most, said in words", func(t *testing.T) {
+		var filler []entityLinkBusiness.Link
+		var docs []map[string]any
 		for i := 0; i < 22; i++ {
-			if _, err := env.PG.Exec(`INSERT INTO calendar_event_files (id, event_id, ref_kind, ref_uuid, added_by) VALUES ($1, $2, 'doc', $3, $4)`,
-				uuid.New(), e.ID, uuid.New(), sam.UserPostgresInfo.Id); err != nil {
-				t.Fatal(err)
-			}
+			id := uuid.NewString()
+			docs = append(docs, map[string]any{"dgraph.type": "Doc", "doc_uuid": id, "doc_title": "Filler", "doc_deleted_at": live, "doc_created_by": user(sam)})
+			filler = append(filler, entityLinkBusiness.Link{Source: e.ID, Kind: "doc", ID: id, At: time.Now()})
+		}
+		dg.Mutate(t, docs)
+		if put, err := entityLinkBusiness.PutLinks(ctx, entityLinkBusiness.SourceEvent, filler, false); err != nil || len(put) != 22 {
+			t.Fatalf("22 more: %d %v", len(put), err)
 		}
 		if code, body := add(sam, "doc", handbook); code != http.StatusBadRequest || !strings.Contains(string(body["msg"]), "25") {
 			t.Errorf("a 26th: %d %v", code, body)
@@ -315,9 +332,7 @@ func TestAnEventsFilesOverHTTP(t *testing.T) {
 		if code, body := add(sam, "board", retro); code != http.StatusBadRequest {
 			t.Errorf("full again, the board back: %d %v", code, body)
 		}
-		if _, err := env.PG.Exec(`UPDATE calendar_event_files SET deleted_at = NOW(), deleted_by = $2
-			WHERE event_id = $1 AND ref_uuid <> ALL($3::uuid[]) AND deleted_at IS NULL`, e.ID, sam.UserPostgresInfo.Id,
-			"{"+brief+","+samsOwn+"}"); err != nil {
+		if _, err := entityLinkBusiness.PutLinks(ctx, entityLinkBusiness.SourceEvent, append(filler, entityLinkBusiness.Link{Source: e.ID, Kind: "doc", ID: handbook}), true); err != nil {
 			t.Fatal(err)
 		}
 		if code, body := add(sam, "board", retro); code != http.StatusOK {
@@ -418,12 +433,15 @@ func TestAnEventsFilesOverHTTP(t *testing.T) {
 				t.Errorf("Maya reads %s with %v", ev.ID, got)
 			}
 		}
-		var same int
-		if err := env.PG.QueryRow(`SELECT count(*) FROM calendar_event_files n JOIN calendar_event_files o
-			ON o.event_id = $1 AND n.event_id = $2 AND o.ref_kind = n.ref_kind AND o.ref_uuid = n.ref_uuid
-			   AND o.added_by = n.added_by AND o.added_at = n.added_at AND o.deleted_at IS NULL AND n.deleted_at IS NULL`,
-			series.ID, fresh.ID).Scan(&same); err != nil || same != 2 {
-			t.Errorf("the new series' rows matching the series': %d %v", same, err)
+		got, err := entityLinkBusiness.EventLinks(ctx, []string{series.ID, fresh.ID})
+		same := 0
+		for i, l := range got[fresh.ID] {
+			if i < len(got[series.ID]) && got[series.ID][i].ID == l.ID && got[series.ID][i].At.Equal(l.At) {
+				same++
+			}
+		}
+		if err != nil || same != 2 {
+			t.Errorf("the new series' links matching the series': %d %v", same, err)
 		}
 	})
 }

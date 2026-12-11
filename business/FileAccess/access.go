@@ -35,6 +35,7 @@ import (
 	docBusiness "github.com/akashc777/OneCamp/business/Doc"
 	projectBusiness "github.com/akashc777/OneCamp/business/Project"
 	tableAccess "github.com/akashc777/OneCamp/business/TableAccess"
+	workAccess "github.com/akashc777/OneCamp/business/WorkAccess"
 	attachmentDomain "github.com/akashc777/OneCamp/domain/Attachment"
 	taskDomain "github.com/akashc777/OneCamp/domain/Task"
 	userDomain "github.com/akashc777/OneCamp/domain/User"
@@ -201,6 +202,7 @@ type sources struct {
 	writesChannel func(ctx context.Context, userUUID, channelID string) (bool, error)
 	inGroup       func(ctx context.Context, userUUID, groupID string) (started, in bool, err error)
 	inProject     func(ctx context.Context, userUUID, projectID string) (bool, error)
+	addsToProject func(ctx context.Context, userUUID, projectID string) error
 	readsBoard    func(ctx context.Context, userUUID, boardID string) (bool, error)
 	editsBoard    func(ctx context.Context, userUUID, boardID string) (bool, error)
 	readsDoc      func(ctx context.Context, userUUID, docID string) error
@@ -219,6 +221,7 @@ var live = sources{
 	writesChannel: channelAnswer(channelBusiness.WritableBy),
 	inGroup:       inGroup,
 	inProject:     inProject,
+	addsToProject: addsToProject,
 	readsBoard: onStage(func(ctx context.Context, userUUID, boardID string) (bool, error) {
 		readable, err := boardBusiness.ReadableBoardsFor(ctx, []string{boardID}, userUUID)
 		return readable[boardID], err
@@ -301,6 +304,10 @@ func (s sources) mayRead(ctx context.Context, userUUID string, p Place) error {
 		// A project link's icon or picture is served only by its link
 		// (GET /project/{p}/links/{id}/{icon|image}, business/ProjectLink).
 		return ErrRefused
+	case postgresStruct.ATTACHMENT_SRC_EMOJI:
+		// A custom emoji's picture is served only by its name
+		// (GET /emoji/{name}/picture, business/Emoji).
+		return ErrRefused
 	}
 	ask := map[string]func(ctx context.Context, userUUID, id string) (bool, error){
 		postgresStruct.ATTACHMENT_SRC_CHANNEL: s.readsChannel,
@@ -321,6 +328,10 @@ func (s sources) mayAdd(ctx context.Context, userUUID string, p Place) error {
 	case postgresStruct.ATTACHMENT_SRC_PROJECT_LINK:
 		// Only this server keeps a project link's pictures, read from the
 		// link's page (business/ProjectLink): no one uploads one.
+		return ErrRefused
+	case postgresStruct.ATTACHMENT_SRC_EMOJI:
+		// A custom emoji's picture comes only with its emoji (POST /emoji,
+		// business/Emoji), never as a file.
 		return ErrRefused
 	case postgresStruct.ATTACHMENT_SRC_FORM:
 		// A picture for a form's cover or logo: anyone signed in may upload
@@ -344,10 +355,14 @@ func (s sources) mayAdd(ctx context.Context, userUUID string, p Place) error {
 			return docBusiness.ErrNotFound
 		}
 		return s.addsToDoc(ctx, userUUID, p.ID)
+	case postgresStruct.ATTACHMENT_SRC_PROJECT:
+		if !isID(p.ID) {
+			return ErrRefused
+		}
+		return s.addsToProject(ctx, userUUID, p.ID)
 	}
 	ask := map[string]func(ctx context.Context, userUUID, id string) (bool, error){
 		postgresStruct.ATTACHMENT_SRC_CHANNEL: s.writesChannel,
-		postgresStruct.ATTACHMENT_SRC_PROJECT: s.inProject,
 		postgresStruct.ATTACHMENT_SRC_BOARD:   s.editsBoard,
 		postgresStruct.ATTACHMENT_SRC_TABLE:   s.writesTable,
 	}[p.Kind]
@@ -412,6 +427,25 @@ func inProject(ctx context.Context, userUUID, projectID string) (bool, error) {
 		return false, nil
 	}
 	return ok, err
+}
+
+// addsToProject is inProject for adding a file, and never to an archived
+// project: it takes no new files until it is restored. That no is ErrRefused
+// carrying Work Access's refusal (NeedAddFiles), so it is answered in its
+// words; someone not in the project is told nothing more than before.
+func addsToProject(ctx context.Context, userUUID, projectID string) error {
+	in, archived, err := projectBusiness.MemberOf(ctx, userUUID, projectID)
+	switch {
+	case errors.Is(err, projectModels.ErrNotFound):
+		return ErrRefused
+	case err != nil:
+		return err
+	case !in:
+		return ErrRefused
+	case archived:
+		return errors.Join(ErrRefused, workAccess.ArchivedRefusal(workAccess.NeedAddFiles))
+	}
+	return nil
 }
 
 // inGroup is the chat rule (chatBusiness.GroupingParticipation) for the

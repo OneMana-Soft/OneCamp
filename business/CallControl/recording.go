@@ -59,13 +59,15 @@ func OnRecordingEnded(ctx context.Context, info *livekit.EgressInfo) {
 	}
 	// Its recorder's ticket dies with it, while it is still its room's.
 	livekitInit.RevokeStageTicket(ctx, info)
+	status, durationSec, fileSize := recordingBusiness.EndOfEgress(info)
 	// A stage page that failed early is recorded again on the grid, and the
 	// same recording goes on: nothing ended. Any other end takes the
-	// recording off its room, when the room still says it records it.
-	if settleRoom(ctx, info) {
+	// recording off its room, when the room still says it records it, unless
+	// the recording was settled already (the sweep's or a copy of this
+	// webhook's end came first): then nothing is settled again.
+	if !settleRoom(ctx, info, status) {
 		return
 	}
-	status, durationSec, fileSize := recordingBusiness.EndOfEgress(info)
 	// LiveKit's reason goes to the log, never on screen.
 	switch {
 	case recordingBusiness.Failed(status):
@@ -74,10 +76,6 @@ func OnRecordingEnded(ctx context.Context, info *livekit.EgressInfo) {
 		helpers.LogInfoWithContext(ctx, "business/CallControl recording %s captured nothing (%s: %s)", info.EgressId, info.Status, livekitInit.EgressReason(info))
 	}
 	_ = recordingBusiness.UpdateStopRecordingTime(ctx, info.EgressId, durationSec, fileSize, info.StartedAt, status)
-	// The call's record lists it with how it ended.
-	if err := model.RecordingEnded(ctx, info.EgressId, status, time.Now()); err != nil {
-		helpers.LogErrorWithContext(ctx, "business/CallControl could not note the end of recording %s on its call: %+v", info.EgressId, err)
-	}
 	// Its transcript lines go back to the call's own session from here.
 	liveKitBusiness.ForgetRecording(ctx, info.RoomName, info.EgressId)
 
@@ -90,31 +88,45 @@ func OnRecordingEnded(ctx context.Context, info *livekit.EgressInfo) {
 }
 
 // settleRoom settles what a room says of its recording after one of its
-// egresses ended, and answers whether the recording goes on. A stage page's
-// recording that failed early is recorded again on LiveKit's grid
-// (business/LiveKit's RecordAgainOnGrid), and the room names the grid's
-// egress (true). Any other end, one nobody asked for (failed, aborted, a
-// limit) as much as a stop, leaves the room saying it records only while it
+// egresses ended, and answers whether this end settles the recording. A stage
+// page's recording that failed early is recorded again on LiveKit's grid
+// (business/LiveKit's RecordAgainOnGrid), the room names the grid's egress,
+// and the recording goes on (false). Otherwise the call's record notes how
+// it ended (model.ClaimRecordingEnd, status), once: an end that finds it
+// noted already, the reconcile sweep's or a copy of the webhook's, settles
+// nothing (false), and one that can't note it settles nothing either: the
+// record still lists the recording as running, so the sweep comes back to
+// it. The claim comes after the grid's, which moves the record's running
+// recording onto the grid's egress. Any other end, one nobody asked for
+// (failed, aborted, a limit) as much as a stop, leaves the room saying it records only while it
 // names a recording that still runs (livekitInit's ClearStaleRecording,
 // V-630): a recording that failed on its own left "Recording" on everyone's
 // screen until the call ended. Everyone who hears of the call is told.
 //
 // Under the room's resumeLocks, so it never races the call's recording again
-// after its breakout rooms, nor a second copy of this webhook, which then
-// finds no running recording under the failed egress, stamps nothing, and
+// after its breakout rooms, nor a second end of the same egress (a copy of
+// this webhook, or the reconcile sweep's), which then finds no running
+// recording under the failed egress, starts nothing on the grid, and
 // leaves the grid's recording named: the ended egress is compared with the
 // one the room names. Past the webhook's own request: a start half done when
 // LiveKit gives up on the request would leave a recording nobody files.
-func settleRoom(ctx context.Context, info *livekit.EgressInfo) bool {
-	if info.RoomName == "" {
-		return false
-	}
+func settleRoom(ctx context.Context, info *livekit.EgressInfo, status string) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	resumeLocks.Acquire(info.RoomName, 0)
-	defer resumeLocks.Release(info.RoomName)
-	if liveKitBusiness.RecordAgainOnGrid(ctx, info) {
-		return true
+	if info.RoomName != "" {
+		resumeLocks.Acquire(info.RoomName, 0)
+		defer resumeLocks.Release(info.RoomName)
+		if liveKitBusiness.RecordAgainOnGrid(ctx, info) {
+			return false
+		}
+	}
+	first, err := model.ClaimRecordingEnd(ctx, info.EgressId, status, time.Now())
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "business/CallControl could not note the end of recording %s on its call, so the sweep settles it: %+v", info.EgressId, err)
+		return false
+	}
+	if !first || info.RoomName == "" {
+		return first
 	}
 	cleared, err := livekitInit.LiveKitService.ClearStaleRecording(ctx, info.RoomName, info.EgressId)
 	switch {
@@ -123,7 +135,7 @@ func settleRoom(ctx context.Context, info *livekit.EgressInfo) bool {
 	case cleared:
 		callStateBusiness.Publish(ctx, info.RoomName)
 	}
-	return false
+	return true
 }
 
 // resumeWhereMadeAgain is resumeRecording for the call in a room whose

@@ -2,6 +2,7 @@ package business
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -60,6 +61,20 @@ func newLay(t *testing.T) (*world, *laySpy) {
 	return w, s
 }
 
+// On with nothing waiting, a project read still says how many: 0, as it says
+// any other count (the app's Triage tab reads it; TestAProjectReadCarriesItsTriage).
+func TestAProjectReadSaysNoneWaitingAsZero(t *testing.T) {
+	w, s := newLay(t)
+	id := uuid.New()
+	w.on[id.String()] = true
+	s.awake = 0
+	p := &dgraphStruct.DgraphProject{Uuid: id.String()}
+	Lay(context.Background(), reader.String(), standing(id, workAccess.RoleMember), p)
+	if b, err := json.Marshal(p.Triage); err != nil || string(b) != `{"on":true,"waiting":0}` {
+		t.Fatalf("a project read with none waiting says %s (%v), want {\"on\":true,\"waiting\":0}", b, err)
+	}
+}
+
 // reader is whom the tests' reads are for.
 var reader = uuid.MustParse("6f1d0c3e-2b4a-4c5d-8e9f-0a1b2c3d4e5f")
 
@@ -77,7 +92,7 @@ func TestAProjectReadCarriesItsTriageForItsPeople(t *testing.T) {
 		s.awake = 2
 		p := &dgraphStruct.DgraphProject{Uuid: id.String()}
 		Lay(context.Background(), reader.String(), standing(id, role), p)
-		if p.Triage == nil || !p.Triage.On || p.Triage.Waiting != 2 {
+		if p.Triage == nil || !p.Triage.On || p.Triage.Waiting == nil || *p.Triage.Waiting != 2 {
 			t.Fatalf("%s reads %+v, want on with 2 waiting", role, p.Triage)
 		}
 		if s.counts != 1 || s.counted[0] != id || s.policyReads != 1 || s.rereads != 0 || s.lists != 0 {

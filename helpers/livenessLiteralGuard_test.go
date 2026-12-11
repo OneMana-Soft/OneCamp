@@ -20,10 +20,12 @@ import (
 // GetDgraphProjectRanks, spell it through Live; 160 with V-140, whose one read
 // of a recording for its delete or restore spells it through Deleted; 158 with
 // V-161, which moved the runs list's and the overview counts' project filters
-// onto Live; 143 with H5B, whose one page function per kind spells it once).
+// onto Live; 143 with H5B, whose one page function per kind spells it once;
+// 132 with H3B, whose one channel list, in place of six, spells its state
+// and latest-post filters through Live and Deleted).
 // It only goes down: move a filter onto Live or Deleted, then
 // lower this to the count the test reports.
-const epochLiteralBaseline = 143
+const epochLiteralBaseline = 132
 
 // The liveness boundary is spelled in one place.
 //

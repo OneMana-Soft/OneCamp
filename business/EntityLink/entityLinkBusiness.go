@@ -15,6 +15,7 @@ import (
 const (
 	SourceTask    = domain.SourceTask
 	SourceProject = domain.SourceProject
+	SourceEvent   = domain.SourceEvent
 	RefDoc        = domain.RefDoc
 	RefBoard      = domain.RefBoard
 	RefTask       = domain.RefTask
@@ -26,6 +27,23 @@ func AddLink(ctx context.Context, sourceType, sourceUUID, refType, refUUID strin
 
 func RemoveLink(ctx context.Context, sourceType, sourceUUID, refType, refUUID string) error {
 	return domain.RemoveLink(ctx, sourceType, sourceUUID, refType, refUUID)
+}
+
+// Link is one link a source carries: a doc, a board or (an event's) a task.
+type Link = domain.Link
+
+// PutLinks puts links on their sources (remove: takes them off) in one
+// request, and answers the ones that changed (domain.PutLinks): AddLink and
+// RemoveLink for a list, an event's files (business/Calendar) among them.
+func PutLinks(ctx context.Context, sourceType string, links []Link, remove bool) ([]Link, error) {
+	return domain.PutLinks(ctx, sourceType, links, remove)
+}
+
+// EventLinks is each of events' links (docs, boards and tasks on their
+// CalEvent nodes) in the order put on, in one read for the list; every one,
+// whoever may open it (the caller gates each reader: ReadableRefs).
+func EventLinks(ctx context.Context, events []string) (map[string][]Link, error) {
+	return domain.EventLinks(ctx, events)
 }
 
 // CanReadRef reports whether the viewer may open the doc, board or task

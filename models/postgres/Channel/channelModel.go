@@ -44,20 +44,6 @@ func CreateChannel(query string, channelName string, userUUID uuid.UUID, channel
 	return
 }
 
-func CheckIfChannelExist(query string, uname string) (exist bool, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), postgresInit.DBConn.DBTimeout)
-	defer cancel()
-	err = postgresInit.DBConn.SqlDB.QueryRowContext(ctx, query, uname).Scan(&exist)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"models/CheckIfChannel Failed to check if channel handle exist err: %+v",
-			err)
-		return
-	}
-
-	return
-}
-
 func GetChannelByName(query string, channelName string) (channelInfo *Channel, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), postgresInit.DBConn.DBTimeout)
 	defer cancel()

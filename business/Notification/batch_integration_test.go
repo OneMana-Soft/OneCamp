@@ -141,7 +141,7 @@ func TestNoticesInOneWindowAreOneEmail(t *testing.T) {
 		if _, err := tx.Exec(`SELECT id FROM notification_email_queue WHERE `+item+` = $1 FOR UPDATE`, locked.String()); err != nil {
 			t.Fatal(err)
 		}
-		items, err := emailQueueModels.FetchAndLockPending(batchSize, claimMates)
+		items, _, err := emailQueueModels.FetchAndLockPending(batchSize, claimMates, stillWanted)
 		if err != nil {
 			t.Fatal(err)
 		}

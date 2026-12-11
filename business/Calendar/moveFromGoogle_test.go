@@ -38,6 +38,9 @@ type memLedger struct {
 	keepCalls, dropCalls, intoCalls int
 	// pageCalls counts the admin ledger's page reads (syncLedger.go).
 	pageCalls int
+	// conflicts are the owners' losing versions a pull replaced
+	// (syncConflicts.go).
+	conflicts []memConflict
 }
 
 // memRefusal is a refusal as calendar_sync_refusals keeps it.

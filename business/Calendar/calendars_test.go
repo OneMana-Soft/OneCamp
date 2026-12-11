@@ -239,6 +239,11 @@ func TestAProjectCalendarsEventsAreItsMembers(t *testing.T) {
 	if got, _ := h.s.decideMany(context.Background(), subjectOf(maya), []string{made.ID}); got[made.ID].Level != accessBusiness.LevelView {
 		t.Fatalf("Maya can't open an event on the calendar: %+v", got)
 	}
+	// She isn't on it, though: its emails (an invitation, a change, a recap)
+	// are its guests' and its organiser's alone.
+	if got, _ := h.s.readersOfMany(context.Background(), map[string][]string{made.ID: {maya.UserDgraphInfo.Uuid}}); got[made.ID][maya.UserDgraphInfo.Uuid] {
+		t.Fatalf("Maya, who sees it on Launch's calendar alone, is still told of it as on it: %+v", got)
+	}
 	if evs, _, _ := h.s.CalendarEvents(context.Background(), lee, []string{cal.String()}, from, to); len(evs) != 0 {
 		t.Fatalf("Lee saw %+v", evs)
 	}

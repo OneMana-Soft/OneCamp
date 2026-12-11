@@ -35,7 +35,13 @@ import (
 type ActorKind string
 
 const (
-	ActorPerson     ActorKind = "person"
+	ActorPerson ActorKind = "person"
+	// ActorAI is OneCamp's AI in the app, writing for the person who asked it
+	// (an answer's action, the rows of a table it drafted): that person is the
+	// actor. ActorAgent is an agent: one calling over MCP or the API (an API
+	// token asked), or an agent's run. A table marks the cells either changed
+	// (claude-sheets-02, MarkedKinds).
+	ActorAI         ActorKind = "ai"
 	ActorAgent      ActorKind = "agent"
 	ActorAutomation ActorKind = "automation"
 	ActorImport     ActorKind = "import"
@@ -44,6 +50,12 @@ const (
 	// ActorSystem is the server on its own: a sweep, a repair, the demo seed.
 	ActorSystem ActorKind = "system"
 )
+
+// MarkedKinds are the kinds of change a table marks for the people who open
+// it, until they have seen them (claude-sheets-02): what OneCamp's AI, an
+// agent or an automation (an AI column) changed, never a person's own edit,
+// an import, a form's answer or the API used by a person.
+var MarkedKinds = []ActorKind{ActorAI, ActorAgent, ActorAutomation}
 
 // ChangeKind is what kind of write a change set is.
 type ChangeKind string
@@ -61,6 +73,10 @@ const (
 	ChangeUndo    ChangeKind = "undo"
 	ChangeRedo    ChangeKind = "redo"
 	ChangeRestore ChangeKind = "restore"
+	// ChangePutBack is rows, a row or some of its cells put back as they
+	// were at a point of their history (business/DataTable putBack.go):
+	// "restore" is the trash's.
+	ChangePutBack ChangeKind = "put_back"
 	// ChangeField is a field's cells rewritten with the field: an option
 	// renamed, a type changed.
 	ChangeField ChangeKind = "field"

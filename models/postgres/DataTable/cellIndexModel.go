@@ -250,6 +250,23 @@ func RowIDsAfter(ctx context.Context, table, after uuid.UUID, n int) ([]uuid.UUI
 	return pgexec.Query(ctx, `SELECT id FROM data_table_rows WHERE table_id = $1 AND id > $2 AND deleted_at IS NULL ORDER BY id LIMIT $3`, scanID, table, after, n)
 }
 
+// LiveTableIDsAfter is up to n live tables' ids after after, in id order:
+// global search's pass over every table, a page at a time.
+func LiveTableIDsAfter(ctx context.Context, after uuid.UUID, n int) ([]uuid.UUID, error) {
+	return pgexec.Query(ctx, tableDomain.LiveTableIDsAfterSQL, scanID, after, n)
+}
+
+// SearchRowsAfter is up to n live rows after after, whole, in id order: of
+// table, or of every table when table is uuid.Nil. Global search's entries,
+// a page at a time.
+func SearchRowsAfter(ctx context.Context, table, after uuid.UUID, n int) ([]*Row, error) {
+	scan := func(r pgexec.Row) (*Row, error) { return scanRow(r) }
+	if table == uuid.Nil {
+		return pgexec.Query(ctx, tableDomain.SearchRowsAfterSQL, scan, after, n)
+	}
+	return pgexec.Query(ctx, tableDomain.TableSearchRowsAfterSQL, scan, after, n, table)
+}
+
 // scanInt reads a row of one integer.
 func scanInt(r pgexec.Row) (n int, err error) {
 	err = r.Scan(&n)
@@ -377,3 +394,13 @@ const flushWait = 10 * time.Second
 
 // flushCommits is pgexec.FlushCommits; a test has it fail.
 var flushCommits = pgexec.FlushCommits
+
+// FindIndexed is whether the rows' find index (migration 641) is there and
+// valid.
+func FindIndexed(ctx context.Context) (bool, error) {
+	ok, _, err := pgexec.QueryOne(ctx, tableDomain.FindIndexedSQL, func(r pgexec.Row) (has bool, err error) {
+		err = r.Scan(&has)
+		return has, err
+	})
+	return ok, err
+}

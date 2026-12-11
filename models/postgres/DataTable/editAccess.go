@@ -10,7 +10,9 @@ import (
 	"errors"
 	"time"
 
+	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/models/pgexec"
+	softDelete "github.com/akashc777/OneCamp/models/postgres/SoftDelete"
 	"github.com/google/uuid"
 )
 
@@ -66,33 +68,50 @@ func EditGranted(ctx context.Context, table, user uuid.UUID) (bool, error) {
 	return found, err
 }
 
-// EditGrantedAmong is the tables among tables that user holds a live edit
-// grant on: one read for all of them, however many.
-func EditGrantedAmong(ctx context.Context, user uuid.UUID, tables []uuid.UUID) (map[uuid.UUID]bool, error) {
-	out := make(map[uuid.UUID]bool)
-	if user == uuid.Nil || len(tables) == 0 {
+// EditGrantsAmong is, of the (users[i], tables[i]) pairs asked, those whose
+// person holds a live edit grant on the table, by person then table: one
+// read for all of them, however many people and tables (the live grants'
+// unique index on (table_id, user_id) answers each pair).
+func EditGrantsAmong(ctx context.Context, users, tables []uuid.UUID) (map[uuid.UUID]map[uuid.UUID]bool, error) {
+	out := make(map[uuid.UUID]map[uuid.UUID]bool)
+	if len(users) == 0 || len(users) != len(tables) {
 		return out, nil
 	}
-	ids, err := pgexec.Query(ctx, `SELECT table_id FROM data_table_grants
-		WHERE user_id = $1 AND table_id = ANY($2) AND deleted_at IS NULL`, scanID, user, tables)
+	pairs, err := pgexec.Query(ctx, `SELECT g.user_id, g.table_id FROM unnest($1::uuid[], $2::uuid[]) AS a(user_id, table_id)
+		JOIN data_table_grants g ON g.table_id = a.table_id AND g.user_id = a.user_id AND g.deleted_at IS NULL`,
+		func(r pgexec.Row) (pair [2]uuid.UUID, err error) {
+			err = r.Scan(&pair[0], &pair[1])
+			return pair, err
+		}, users, tables)
 	if err != nil {
 		return nil, err
 	}
-	for _, id := range ids {
-		out[id] = true
+	for _, p := range pairs {
+		if out[p[0]] == nil {
+			out[p[0]] = map[uuid.UUID]bool{}
+		}
+		out[p[0]][p[1]] = true
 	}
 	return out, nil
 }
 
-// liveEditors is table's live grants with each person's name and email.
+// liveEditors is table's live grants of live people, with each one's name and
+// email. A deactivated person's grant is kept (reactivation restores it) but
+// not listed, and MaxEditors counts this same list. No one
+// chosen is an empty list, never nil: the bundle, GET editing and the POST answer
+// all read it, and the web reads people as a list (V-1459).
 func liveEditors(ctx context.Context, table uuid.UUID) ([]Editor, error) {
-	return pgexec.Query(ctx, `SELECT g.user_id, COALESCE(NULLIF(u.display_name, ''), u.username, ''), COALESCE(u.email_id, ''), g.granted_at
+	editors, err := pgexec.Query(ctx, `SELECT g.user_id, COALESCE(NULLIF(u.display_name, ''), u.username, ''), COALESCE(u.email_id, ''), g.granted_at
 		FROM data_table_grants g JOIN users u ON u.id = g.user_id
-		WHERE g.table_id = $1 AND g.deleted_at IS NULL
+		WHERE g.table_id = $1 AND g.deleted_at IS NULL AND `+softDelete.Live("u")+`
 		ORDER BY g.granted_at, g.id`, func(r pgexec.Row) (Editor, error) {
 		var e Editor
 		return e, r.Scan(&e.UserID, &e.Name, &e.Email, &e.GrantedAt)
 	}, table)
+	if err != nil {
+		return nil, err
+	}
+	return helpers.NonNil(editors), nil
 }
 
 // EditAccessOf is who edits table: its general level and its live grants.

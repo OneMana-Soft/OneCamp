@@ -26,6 +26,9 @@ import (
 )
 
 func writeErr(w http.ResponseWriter, err error) {
+	if helpers.WriteCheckFailed(w, err, "MCP server") {
+		return
+	}
 	switch {
 	case business.IsNotFound(err):
 		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "MCP server not found"})
@@ -185,6 +188,12 @@ func TestConnection(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if business.IsNotFound(err) || business.IsForbidden(err) {
 			writeErr(w, err)
+			return
+		}
+		// A check whose read failed is ours, not the server's: 500 in our
+		// words (the cause was logged where the check ran), never a failed test.
+		if helpers.IsCheckFailed(err) {
+			helpers.WriteJSON(w, http.StatusInternalServerError, helpers.Envolope{"msg": "Couldn't test the connection. Please try again."})
 			return
 		}
 		helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"ok": false, "msg": ai.ClientWords(r.Context(), err)})

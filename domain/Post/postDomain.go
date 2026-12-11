@@ -12,6 +12,7 @@ import (
 
 	messageDomain "github.com/akashc777/OneCamp/domain/Message"
 	"github.com/akashc777/OneCamp/helpers"
+	"github.com/akashc777/OneCamp/helpers/dgraphquery"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	dgraphModels "github.com/akashc777/OneCamp/models/dgraph/Post"
 	openSearchStruct "github.com/akashc777/OneCamp/models/openSearch"
@@ -116,23 +117,42 @@ func SoftDeletePostByUUIUD(ctx context.Context, postUUID uuid.UUID, currentTime 
 	return
 }
 
-func GetLatestPostInChannelCountByUserID(ctx context.Context, userID uuid.UUID) (err error, channelPostCount map[string]*models.ChannelPostCount) {
+func GetLatestPostInChannelCountByUserID(ctx context.Context, userID uuid.UUID, channelIDs []string) (err error, channelPostCount map[string]*models.ChannelPostCount) {
 	// The unread rule is the read state's (models/postgres/ReadState), so the
-	// count, the first unread and Mark unread agree.
+	// count, the first unread and Mark unread agree. Only the channels asked
+	// are counted, on the request's context, so the count stops with it. A
+	// channel id that is not a uuid has no posts and would fail the whole
+	// statement, so it is not asked; with none asked nothing is read.
+	asked := make([]string, 0, len(channelIDs))
+	for _, ch := range channelIDs {
+		if _, perr := uuid.Parse(ch); perr == nil {
+			asked = append(asked, ch)
+		}
+	}
+	if len(asked) == 0 {
+		return nil, map[string]*models.ChannelPostCount{}
+	}
 	query := `
 		SELECT lsc.channel_id, COUNT(m.id) AS post_count
 		FROM last_seen_channel lsc
 		LEFT JOIN posts m ON ` + readStateModels.Channel.Unread() + `
-		WHERE lsc.user_id = $1
+		WHERE lsc.user_id = $1 AND lsc.channel_id = ANY($2::uuid[])
 		GROUP BY lsc.channel_id;
 	`
-	err, channelPostCount = models.GetLatestPostInChannelCountByUserID(query, userID)
-
+	counts, err := pgexec.Query(ctx, query, func(r pgexec.Row) (models.ChannelPostCount, error) {
+		var c models.ChannelPostCount
+		err := r.Scan(&c.ChannelId, &c.PostCount)
+		return c, err
+	}, userID, readStateModels.Keys(asked))
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
 			"domain/GetLatestPostInChannelCountByUserID Failed to get post count err: %+v",
 			err)
 		return
+	}
+	channelPostCount = make(map[string]*models.ChannelPostCount, len(counts))
+	for i := range counts {
+		channelPostCount[counts[i].ChannelId.String()] = &counts[i]
 	}
 	return
 }
@@ -400,7 +420,7 @@ func GetDgraphPostByUUIDWithAllComments(ctx context.Context, postUUID string, us
 
 	variables := make(map[string]string)
 	variables["$id"] = postUUID
-	variables["$userId"] = dgraphUIDOrNone(userDgraphUID)
+	variables["$userId"] = dgraphquery.UIDOrNone(userDgraphUID)
 	// post_deleted_at: a deleted post keeps its text in the graph, so every
 	// reader of this one (a member's thread, a guest's) needs to know. The
 	// update times say the post or a reply was edited ("(edited)"). The
@@ -524,7 +544,7 @@ func GetDgraphPostByUUIDWithChannelMembers(ctx context.Context, postUUID string,
 
 	variables := make(map[string]string)
 	variables["$id"] = postUUID
-	variables["$userId"] = dgraphUIDOrNone(userDraphUid)
+	variables["$userId"] = dgraphquery.UIDOrNone(userDraphUid)
 	query := `query PostInfo($id: string, $userId: string){
 				postInfo(func: eq(post_uuid, $id)) {
 					uid
@@ -572,7 +592,7 @@ func GetDgraphPostByUUID(ctx context.Context, postUUID string, userDraphUid stri
 
 	variables := make(map[string]string)
 	variables["$id"] = postUUID
-	variables["$userId"] = dgraphUIDOrNone(userDraphUid)
+	variables["$userId"] = dgraphquery.UIDOrNone(userDraphUid)
 	// post_deleted_at: a deleted post takes no reply, reaction or edit.
 	query := `query PostInfo($id: string, $userId: string){
 				postInfo(func: eq(post_uuid, $id)) {
@@ -614,17 +634,6 @@ func GetDgraphPostByUUID(ctx context.Context, postUUID string, userDraphUid stri
 	}
 
 	return
-}
-
-// dgraphUIDOrNone returns uid if it is non-empty, otherwise a placeholder UID
-// that matches no real node. Dgraph's uid() function refuses an empty string,
-// so callers that do not need membership counts (and pass "") still need a
-// valid, non-matching value for the query to execute.
-func dgraphUIDOrNone(uid string) string {
-	if strings.TrimSpace(uid) == "" {
-		return "0x1"
-	}
-	return uid
 }
 
 func UpdatePostInOpenSearch(openSearchPost *openSearchStruct.OpenSearchPost) {

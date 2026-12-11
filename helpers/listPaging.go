@@ -5,6 +5,10 @@ import (
 	"errors"
 	"net/url"
 	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
 )
 
 // ErrListPaging is a list request that says neither which page it wants nor
@@ -118,3 +122,40 @@ func LimitParam(q url.Values, def, max int) int { return SizeParam(q, "limit", d
 // OpenLimit reads a board request's openLimit, by SizeParam's rule: how many
 // cards of each open column to send, first in board order.
 func OpenLimit(q url.Values) int { return SizeParam(q, "openLimit", boardOpenDefault, boardOpenMax) }
+
+// TimeCursor is the cursor for the page after one ending at (at, id), for a
+// list kept newest first by a time and an id: an opaque string a list hands
+// out as its next page's, which carries the time to the nanosecond (a
+// timestamptz's microseconds come back whole), so the next page needs no
+// lookup of the row that ended the last. ParseTimeCursor reads it.
+func TimeCursor(at time.Time, id uuid.UUID) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(at.UTC().Format(time.RFC3339Nano) + "|" + id.String()))
+}
+
+// errTimeCursor is a cursor TimeCursor didn't make.
+var errTimeCursor = errors.New("not a cursor this list handed out")
+
+// ParseTimeCursor reads a TimeCursor; "" is the first page (a zero time and
+// uuid.Nil), and anything else that isn't one is an error.
+func ParseTimeCursor(s string) (time.Time, uuid.UUID, error) {
+	if s == "" {
+		return time.Time{}, uuid.Nil, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return time.Time{}, uuid.Nil, errTimeCursor
+	}
+	at, id, ok := strings.Cut(string(raw), "|")
+	if !ok {
+		return time.Time{}, uuid.Nil, errTimeCursor
+	}
+	t, err := time.Parse(time.RFC3339Nano, at)
+	if err != nil {
+		return time.Time{}, uuid.Nil, errTimeCursor
+	}
+	u, err := uuid.Parse(id)
+	if err != nil {
+		return time.Time{}, uuid.Nil, errTimeCursor
+	}
+	return t, u, nil
+}

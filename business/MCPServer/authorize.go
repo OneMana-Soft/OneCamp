@@ -202,6 +202,7 @@ func AuthorizeToolCall(ctx context.Context, req ToolCallRequest) Decision {
 	if spec.Behaviour.ReadOnly {
 		ref.Access = AccessRead
 	}
+	ref.Need = TaskNeedOf(spec.Name)
 
 	// 4b. THE AGENT'S OWN CONFINEMENT — WHERE it may act, now that the object is known.
 	//

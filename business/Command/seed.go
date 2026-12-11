@@ -2,6 +2,7 @@ package business
 
 import (
 	"context"
+	"errors"
 
 	"github.com/akashc777/OneCamp/helpers"
 	slashModel "github.com/akashc777/OneCamp/models/postgres/SlashCommand"
@@ -38,6 +39,15 @@ var builtinCatalog = []builtinSpec{
 	{"poll", "Create a quick poll", `"Question?" "Option 1" "Option 2"`, slashModel.ExecInteractive, "in_channel"},
 	{"giphy", "Search and send a GIF", "<search term>", slashModel.ExecInteractive, "ephemeral"},
 	{"feedback", "Send feedback to the workspace admins", "<message>", slashModel.ExecInline, "ephemeral"},
+	// A channel's buttons, typed (channelCommands.go): each one allowed to
+	// whoever its button is.
+	{"join", "Join this channel, or a public one by name", "[#channel]", slashModel.ExecInline, "ephemeral"},
+	{"leave", "Leave this channel", "", slashModel.ExecInline, "ephemeral"},
+	{"invite", "Add someone to this channel", "@person", slashModel.ExecInline, "ephemeral"},
+	{"topic", "Set this channel's topic", "<new topic>", slashModel.ExecInline, "ephemeral"},
+	{"rename", "Rename this channel", "<new name>", slashModel.ExecInline, "ephemeral"},
+	{"archive", "Archive this channel", "", slashModel.ExecInline, "ephemeral"},
+	{"mute", "Mute this channel, or unmute it", "", slashModel.ExecInline, "ephemeral"},
 }
 
 // SeedBuiltinCommands upserts the org-scoped built-in command catalog at
@@ -45,6 +55,9 @@ var builtinCatalog = []builtinSpec{
 // duplicating rows (the unique index on command+scope handles conflicts).
 // A built-in an earlier build seeded and this one doesn't leaves every "/"
 // menu: the edition without AI kept offering /ask, which nothing answered.
+// A name the workspace already gave its own command (an app's) stays the
+// workspace's: the built-in never takes it over (ErrCommandKept), and the
+// log says so once per name.
 func SeedBuiltinCommands(ctx context.Context) {
 	seeded := make([]string, 0, len(builtinCatalog))
 	for _, b := range builtinCatalog {
@@ -62,7 +75,12 @@ func SeedBuiltinCommands(ctx context.Context) {
 		if usage != "" {
 			cmd.UsageHint = &usage
 		}
-		if err := slashModel.UpsertCommand(ctx, cmd); err != nil {
+		switch err := slashModel.UpsertCommand(ctx, cmd); {
+		case errors.Is(err, slashModel.ErrCommandKept):
+			// Org scope is the whole workspace: it has no id of its own.
+			helpers.MessageLogs.InfoLog.Printf("business/Command/SeedBuiltinCommands: org %s has its own /%s, so the built-in leaves it as it is",
+				orgOf(cmd), b.command)
+		case err != nil:
 			helpers.LogErrorWithContext(ctx, "business/Command/SeedBuiltinCommands upsert %s err: %+v", b.command, err)
 		}
 	}
@@ -73,4 +91,13 @@ func SeedBuiltinCommands(ctx context.Context) {
 		bumpCatalogVersion(ctx)
 	}
 	helpers.MessageLogs.InfoLog.Printf("Seeded %d built-in slash commands, retired %d", len(builtinCatalog), retired)
+}
+
+// orgOf names the org a seeded command is scoped to for a log line: a hash of
+// its id, or "workspace" for the org scope, which is the whole install.
+func orgOf(c *slashModel.SlashCommand) string {
+	if c.ScopeEntityId == nil {
+		return "workspace"
+	}
+	return helpers.HashString(c.ScopeEntityId.String())
 }

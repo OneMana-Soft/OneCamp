@@ -46,6 +46,8 @@ func writeCalendarError(w http.ResponseWriter, r *http.Request, where string, er
 		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "That room isn't available."})
 	case errors.Is(err, business.ErrNoSuchSyncLink):
 		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "That sync link isn't there any more."})
+	case errors.Is(err, business.ErrNoSuchSyncConflict):
+		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "That conflict isn't open any more."})
 	case errors.Is(err, business.ErrRoomsTooMany):
 		helpers.WriteJSON(w, http.StatusConflict, helpers.Envolope{"msg": err.Error(), "code": "rooms_too_many"})
 	case errors.As(err, &readOnly):
@@ -601,6 +603,56 @@ func CalendarSyncLedger(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": v})
+}
+
+// CalendarSyncConflicts is a page of the caller's open sync conflicts
+// (gcal-8 H3a): their events whose change Google's or Outlook's later one
+// replaced, each with the losing version kept. ?limit= and ?cursor= page it.
+// GET /calendar/sync/conflicts → 200 {data: SyncConflicts}
+func CalendarSyncConflicts(w http.ResponseWriter, r *http.Request) {
+	who, ok := member(w, r)
+	if !ok {
+		return
+	}
+	v, err := business.Events.SyncConflicts(r.Context(), who, r.URL.Query())
+	if err != nil {
+		writeCalendarError(w, r, "CalendarSyncConflicts", err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": v})
+}
+
+// KeepMineInSyncConflict puts the caller's losing version of one of their
+// conflicts back, as their own edit of the event (which sends it), and
+// resolves the conflict. 404 for an id no open conflict of theirs has.
+// POST /calendar/sync/conflicts/{conflictId}/keep → 200 {data: Event}
+func KeepMineInSyncConflict(w http.ResponseWriter, r *http.Request) {
+	who, ok := member(w, r)
+	if !ok {
+		return
+	}
+	v, err := business.Events.KeepMine(r.Context(), who, chi.URLParam(r, "conflictId"))
+	if err != nil {
+		writeCalendarError(w, r, "KeepMineInSyncConflict", err)
+		return
+	}
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": v})
+}
+
+// DismissSyncConflict resolves one of the caller's conflicts without an
+// edit. 404 for an id no open conflict of theirs has.
+// POST /calendar/sync/conflicts/{conflictId}/dismiss → 204
+func DismissSyncConflict(w http.ResponseWriter, r *http.Request) {
+	who, ok := member(w, r)
+	if !ok {
+		return
+	}
+	if err := business.Events.DismissConflict(r.Context(), who, chi.URLParam(r, "conflictId")); err != nil {
+		writeCalendarError(w, r, "DismissSyncConflict", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // BreakCalendarSyncLink breaks one person's sync link by its id, for a

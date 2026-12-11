@@ -5,9 +5,13 @@
 // resend would make something again (a doc import, docs W3). Each route
 // answers a refusal in its own error shape (Refuse).
 //
-// The same key from the same caller on the same route with the same body is
-// answered from the first answer for 24 hours; with another body it is
-// refused. A request still being answered under its key refuses the next. A
+// A key is its caller's for one record: the route and the request's path,
+// whose values name the record (a table, a row), so the same key sent to
+// another record is that record's own write. The same key from the same
+// caller on the same record with the same body, made on the same version
+// (If-Match), is answered from the first answer for 24 hours; with another
+// body or version it is refused. A request still being answered under its
+// key refuses the next. A
 // write that failed (a 5xx, a handler that panics) lets the key go, so it can
 // be tried again rather than be refused as still on its way for the key's 24
 // hours. A write that was done keeps its key even when Redis failed to store
@@ -52,7 +56,8 @@ const (
 	// Unreadable: the body couldn't be read. The error says why; an
 	// *http.MaxBytesError is a body over its route's cap.
 	Unreadable
-	// Reused: the key came with another body in the last 24 hours.
+	// Reused: the key came to the same record with another body or
+	// If-Match in the last 24 hours.
 	Reused
 	// InProgress: the key's first request is still being answered.
 	InProgress
@@ -75,8 +80,9 @@ type kept struct {
 // make Redis refuse one write.
 var storeAnswer = redisStore.SetStringWithTTL
 
-// Middleware keys a route's writes. route names the route in the key, so one
-// key on two routes is two writes.
+// Middleware keys a route's writes. A key is kept under route and the
+// request's path, so one key on two routes, or on two records of one route,
+// is two writes.
 func Middleware(route string, refuse Refuse) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -95,8 +101,8 @@ func Middleware(route string, refuse Refuse) func(http.Handler) http.Handler {
 				refuse(w, Unreadable, err)
 				return
 			}
-			hash := fingerprint(r.Header.Get("Content-Type"), body)
-			args := []string{who, route, key}
+			hash := sameRequest(r.Header.Get("Content-Type"), r.Header.Get("If-Match"), body)
+			args := []string{who, route + " " + recordOf(r), key}
 
 			pending, _ := json.Marshal(kept{Pending: true, BodyHash: hash})
 			claimed, _ := redisStore.SetStringIfAbsent(r.Context(), registry.ApiIdempotency, args, string(pending), keptFor)
@@ -131,7 +137,9 @@ func Middleware(route string, refuse Refuse) func(http.Handler) http.Handler {
 			}()
 			rec := &recorder{ResponseWriter: w, status: http.StatusOK}
 			next.ServeHTTP(rec, r)
-			if rec.status >= 500 {
+			// A 5xx, or a 429 ("try later", BH1-C5W2), is no answer to keep: the
+			// key goes, so a retry under it runs. Any other refusal is kept.
+			if rec.status >= 500 || rec.status == http.StatusTooManyRequests {
 				return
 			}
 			done = true
@@ -153,6 +161,27 @@ func caller(r *http.Request) string {
 		return "member:" + u.UserPostgresInfo.Id.String()
 	}
 	return ""
+}
+
+// recordOf is the record a request writes, as its path names it. A key's
+// parts are joined by ":", so the path's own ":" is written %3A, as a client
+// may send it: no path and key can then read as another path and key.
+func recordOf(r *http.Request) string {
+	return strings.ReplaceAll(r.URL.EscapedPath(), ":", "%3A")
+}
+
+// sameRequest is what makes two sends of a write the same request: the
+// body's fingerprint, and the version the write was made on (If-Match) when
+// it names one. The same key and body made on another version is another
+// request, refused as the key reused, never answered with the first
+// version's answer.
+func sameRequest(contentType, ifMatch string, body []byte) string {
+	hash := fingerprint(contentType, body)
+	if ifMatch == "" {
+		return hash
+	}
+	sum := sha256.Sum256([]byte(hash + "\nIf-Match: " + ifMatch))
+	return hex.EncodeToString(sum[:])
 }
 
 // fingerprint is what makes two sends the same request: the body's hash. A

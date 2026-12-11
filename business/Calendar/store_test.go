@@ -56,17 +56,23 @@ type memStore struct {
 	// reads counts the reads a test pins, by the store's method.
 	readMu sync.Mutex
 	reads  map[string]int
+	// spansAsked is the kinds kindSpans was asked for (timeOffFor_test.go).
+	spansAsked []string
 	// applies counts the batches written (apply).
 	applies int
-	// failNext is what the next write of each kind answers ("apply" or
-	// "update"), once: a write that doesn't land.
+	// failNext is what the next call of each kind answers, once: a write
+	// that doesn't land ("apply", "update"), or a read that fails
+	// ("getMany", "eventsWithSeries", "attendees", "instanceAnswers").
 	failNext map[string]error
 	// beforeApply runs once as the next batch begins, outside the lock: a
 	// person's edit landing between a read and the batch written from it.
 	beforeApply func()
+	// beforeUpdate runs once as the next update begins, outside the lock:
+	// another write landing between a read and the update made from it.
+	beforeUpdate func()
 }
 
-// failing is the error a write of kind answers, once (failNext). Called with
+// failing is the error a call of kind answers, once (failNext). Called with
 // m.mu held.
 func (m *memStore) failing(kind string) error {
 	err := m.failNext[kind]
@@ -107,6 +113,57 @@ func newMemStore() *memStore {
 type memFile struct {
 	models.EventFile
 	gone bool
+}
+
+// memTimesSet is UpdateEvent's times_set_at for the store in memory: the
+// write's time when moved, the business's verdict that the time changed,
+// else as it was; e, the row written, is told it as models.Update tells it.
+func memTimesSet(have, next, e *models.Event, moved bool) {
+	next.TimesSetAt = have.TimesSetAt
+	if moved {
+		at := next.UpdatedAt
+		next.TimesSetAt = &at
+	}
+	e.TimesSetAt = next.TimesSetAt
+}
+
+// keep is KeepMoversAnswer for the store in memory, and tells k what it
+// kept. Called with m.mu held.
+func (m *memStore) keep(k *keptAnswer) {
+	if k == nil {
+		return
+	}
+	row := m.events[k.row]
+	if row == nil || row.TimesSetAt == nil || !row.TimesSetAt.Equal(k.at) {
+		return
+	}
+	at := k.at
+	if k.rid != nil {
+		for i, a := range m.answered {
+			if a.EventID == k.event && a.RecurrenceID.Equal(*k.rid) && a.UserID != nil && *a.UserID == k.person {
+				m.answered[i].RespondedAt, k.kept = at, &at
+				return
+			}
+		}
+		if !k.fromSeries {
+			return
+		}
+		// KeepMoversSeriesAnswerForInstance: the series answer, as the
+		// instance's own.
+		for _, g := range m.guests[k.event] {
+			if g.UserID != nil && *g.UserID == k.person && g.Response != responseNeedsAction {
+				m.answered = append(m.answered, models.InstanceAnswer{EventID: k.event, RecurrenceID: *k.rid, UserID: g.UserID,
+					Response: g.Response, Note: g.Note, RespondedAt: at, ByAway: g.ByAway})
+				k.kept = &at
+			}
+		}
+		return
+	}
+	for i, g := range m.guests[k.event] {
+		if g.UserID != nil && *g.UserID == k.person && g.Response != responseNeedsAction {
+			m.guests[k.event][i].RespondedAt, k.kept = &at, &at
+		}
+	}
 }
 
 func copyEvent(e *models.Event) *models.Event {
@@ -538,6 +595,29 @@ func (m *memStore) rangeOnCalendars(_ context.Context, calendars []uuid.UUID, w 
 	}, limit), nil
 }
 
+func (m *memStore) deletedSince(_ context.Context, calendar uuid.UUID, since time.Time, limit int) ([]*models.Event, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*models.Event
+	for _, e := range m.events {
+		if e.CalendarID == calendar && e.SeriesID == nil && e.DeletedAt != nil && e.DeletedAt.After(since) {
+			c := *e
+			out = append(out, &c)
+		}
+	}
+	slices.SortFunc(out, func(a, b *models.Event) int { return a.DeletedAt.Compare(*b.DeletedAt) })
+	return out[:min(len(out), limit)], nil
+}
+
+func (m *memStore) rangeOnEachCalendar(ctx context.Context, calendars []uuid.UUID, w models.Window, limit int) ([]*models.Event, error) {
+	var out []*models.Event
+	for _, c := range calendars {
+		on, _ := m.rangeOnCalendars(ctx, []uuid.UUID{c}, w, limit)
+		out = append(out, on...)
+	}
+	return out, nil
+}
+
 func (m *memStore) importedCalendar(_ context.Context, owner uuid.UUID, name, _ string) (uuid.UUID, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -570,6 +650,12 @@ func (m *memStore) event(id uuid.UUID) *models.Event {
 
 func (m *memStore) getMany(_ context.Context, ids []uuid.UUID) ([]*models.Event, error) {
 	m.countRead("getMany")
+	m.mu.Lock()
+	err := m.failing("getMany")
+	m.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	var out []*models.Event
 	for _, id := range ids {
 		if e := m.event(id); e != nil {
@@ -579,14 +665,14 @@ func (m *memStore) getMany(_ context.Context, ids []uuid.UUID) ([]*models.Event,
 	return out, nil
 }
 
-func (m *memStore) memberGuests(_ context.Context, events []uuid.UUID, perEvent int) (map[uuid.UUID][]uuid.UUID, error) {
+func (m *memStore) memberGuests(_ context.Context, events []uuid.UUID, perEvent int) (map[uuid.UUID][]models.Attendee, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := map[uuid.UUID][]uuid.UUID{}
+	out := map[uuid.UUID][]models.Attendee{}
 	for _, id := range events {
 		for _, g := range m.guests[id] {
-			if g.UserID != nil && g.Response != string(Declined) && len(out[id]) < perEvent {
-				out[id] = append(out[id], *g.UserID)
+			if g.UserID != nil && len(out[id]) < perEvent {
+				out[id] = append(out[id], g)
 			}
 		}
 	}
@@ -618,9 +704,62 @@ func (m *memStore) byICalUIDs(_ context.Context, uids []string) ([]*models.Event
 	return out, nil
 }
 
-func (m *memStore) attendees(_ context.Context, events []uuid.UUID) (map[uuid.UUID][]models.Attendee, error) {
+func (m *memStore) davNamed(_ context.Context, calendar uuid.UUID, names, uids []string) ([]*models.Event, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	var out []*models.Event
+	for _, e := range m.events {
+		if e.CalendarID != calendar || e.SeriesID != nil || e.DeletedAt != nil {
+			continue
+		}
+		byID := e.DAVName == "" && slices.ContainsFunc(names, func(n string) bool { id, err := uuid.Parse(n); return err == nil && id == e.ID })
+		if byID || e.DAVName != "" && slices.Contains(names, e.DAVName) || slices.Contains(uids, e.ICalUID) {
+			out = append(out, copyEvent(e))
+		}
+	}
+	return out, nil
+}
+
+func (m *memStore) eventsWithSeries(_ context.Context, ids, series []uuid.UUID, rids []time.Time) ([]*models.Event, error) {
+	m.countRead("eventsWithSeries")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.failing("eventsWithSeries"); err != nil {
+		return nil, err
+	}
+	want := map[uuid.UUID]bool{}
+	for _, id := range ids {
+		want[id] = true
+		// The series of a live override only, as the statement reads it
+		// (domain/CalendarV2 EventsWithTheirSeries): one in the trash is not
+		// found before its series is asked.
+		if e := m.events[id]; e != nil && e.SeriesID != nil && e.DeletedAt == nil {
+			want[*e.SeriesID] = true
+		}
+	}
+	for id, e := range m.events {
+		for i := range series {
+			if e.SeriesID != nil && *e.SeriesID == series[i] && e.RecurrenceID != nil && e.RecurrenceID.Equal(rids[i]) {
+				want[id] = true
+			}
+		}
+	}
+	var out []*models.Event
+	for id := range want {
+		if e := m.events[id]; e != nil {
+			out = append(out, copyEvent(e))
+		}
+	}
+	return out, nil
+}
+
+func (m *memStore) attendees(_ context.Context, events []uuid.UUID) (map[uuid.UUID][]models.Attendee, error) {
+	m.countRead("attendees")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.failing("attendees"); err != nil {
+		return nil, err
+	}
 	out := map[uuid.UUID][]models.Attendee{}
 	for _, id := range events {
 		if g := m.guests[id]; len(g) > 0 {
@@ -753,6 +892,10 @@ func (m *memStore) trashOf(_ context.Context, person uuid.UUID, since time.Time,
 	defer m.mu.Unlock()
 	var out []*models.Event
 	for _, e := range m.events {
+		// An instance of a series in the trash is not listed (models.TrashOf).
+		if e.SeriesID != nil && m.events[*e.SeriesID] != nil && m.events[*e.SeriesID].DeletedAt != nil {
+			continue
+		}
 		if e.CreatedBy == person && e.DeletedAt != nil && !e.DeletedAt.Before(since) && trashAfter(e, after) {
 			out = append(out, copyEvent(e))
 		}
@@ -903,7 +1046,7 @@ func (m *memStore) addFile(_ context.Context, f models.EventFile, most int) (boo
 		}
 	}
 	if others >= most {
-		return false, models.ErrFilesFull
+		return false, errNoRoom
 	}
 	if gone >= 0 {
 		rows = slices.Delete(rows, gone, gone+1)
@@ -926,6 +1069,13 @@ func (m *memStore) removeFile(_ context.Context, event uuid.UUID, kind string, r
 
 func (m *memStore) update(_ context.Context, e *models.Event, expect *int, w guestWrites) (int, error) {
 	m.mu.Lock()
+	before := m.beforeUpdate
+	m.beforeUpdate = nil
+	m.mu.Unlock()
+	if before != nil {
+		before()
+	}
+	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.failing("update"); err != nil {
 		return 0, err
@@ -941,10 +1091,12 @@ func (m *memStore) update(_ context.Context, e *models.Event, expect *int, w gue
 	next := copyEvent(e)
 	next.Sequence, next.DeletedAt, next.DeletedBy = have.Sequence+1, have.DeletedAt, have.DeletedBy
 	next.CreatedBy, next.CalendarID, next.CreatedAt, next.Source = have.CreatedBy, have.CalendarID, have.CreatedAt, have.Source
+	memTimesSet(have, next, e, w.moved)
 	m.events[e.ID] = next
 	m.dropGuests(e.ID, w.remove, w.removeEmails)
 	m.addGuests(w.add)
 	m.setRoles(w.roles)
+	m.keep(w.keep)
 	return next.Sequence, nil
 }
 
@@ -995,6 +1147,19 @@ func (m *memStore) setDeleted(_ context.Context, id uuid.UUID, at *time.Time, by
 		return 0, models.ErrStale
 	}
 	m.writes++
+	// A series' instances go with it: the live ones into the trash, and
+	// back only those that went with it (models.SetDeleted).
+	for _, o := range m.events {
+		if o.SeriesID != nil && *o.SeriesID == id && sameTime(o.DeletedAt, have.DeletedAt) {
+			o.DeletedAt, o.DeletedBy, o.UpdatedAt = at, by, now
+		}
+	}
+	// A restore whose name a live event on the calendar holds gives it up.
+	for _, l := range m.events {
+		if at == nil && have.DAVName != "" && l != have && l.DeletedAt == nil && l.CalendarID == have.CalendarID && l.DAVName == have.DAVName {
+			have.DAVName = ""
+		}
+	}
 	have.DeletedAt, have.DeletedBy, have.UpdatedAt = at, by, now
 	have.Sequence++
 	return have.Sequence, nil
@@ -1113,6 +1278,7 @@ func (m *memStore) apply(_ context.Context, b batch) error {
 		next := copyEvent(u.e)
 		next.Sequence, next.DeletedAt, next.DeletedBy = have.Sequence+1, have.DeletedAt, have.DeletedBy
 		next.CreatedBy, next.CalendarID, next.CreatedAt, next.Source = have.CreatedBy, have.CalendarID, have.CreatedAt, have.Source
+		memTimesSet(have, next, u.e, u.moved)
 		m.events[u.e.ID] = next
 		m.writes++
 	}
@@ -1129,6 +1295,7 @@ func (m *memStore) apply(_ context.Context, b batch) error {
 		m.dropGuests(event, nil, emails)
 	}
 	m.setRoles(b.roles)
+	m.keep(b.keep)
 	for _, id := range b.trash {
 		if e := m.events[id]; e != nil {
 			now := b.now
@@ -1190,6 +1357,15 @@ func (m *memStore) holdingRoom(_ context.Context, room string) ([]*models.Event,
 	return out, nil
 }
 
+func (m *memStore) forgetGoogleCopy(_ context.Context, id uuid.UUID, googleID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e := m.events[id]; e != nil && e.GoogleEventID == googleID {
+		e.GoogleEventID = ""
+	}
+	return nil
+}
+
 func (m *memStore) setGoogleID(_ context.Context, id uuid.UUID, googleID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1247,6 +1423,9 @@ func (m *memStore) clearProposal(_ context.Context, event uuid.UUID, rid *time.T
 func (m *memStore) instanceAnswers(_ context.Context, series []uuid.UUID, rids []time.Time) ([]models.InstanceAnswer, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.failing("instanceAnswers"); err != nil {
+		return nil, err
+	}
 	var out []models.InstanceAnswer
 	for _, a := range m.answered {
 		for i := range series {

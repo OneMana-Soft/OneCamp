@@ -7,7 +7,6 @@ package business
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -84,10 +83,7 @@ func ChangeLink(ctx context.Context, taskID uuid.UUID, ask LinkAsk, user *dgraph
 		if task == nil || taskPlace == nil || task.Project == nil || other == nil || otherPlace == nil || other.Project == nil {
 			return ErrTaskNotVisible
 		}
-		if err := mayLinkInTxn(ctx, task, other, user); err != nil {
-			if errors.Is(err, ErrDependencyMissing) {
-				return ErrTaskNotVisible
-			}
+		if err := asNotVisible(mayLinkInTxn(ctx, task, other, user)); err != nil {
 			return err
 		}
 		adding := !ask.Remove && (c.Node == nil || !c.Node.Live)

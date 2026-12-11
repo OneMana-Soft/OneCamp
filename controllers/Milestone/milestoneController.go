@@ -301,8 +301,9 @@ func GetTaskMilestone(w http.ResponseWriter, r *http.Request) {
 }
 
 // SetTaskMilestone puts a task in one of the milestones its project shows, or
-// takes it out of its own (milestone_id ""). Putting a task in a milestone
-// is changing the task. POST /task/milestone {task_uuid, milestone_id}
+// takes it out of its own (milestone_id ""). A task's milestone is its
+// planning (NeedSetPlan), as the bulk milestone is, so a project's planning
+// rule holds here. POST /task/milestone {task_uuid, milestone_id}
 func SetTaskMilestone(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		TaskUUID    string `json:"task_uuid"`
@@ -311,7 +312,7 @@ func SetTaskMilestone(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
-	taskID, task, ok := projectaccess.RequireTask(w, r, in.TaskUUID, workAccess.NeedEditTask)
+	taskID, task, ok := projectaccess.RequireTask(w, r, in.TaskUUID, workAccess.NeedSetPlan)
 	if !ok {
 		return
 	}

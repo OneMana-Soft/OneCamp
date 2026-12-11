@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -645,8 +644,7 @@ func AskAIStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no") // Disable nginx buffering
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		answerNoStream(w)
 		return
 	}
@@ -741,8 +739,7 @@ func AskAIStream(w http.ResponseWriter, r *http.Request) {
 	// Sent first, before any content. The client adopts it so the NEXT question
 	// continues this conversation, and so a reader can find it in the history
 	// list even if the connection drops before the answer finishes.
-	writeSSE(w, map[string]string{"session_id": sessionID})
-	flusher.Flush()
+	helpers.WriteSSEFrame(w, map[string]string{"session_id": sessionID})
 
 	// From here the answer belongs to the server, not to the connection. A tab
 	// that closes or a network that drops no longer cancels the model call and
@@ -753,19 +750,18 @@ func AskAIStream(w http.ResponseWriter, r *http.Request) {
 	lt := ai.NewStreamLifetime(ctx, sessionID, userInfo.UserDgraphInfo.Uuid, ai.StreamTimeout())
 	defer lt.Close()
 	// Writes to a client that has gone are wasted work, not errors.
-	send := func(frame string) {
+	send := func(payload any) {
 		if lt.ClientGone() {
 			return
 		}
-		fmt.Fprint(w, frame)
-		flusher.Flush()
+		helpers.WriteSSEFrame(w, payload)
 	}
 
 	// messages are the ones sent, refitted or not: the read loop below goes on from them.
 	stream, messages, err := ai.ChatStreamFitted(lt.Gen, llm, opts, parts)
 	if err != nil {
 		cb.RecordResult(err)
-		send(sseFrame(map[string]string{"error": ai.ClientWords(ctx, err)}))
+		send(map[string]string{"error": ai.ClientWords(ctx, err)})
 		return
 	}
 
@@ -785,7 +781,7 @@ func AskAIStream(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			cb.RecordResult(chunk.Error)
-			send(sseFrame(map[string]string{"error": ai.ClientWords(ctx, chunk.Error)}))
+			send(map[string]string{"error": ai.ClientWords(ctx, chunk.Error)})
 			return
 		}
 		if chunk.Content != "" {
@@ -793,7 +789,7 @@ func AskAIStream(w http.ResponseWriter, r *http.Request) {
 			// Only emit the non-reasoning portion to the client.
 			visible := thinkFilter.Feed(chunk.Content)
 			if visible != "" {
-				send(sseFrame(map[string]string{"content": visible}))
+				send(map[string]string{"content": visible})
 			}
 		}
 		if chunk.Done {
@@ -814,38 +810,35 @@ func AskAIStream(w http.ResponseWriter, r *http.Request) {
 	// Agent read-loop: when the model requested read-only tools, auto-execute
 	// them, feed the results back, and let it propose any follow-up write
 	// actions — all bounded and resiliency-gated. Write actions are never
-	// auto-run; they are surfaced below for explicit confirmation. This is a
-	// no-op (identical to single-shot) when no read-only tool was emitted.
+	// auto-run; they are surfaced below for explicit confirmation. The loop
+	// also runs for an answer that claims a change it proposed nothing for, to
+	// give the model its one corrective round. Otherwise this is a no-op
+	// (identical to single-shot) when no read-only tool was emitted.
 	var writeActions []ai.ProposedAction
-	if len(proposedActions) > 0 && !lt.Stopped() {
+	if !isConversational && !lt.Stopped() {
 		reads, writes := ai.ClassifyActions(proposedActions)
-		if len(reads) > 0 {
-			var finalText string
-			finalText, writeActions = business.RunAgentReadLoop(lt.Gen, &userInfo, messages, sanitized, proposedActions, opts, localization, llm, cb)
-			sanitized = finalText
+		if len(reads) > 0 || business.ClaimsUnproposedWrite(req.Question, sanitized, writes) {
+			sanitized, writeActions = business.RunAgentReadLoop(lt.Gen, &userInfo, req.Question, messages, sanitized, proposedActions, opts, localization, llm, cb)
 		} else {
 			writeActions = writes
 		}
 	}
+	// No answer leaves claiming a change: the writes above are only proposed,
+	// and run when the member confirms the card (V-1697).
+	sanitized = business.HoldUnconfirmedWriteClaim(req.Question, sanitized, writeActions)
 
 	// Tell the client when this answer was built from a shortened prompt. Emitted
 	// after the text so it reads as a footnote on a finished answer rather than a
 	// warning about one that is still arriving, and omitted entirely when nothing was
 	// cut — a notice that appears on every answer is a notice nobody reads.
 	if notice := ai.TakeContextNotice(ctx); notice.Any() {
-		if noticeJSON, merr := json.Marshal(map[string]any{"notice": notice.Message(), "context_notice": notice}); merr == nil {
-			send(fmt.Sprintf("data: %s\n\n", string(noticeJSON)))
-		}
+		send(map[string]any{"notice": notice.Message(), "context_notice": notice})
 	}
 
 	// Send a "replace" event so the frontend can swap in the sanitized text
 	// (this removes any leaked tool_call blocks or UUIDs that streamed through)
 	if sanitized != fullResponse {
-		replaceEvent := map[string]string{"replace": sanitized}
-		replaceJSON, marshalErr := json.Marshal(replaceEvent)
-		if marshalErr == nil {
-			send(fmt.Sprintf("data: %s\n\n", string(replaceJSON)))
-		}
+		send(map[string]string{"replace": sanitized})
 	}
 
 	// Send proposed WRITE actions (read tools already ran in the loop above).
@@ -858,20 +851,18 @@ func AskAIStream(w http.ResponseWriter, r *http.Request) {
 		if len(contextSources) > 0 {
 			business.ReconcileWriteActionsWithSources(writeActions, contextSources)
 		}
-		send(sseFrame(map[string]any{"actions": writeActions}))
+		send(map[string]any{"actions": writeActions})
 	}
 
 	// Send grounding sources (citations) so the UI can show what the answer
 	// was based on. Only when the answer actually used workspace context and
 	// wasn't a refusal/empty — gives users a trust signal + deep links.
 	if len(contextSources) > 0 && strings.TrimSpace(sanitized) != "" {
-		if sourcesJSON, err := json.Marshal(map[string]any{"sources": contextSources}); err == nil {
-			send(fmt.Sprintf("data: %s\n\n", string(sourcesJSON)))
-		}
+		send(map[string]any{"sources": contextSources})
 	}
 
 	// Send done signal
-	send(sseFrame(map[string]bool{"done": true}))
+	send(map[string]bool{"done": true})
 	if !lt.Stopped() {
 		svc.Resiliency.CB.RecordSuccess()
 	}

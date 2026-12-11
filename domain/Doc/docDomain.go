@@ -995,20 +995,22 @@ func docArchiveMutation(at time.Time) func(v, id string) *api.Mutation {
 	}
 }
 
+// ArchivedBetween is an archive run's window, from its start to its end, both
+// included: a doc the run archived carries a deletion time inside it until
+// someone restores it (BulkArchiveDocs stamps it as the run goes).
+type ArchivedBetween struct{ From, To time.Time }
+
 // BulkRestoreDocs brings deleted docs back: the zero deletion time a live doc
 // carries, no archive mark, and when it was restored (doc_restored_at, which
 // keeps the retention from archiving it again before it has gone unused for
-// the whole period since). archivedOnly restores only docs the retention
-// archived (undoing an archive run must not bring back a doc its owner
-// deleted since); otherwise any deleted doc, as an admin restoring from the
-// trash does. Answers the docs it restored; a live one is left alone.
-func BulkRestoreDocs(ctx context.Context, docUUIDs []string, archivedOnly bool) ([]string, error) {
-	filter := `gt(doc_deleted_at, "1970-01-01T00:00:00Z")`
-	if archivedOnly {
-		filter += ` AND gt(doc_archived_at, "1970-01-01T00:00:00Z")`
-	}
+// the whole period since). With run, only the docs that run archived and
+// holds deleted still (restoreFilter): undoing a run must not bring back a
+// doc its owner deleted since, nor one a later run archived again; without,
+// any deleted doc, as an admin restoring from the trash does. Answers the
+// docs it restored; a live one is left alone.
+func BulkRestoreDocs(ctx context.Context, docUUIDs []string, run *ArchivedBetween) ([]string, error) {
 	at, _ := json.Marshal(time.Now().UTC())
-	restored, err := moveDocs(ctx, docUUIDs, filter, func(v, _ string) *api.Mutation {
+	restored, err := moveDocs(ctx, docUUIDs, restoreFilter(run), func(v, _ string) *api.Mutation {
 		return &api.Mutation{
 			SetJson:   []byte(fmt.Sprintf(`{"uid": "uid(%s)", "doc_deleted_at": "0001-01-01T00:00:00Z", "doc_restored_at": %s}`, v, at)),
 			DelNquads: []byte(fmt.Sprintf("uid(%s) <doc_archived_at> * .", v)),
@@ -1018,6 +1020,18 @@ func BulkRestoreDocs(ctx context.Context, docUUIDs []string, archivedOnly bool) 
 		helpers.LogErrorWithContext(ctx, "domain/BulkRestoreDocs failed: %v", err)
 	}
 	return restored, err
+}
+
+// restoreFilter holds of a doc BulkRestoreDocs may bring back: deleted, and
+// with run, archived by the retention at a time in the run's window, which a
+// doc deleted again since, by its owner or a later run, is not. Pure.
+func restoreFilter(run *ArchivedBetween) string {
+	filter := `gt(doc_deleted_at, "1970-01-01T00:00:00Z")`
+	if run != nil {
+		filter += fmt.Sprintf(` AND gt(doc_archived_at, "1970-01-01T00:00:00Z") AND ge(doc_deleted_at, %q) AND le(doc_deleted_at, %q)`,
+			run.From.UTC().Format(time.RFC3339Nano), run.To.UTC().Format(time.RFC3339Nano))
+	}
+	return filter
 }
 
 // CountRecentlyArchivedDocs returns the number of docs soft-deleted after cutoff.

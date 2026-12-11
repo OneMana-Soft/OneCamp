@@ -68,7 +68,11 @@ func HandleReplayDelivery(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := hooksBusiness.Replay(r.Context(), id, deliveryID); err != nil {
 		if errors.Is(err, hooksBusiness.ErrNotFound) {
-			helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "There's no such delivery, or it's being sent right now."})
+			helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "There's no such delivery any more: a failed one is kept for a month."})
+			return
+		}
+		if errors.Is(err, hooksBusiness.ErrNotFailed) {
+			helpers.WriteJSON(w, http.StatusConflict, helpers.Envolope{"msg": "It's on its way again already, or it hasn't failed: only a delivery that failed every try can be sent again, once."})
 			return
 		}
 		helpers.LogErrorWithContext(r.Context(), "controllers/HandleReplayDelivery: %+v", err)

@@ -119,8 +119,8 @@ func TestBoardSharingNamesPeopleByTheirUUIDs(t *testing.T) {
 
 	t.Run("a uuid that names no one writes nothing", func(t *testing.T) {
 		board, uid := newBoard(t)
-		if code := share(owner, board, map[string]any{"add_editors": []string{uuid.NewString()}}); code != http.StatusOK {
-			t.Errorf("answered %d, want 200", code)
+		if code := share(owner, board, map[string]any{"add_editors": []string{uuid.NewString()}}); code != http.StatusForbidden {
+			t.Errorf("answered %d, want 403", code)
 		}
 		if got := countOf(t, dg, uid, "board_editing_users"); got != 0 {
 			t.Errorf("the board has %d editors, want none: an id naming no one became one", got)

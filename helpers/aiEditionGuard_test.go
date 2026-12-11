@@ -440,6 +440,7 @@ var aiNamedFilesBothShip = map[string]bool{
 // change diff calling tableAIColumn.go's sameJSON, so v1 had to carry its own copy of it.
 var aiFileHooks = map[string]string{
 	"business/DataTable.AutofillRowOnWrite": "tableAIColumn.go", // v1: a no-op
+	"business/DataTable.autofillRows":       "tableAIColumn.go", // a batch's autofill, all its rows at once; v1: a no-op
 	"business/DataTable.aiColumns":          "tableAIColumn.go", // v1: nil, no cell is an AI column's
 	"business/DataTable.broadcastFill":      "tableAIColumn.go", // undoing an AI fill tells open views it stopped
 	"business/Command.oneCampAIAppSlug":     "ai.go",            // the marketplace's OneCamp AI app: v1 lists none

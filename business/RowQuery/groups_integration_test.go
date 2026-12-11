@@ -34,7 +34,7 @@ func TestRowQueryGroupsEveryRowItKeeps(t *testing.T) {
 	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	statementsGetAMinute(t)
+	integration.StatementsGetAMinute(t)
 	integration.SetupDgraph(t)
 	user := func(name string) uuid.UUID {
 		id := uuid.New()

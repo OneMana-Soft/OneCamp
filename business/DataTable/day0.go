@@ -341,6 +341,8 @@ func memberLevel(general string) accessBusiness.Level {
 func tableDecision(t *model.DataTable, a Actor, chosen bool) accessBusiness.Decision {
 	var d accessBusiness.Decision
 	switch {
+	case !baseOpens(t, a):
+		// Its base is closed to a: nothing, whatever the table's own rule.
 	case a.UserID != uuid.Nil && t.CreatedBy == a.UserID:
 		d.Level, d.Owner, d.Reasons = accessBusiness.LevelFull, true, []string{"owner"}
 	case a.IsAdmin:

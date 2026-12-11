@@ -94,7 +94,7 @@ const (
 	ChannelRenamed        Kind = "channel.renamed"
 	ChannelTopicChanged   Kind = "channel.topic_changed" // Data: topic ("" removed it); B28
 	ChannelPrivacyChanged Kind = "channel.privacy_changed"
-	ChannelArchived       Kind = "channel.archived"
+	ChannelArchived       Kind = "channel.archived" // Data: IdleDaysKey when the server archived it for being quiet
 	ChannelRestored       Kind = "channel.restored"
 	CallStarted           Kind = "call.started"
 	CallEnded             Kind = "call.ended"
@@ -210,6 +210,11 @@ const (
 	BoardExported Kind = "board.exported"
 	BoardRestored Kind = "board.restored"
 )
+
+// IdleDaysKey is a ChannelArchived event's Data key when the server archived
+// the channel for having no message in that many days (business/Channel
+// idleArchive.go), its actor System.
+const IdleDaysKey = "idle_days"
 
 // Actor is who made the change, from server context (I11): for an agent, the
 // person who asked it, with the agent beside them.

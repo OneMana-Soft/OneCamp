@@ -204,7 +204,7 @@ func GetWorkload(ctx context.Context, readerUID, readerUUID string, readerIsAdmi
 	for id := range people {
 		shown = append(shown, id)
 	}
-	away, err := awayShown(ctx, readerUUID, shown, from, until, helpers.CalendarReadsFromStore(), read.Away)
+	away, err := awayShown(ctx, readerUUID, false, shown, from, until, helpers.CalendarReadsFromStore(), read.Away)
 	if err != nil {
 		return nil, err
 	}
@@ -270,11 +270,17 @@ func SetCapacity(ctx context.Context, readerUUID string, readerIsAdmin bool, use
 	return nil
 }
 
-// The calendar's one rule for whose busy times an asker sees, and its time
-// off; tests swap them.
+// The calendar's one rule for whose busy times an asker sees (member: the
+// caller holds the asker as a member now, so that isn't read again), and its
+// time off; tests swap them.
 var (
-	peopleSeenBy = calendarBusiness.PeopleSeenBy
-	awaySpans    = calendarBusiness.AwaySpans
+	peopleSeenBy = func(ctx context.Context, asker string, people []string, member bool) (seen, private []string, err error) {
+		if member {
+			return calendarBusiness.PeopleSeenByMember(ctx, asker, people)
+		}
+		return calendarBusiness.PeopleSeenBy(ctx, asker, people)
+	}
+	awaySpans = calendarBusiness.AwaySpans
 )
 
 // awayShown is the time off, between from and until, of each of people whose
@@ -284,9 +290,10 @@ var (
 // from the reader adds no time off, so their capacity reads as whole, and
 // when whose shows can't be decided nobody's is read. From the calendar's
 // one store when its events are there (fromStore), else from graph, the
-// graph's away events.
-func awayShown(ctx context.Context, readerUUID string, people []string, from, until time.Time, fromStore bool, graph []*dgraphStruct.DgraphEvent) ([]AwaySpan, error) {
-	seen, _, err := peopleSeenBy(ctx, readerUUID, people)
+// graph's away events. member is whether the caller holds the reader as a
+// member now (PeopleSeenByMember).
+func awayShown(ctx context.Context, readerUUID string, member bool, people []string, from, until time.Time, fromStore bool, graph []*dgraphStruct.DgraphEvent) ([]AwaySpan, error) {
+	seen, _, err := peopleSeenBy(ctx, readerUUID, people, member)
 	if err != nil {
 		return nil, err
 	}

@@ -3,7 +3,6 @@ package models
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"time"
 
 	"github.com/akashc777/OneCamp/helpers"
@@ -45,7 +44,7 @@ func CreateOrUpdateDgraphRecording(ctx context.Context, dgraphRecording *dgraphS
 }
 
 // ErrNotFound: no recording matched. Any other error means the read failed.
-var ErrNotFound = errors.New("failed to get dgraph recording")
+var ErrNotFound = helpers.NotFound("failed to get dgraph recording")
 
 func GetDgraphRecordingInfo(ctx context.Context, query string, variables map[string]string) (dgraphRecoridng *dgraphStruct.DgraphRecording, err error) {
 	txn := dgraphInit.DgraphClient.NewReadOnlyTxn()

@@ -92,6 +92,23 @@ func CouldEdit(doc *dgraphStruct.DgraphDoc, userUID string) bool {
 	return DecideDoc(doc, Viewer{UID: userUID}).Was >= level.Edit
 }
 
+// editorsOnly is the answer to someone asking for what only a doc's editors
+// may have (its versions, its viewers, its insights, a restore): nil for an
+// editor; ErrNotAnEditor, a refusal (403), for someone who can open the doc
+// but not change it; and ErrNotFound for someone who can't open it, the
+// answer to a doc that isn't there (helpers/docNotFound.go), so nobody learns
+// from it that the doc exists. doc is read for the person, and live.
+func editorsOnly(doc *dgraphStruct.DgraphDoc, userUID string) error {
+	d := DecideDoc(doc, Viewer{UID: userUID})
+	if d.Level < level.View {
+		return ErrNotFound
+	}
+	if d.Level < level.Edit {
+		return ErrNotAnEditor
+	}
+	return nil
+}
+
 // IsOwner is whether the person owns the doc, and so may share it outside the
 // workspace, hand it on, and delete it for good. Its owner is whoever it was
 // handed to last (doc_owner), or for a doc never handed on, its maker.

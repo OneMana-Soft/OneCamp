@@ -64,8 +64,9 @@ func HardDeleteChatByUUID(query string, chatUUID uuid.UUID) (err error) {
 	return
 }
 
-func GetLatestChatMessageCountByUserID(query string, userID uuid.UUID) (chatMessageCount map[string]*ChatMessageCount, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), postgresInit.DBConn.DBTimeout)
+func GetLatestChatMessageCountByUserID(ctx context.Context, query string, userID uuid.UUID) (chatMessageCount map[string]*ChatMessageCount, err error) {
+	// On the request's context, so the count stops with its request.
+	ctx, cancel := context.WithTimeout(ctx, postgresInit.DBConn.DBTimeout)
 	defer cancel()
 	rows, err := postgresInit.DBConn.SqlDB.QueryContext(ctx, query, userID)
 	if err != nil {

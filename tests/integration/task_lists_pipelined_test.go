@@ -33,7 +33,7 @@ import (
 const (
 	listTripsBudget    = 5 // GetProjectTaskList, pageSize 50: GitHub, keys, timers, values, formulas in one
 	boardTripsBudget   = 8 // GetProjectTaskListForKanban: the same five in one
-	myTasksTripsBudget = 6 // GetDgraphUserTaskListForKanban: keys and timers in one
+	myTasksTripsBudget = 5 // GetDgraphUserTaskListForKanban: keys and timers in one; its task facts take the read filter's rows (asana-14, 30 Nov: 6 -> 5)
 )
 
 // measuredGet runs h for who with q, the request's ctx marked for calls; the

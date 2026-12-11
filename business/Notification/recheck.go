@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -50,15 +51,19 @@ type About struct {
 
 // The kinds asked again at the send: a message in a DM or a group (its Item
 // the message, its Place the grouping id), a post in a channel (the post,
-// the channel), a task (the task), a comment on a doc (the doc, its Reply
-// the comment, a member's or a guest's), and a project's update (the update,
-// the project).
+// the channel; a call in a channel names the channel alone, no Item), a
+// task (the task), a comment on a doc (the doc, its Reply the comment, a
+// member's or a guest's), a project's update (the update, the project), a
+// comment on a table's row (the row, its Reply the comment), and a calendar
+// event (its ref: the event's uuid, or an instance's).
 const (
 	AboutChat    = "chat"
 	AboutChannel = "channel"
 	AboutTask    = "task"
 	AboutDoc     = "doc"
 	AboutProject = "project"
+	AboutTable   = "table"
+	AboutEvent   = "event"
 )
 
 // items is what a is about: its Items, or its one Item (a list of one).
@@ -91,25 +96,28 @@ var recheckers = map[string]func(context.Context, []asked) ([]bool, error){
 	AboutChat:    chatStillHolds,
 	AboutChannel: channelStillHolds,
 	AboutTask:    taskStillHolds,
-	AboutDoc:     docStillHolds,
+	AboutDoc:     readableStillHolds(AboutDoc),
 	AboutProject: projectStillHolds,
+	AboutTable:   readableStillHolds(AboutTable),
+	AboutEvent:   readableStillHolds(AboutEvent),
 }
 
-// DocReaders answers, for each doc (by uuid, keyed as given), which of the
-// people named may read it now: a doc that isn't there is read by nobody.
-type DocReaders func(ctx context.Context, people map[string][]string) (map[string]map[string]bool, error)
+// Readers answers, for each item (by uuid, keyed as given), which of the
+// people named may read it now: an item that isn't there is read by nobody.
+type Readers func(ctx context.Context, people map[string][]string) (map[string]map[string]bool, error)
 
-// docReaders is the doc read rule. It is business/Doc's, which imports this
-// package and so can't be imported by it: business/Doc hands it over when
-// the server starts (RegisterDocReaders).
-var docReaders DocReaders
+// readRules are the read rules of the kinds whose packages import this one
+// and so can't be imported by it: a doc's (business/Doc) and a table row's
+// (business/DataTable). Each hands its rule over when the server starts
+// (RegisterReaders).
+var readRules = map[string]Readers{}
 
-// RegisterDocReaders hands the send-time re-check the doc read rule.
-func RegisterDocReaders(readers DocReaders) { docReaders = readers }
+// RegisterReaders hands the send-time re-check kind's read rule.
+func RegisterReaders(kind string, readers Readers) { readRules[kind] = readers }
 
-// errNoDocRule is the doc read rule never handed over: who may read a doc
-// can't be said, so its emails wait.
-var errNoDocRule = errors.New("the doc read rule was never handed over")
+// errNoReadRule is a kind's read rule never handed over: who may read its
+// items can't be said, so its emails wait.
+var errNoReadRule = errors.New("the read rule was never handed over")
 
 // verdicts is each row's verdict by its id. A row with no About (an email of
 // a kind that isn't asked again, or one queued before rows carried it) is
@@ -203,7 +211,9 @@ func chatStillHolds(ctx context.Context, asks []asked) ([]bool, error) {
 
 // channelStillHolds is, for emails about posts in channels, whether each
 // still holds: stillHeard, where a setting in the channel is its membership
-// (business/Notify reads its members so; leaving removes it). One read.
+// (business/Notify reads its members so; leaving removes it). An email that
+// names the channel alone (a call: no Item) holds while they are in the
+// live channel and their setting lets it through. One read.
 func channelStillHolds(ctx context.Context, asks []asked) ([]bool, error) {
 	standing, err := standingsIn(ctx, readStateModels.Channel, asks)
 	if err != nil {
@@ -245,35 +255,42 @@ func taskStillHolds(ctx context.Context, asks []asked) ([]bool, error) {
 	return holds, nil
 }
 
-// docStillHolds is, for emails about comments on docs, whether each still
-// holds: the doc is there and they may read it now (business/Doc's read rule,
-// docReaders), and the comment is still there, a member's or a guest's. Docs
-// keep no notification level and no read marker for comments, so neither is
-// asked. One graph read and one of the grants that end (the rule's), and one
-// of the comments.
-func docStillHolds(ctx context.Context, asks []asked) ([]bool, error) {
-	if docReaders == nil {
-		return nil, errNoDocRule
+// readableStillHolds is the re-checker of a kind asked by its read rule
+// (readRules): for emails about a doc or a comment on one, about a comment
+// on a table's row, or about a calendar event, whether each still holds: the
+// item is there and they may read it now (an event: they are still on it,
+// business/Calendar readersOfMany), and the comment it quotes is still there
+// (a doc's, a member's or a guest's, or a row thread's). Docs, rows and
+// events keep no notification level and no read marker for comments, so
+// neither is asked.
+// The rule's one read (its few statements, however many items and people),
+// and one of the comments.
+func readableStillHolds(kind string) func(context.Context, []asked) ([]bool, error) {
+	return func(ctx context.Context, asks []asked) ([]bool, error) {
+		rule := readRules[kind]
+		if rule == nil {
+			return nil, fmt.Errorf("%s: %w", kind, errNoReadRule)
+		}
+		people := map[string][]string{}
+		replies := make([]string, 0, len(asks))
+		for _, a := range asks {
+			people[a.about.Item] = append(people[a.about.Item], a.user)
+			replies = append(replies, a.about.Reply)
+		}
+		readers, err := rule(ctx, people)
+		if err != nil {
+			return nil, err
+		}
+		there, err := commentDomain.StillThere(ctx, replies)
+		if err != nil {
+			return nil, err
+		}
+		holds := make([]bool, len(asks))
+		for i, a := range asks {
+			holds[i] = readers[a.about.Item][a.user] && (a.about.Reply == "" || there[strings.ToLower(a.about.Reply)])
+		}
+		return holds, nil
 	}
-	people := map[string][]string{}
-	replies := make([]string, 0, len(asks))
-	for _, a := range asks {
-		people[a.about.Item] = append(people[a.about.Item], a.user)
-		replies = append(replies, a.about.Reply)
-	}
-	readers, err := docReaders(ctx, people)
-	if err != nil {
-		return nil, err
-	}
-	there, err := commentDomain.StillThere(ctx, replies)
-	if err != nil {
-		return nil, err
-	}
-	holds := make([]bool, len(asks))
-	for i, a := range asks {
-		holds[i] = readers[a.about.Item][a.user] && (a.about.Reply == "" || there[strings.ToLower(a.about.Reply)])
-	}
-	return holds, nil
 }
 
 // membersAmongEach is domain/Project MembersAmongEach, a seam: a test counts

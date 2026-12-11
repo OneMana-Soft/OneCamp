@@ -26,18 +26,21 @@ type heardEmail struct {
 // whom its Activity line went to, and the event it told.
 func newMessageIn(t *testing.T, author string, mentions []string, decided []notifyBusiness.Decision) (emails []heardEmail, items []string, told notifyBusiness.Event) {
 	t.Helper()
-	oldTell, oldEmail, oldPublish := tellChat, emailChatDM, publishActivityTo
-	t.Cleanup(func() { tellChat, emailChatDM, publishActivityTo = oldTell, oldEmail, oldPublish })
-	tellChat = func(_ context.Context, ev notifyBusiness.Event) []notifyBusiness.Decision {
+	oldTell, oldEmail, oldPublish := tellChat, emailChatDM, sendActivityTo
+	t.Cleanup(func() { tellChat, emailChatDM, sendActivityTo = oldTell, oldEmail, oldPublish })
+	tellChat = func(_ context.Context, ev notifyBusiness.Event) (newly, planned []notifyBusiness.Decision) {
 		told = ev
-		return decided
+		return decided, decided
 	}
 	emailChatDM = func(_, _, _, _, _, _ string, to []string, named bool) {
 		if len(to) > 0 {
 			emails = append(emails, heardEmail{to: to, named: named})
 		}
 	}
-	publishActivityTo = func(to string, _ *dgraphModels.UnifiedActivityItem) { items = append(items, to) }
+	sendActivityTo = func(_ context.Context, to []string, _ *dgraphModels.UnifiedActivityItem) map[string]error {
+		items = append(items, to...)
+		return nil
+	}
 	named := make([]*dgraphStruct.DgraphUser, len(mentions))
 	for i, m := range mentions {
 		named[i] = &dgraphStruct.DgraphUser{Uuid: m}

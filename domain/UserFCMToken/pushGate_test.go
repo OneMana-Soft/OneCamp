@@ -50,7 +50,7 @@ func TestThePushGateReadsFocusTimeFromOneStore(t *testing.T) {
 		for _, c := range lookups() {
 			old := strings.Contains(c.query, "FROM calendar_events fe")
 			oldCols := strings.Contains(c.query, "fe.is_focus") && strings.Contains(c.query, "fe.start_time")
-			newCols := strings.Contains(c.query, "fe.kind = 'focus'") && strings.Contains(c.query, "fe.start_at")
+			newCols := strings.Contains(c.query, "fe.kind IN ('focus'") && strings.Contains(c.query, "fe.start_at")
 			if old != oldCols || old == newCols || (!old && !strings.Contains(c.query, "FROM events fe")) {
 				t.Errorf("%s mixes the stores:\n%s", c.lookup, c.query)
 			}

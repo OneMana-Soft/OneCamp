@@ -28,6 +28,7 @@ func ProjectTimeline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tasks := p.Tasks
+	business.MarkDueWhileAway(r.Context(), &user, tasks) // bars due while their assignee is away (B37B)
 	if tasks == nil {
 		tasks = []*dgraphStruct.DgraphTask{}
 	}

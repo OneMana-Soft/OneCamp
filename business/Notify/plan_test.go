@@ -622,3 +622,35 @@ func TestAPlanReachesNoMoreThanItsWrite(t *testing.T) {
 		})
 	}
 }
+
+// M9: a missed call tells those its ring told (Within: the ring's recorded
+// deliveries, less who came) who are still members where it rang and whom
+// their level there still lets hear it: by the inbox, the badge, a push and
+// a desktop notice, never a sound or an email. In a channel it is heard as a
+// mention is, as its ring was (V-1419: the ring named them), so cy, on
+// "Mentions and threads", is told. Never wider than the ring: someone who
+// joined the channel during the call, or whom the ring never told, hears
+// nothing; nor does its starter, nor someone who muted it since.
+func TestAMissedCallTellsOnlyWhomItRangWhoAreStillThere(t *testing.T) {
+	// ed left, but the levels input still answers for him (Members and Levels
+	// are read apart): only the Plan's own members check keeps him out.
+	in := &fakeInputs{levels: map[string]string{"ann": "all", "bo": "all", "cy": "mention", "di": "block", "ed": "all", "me": "all"}, members: []string{"me", "ann", "bo", "cy", "di"}}
+	got := planned(t, in, Event{ID: "missed_call:s1", Cause: CauseCallMissed, Actor: "me", Place: channel, Within: []string{"ann", "cy", "di", "ed", "me"}})
+	want := map[string]Decision{
+		"ann": {UserID: "ann", Cause: CauseCallMissed, To: []Delivery{ToInbox, ToBadge, ToPush, ToDesktop}},
+		"cy":  {UserID: "cy", Cause: CauseCallMissed, To: []Delivery{ToInbox, ToBadge, ToPush, ToDesktop}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("plan %+v, want %+v (bo never rang, di muted it since, ed left, me started it)", got, want)
+	}
+	for _, place := range []Place{{Kind: PlaceDM, ID: "g"}, {Kind: PlaceGroup, ID: "g"}} {
+		got := planned(t, in, Event{ID: "missed_call:s2", Cause: CauseCallMissed, Actor: "me", Place: place, Within: []string{"ann"}})
+		if d, ok := got["ann"]; !ok || len(got) != 1 || d.Cause != CauseCallMissed {
+			t.Errorf("%s: plan %+v, want ann alone", place.Kind, got)
+		}
+	}
+	// A ring nobody was told of tells nobody, whoever is there.
+	if got := planned(t, in, Event{ID: "missed_call:s3", Cause: CauseCallMissed, Actor: "me", Place: channel}); len(got) != 0 {
+		t.Errorf("no ring, plan %+v, want nobody", got)
+	}
+}

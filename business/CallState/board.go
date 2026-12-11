@@ -35,6 +35,10 @@ type Board struct {
 	// Slide is the frame on the board everyone is shown (Slides control): its
 	// element id, "" for the whole board.
 	Slide string `json:"slide,omitempty"`
+	// KeptFromRecordings marks a board a recording of the call leaves out (its
+	// label keeps its exports in), so the recording draws the people for it:
+	// set in the room's metadata alone (business/CallControl), never stored.
+	KeptFromRecordings bool `json:"kept_from_recordings,omitempty"`
 }
 
 // Draws is whether someone in the call draws on the board: the presenter

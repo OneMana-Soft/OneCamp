@@ -1,11 +1,13 @@
 package business
 
 import (
+	"context"
 	"slices"
 	"strings"
 
 	adapter "github.com/akashc777/OneCamp/adapter/Board"
 	"github.com/akashc777/OneCamp/business/Access/level"
+	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 )
 
@@ -37,7 +39,21 @@ const (
 	ErrInviteOnly         Refusal = "As an editor you can add people, not change or remove anyone's access."
 	ErrAboveYourLevel     Refusal = "You can't give anyone more access than you have."
 	ErrAlreadyOnBoard     Refusal = "That person already has access to this board."
+	ErrNotAMember         Refusal = "Only members of the workspace can be given access to a board."
 )
+
+// grantRefusal is the board share guard (principalBusiness.OnlyMembers, as a
+// doc's sharing asks it): one refusal, ErrNotAMember, or nil.
+func grantRefusal(ctx context.Context, in adapter.InputUpdateBoardPermissions) error {
+	ok, err := principalBusiness.OnlyMembers(ctx, slices.Concat(in.AddEditors, in.AddCommenters, in.AddViewers, in.AddCoOwners))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrNotAMember
+	}
+	return nil
+}
 
 // IsOwner is whether the person is the board's owner, its maker. Pure.
 func IsOwner(board *dgraphStruct.DgraphBoard, userUUID string) bool {
@@ -71,12 +87,20 @@ func MayShare(board *dgraphStruct.DgraphBoard, userUUID string) bool {
 	return CanManage(board, userUUID) || (CanEdit(board, userUUID) && EditorsShare(board))
 }
 
+// mayChangeRoles is whether the person may change who holds a role on the
+// board at all: its owner, co-owners and editors (roleChangeRefusal says
+// which changes). Anyone else is ErrNotManager before anything the change
+// names is read. Pure.
+func mayChangeRoles(board *dgraphStruct.DgraphBoard, userUUID string) bool {
+	return CanManage(board, userUUID) || CanEdit(board, userUUID)
+}
+
 // roleChangeRefusal is why the person may not make the change to who holds
 // which role, nil when they may. holders is each holder's level now by lower
 // case uuid ("full" a co-owner, then "edit", "comment", "view"). The change is
 // read as asked, before the one-role-each rule adds its removals. Pure.
 func roleChangeRefusal(board *dgraphStruct.DgraphBoard, userUUID string, holders map[string]string, in adapter.InputUpdateBoardPermissions) error {
-	if !CanManage(board, userUUID) && !CanEdit(board, userUUID) {
+	if !mayChangeRoles(board, userUUID) {
 		return ErrNotManager
 	}
 	adds := map[level.Level][]string{level.Edit: in.AddEditors, level.Comment: in.AddCommenters, level.View: in.AddViewers, level.Full: in.AddCoOwners}

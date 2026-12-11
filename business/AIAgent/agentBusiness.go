@@ -8,6 +8,7 @@ package business
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -310,6 +311,9 @@ func validate(in *AgentInput) (*validated, error) {
 	}, nil
 }
 
+// authorizedModel reads a model the admin authorized. A seam.
+var authorizedModel = aiModels.GetAuthorizedModel
+
 // validateAgentModelPref ensures an agent's pinned model (when set) is a usable
 // entry in the admin authorized-models allowlist, so an agent can never be
 // bound to a model the admin has not authorized (or whose provider is
@@ -324,9 +328,16 @@ func validateAgentModelPref(ctx context.Context, modelPref *string) error {
 	if err != nil {
 		return checkRefused("invalid model selection")
 	}
-	m, err := aiModels.GetAuthorizedModel(ctx, id)
-	if err != nil {
-		return checkRefused("selected model is not available")
+	// A model that isn't there is the person's to change; a lookup that
+	// failed is ours: logged, and no refusal an install would answer 400
+	// (V-1285).
+	m, err := authorizedModel(ctx, id)
+	if errors.Is(err, aiModels.ErrAuthorizedModelNotFound) {
+		err = nil
+	}
+	if err := helpers.RefusedUnless(ctx, "business/AIAgent validateAgentModelPref", m != nil, err,
+		checkRefused("selected model is not available")); err != nil {
+		return err
 	}
 	if !m.Usable() {
 		return checkRefused(fmt.Sprintf("model %q is not available (it or its provider is disabled)", m.DisplayLabel()))
@@ -384,11 +395,11 @@ func CreateAgent(ctx context.Context, in AgentInput, createdBy uuid.UUID) (*mode
 		CreatedBy:       createdBy,
 	}
 	// What its remote may reach follows whoever adds it.
-	addedByAdmin := creatorIsAdmin(ctx, &createdBy)
-	if msg := remoteReachRefusal(a.AGUIEndpoint, addedByAdmin); msg != "" {
-		return nil, checkRefused(msg)
+	addedByAdmin, readErr, err := remoteReach(ctx, createdBy, a.AGUIEndpoint)
+	if err != nil {
+		return nil, err
 	}
-	if a.RemoteCard, err = resolveRemoteCard(ctx, v.remoteProtocol, a.AGUIEndpoint, a.AGUIAuthHeader, a.AGUIAuthSecret, addedByAdmin); err != nil {
+	if a.RemoteCard, err = resolveRemoteCard(ctx, v.remoteProtocol, a.AGUIEndpoint, a.AGUIAuthHeader, a.AGUIAuthSecret, addedByAdmin, readErr); err != nil {
 		return nil, err
 	}
 	id, err := model.CreateAgent(ctx, a)
@@ -474,11 +485,11 @@ func UpdateAgent(ctx context.Context, id uuid.UUID, in AgentInput, actor Actor) 
 	existing.AGUIAuthHeader = v.aguiAuthHeader
 	existing.RemoteProtocol = v.remoteProtocol
 	// What its remote may reach follows whoever added it, not whoever edits it.
-	addedByAdmin := creatorIsAdmin(ctx, &existing.CreatedBy)
-	if msg := remoteReachRefusal(existing.AGUIEndpoint, addedByAdmin); msg != "" {
-		return nil, fmt.Errorf("%s", msg)
+	addedByAdmin, readErr, err := remoteReach(ctx, existing.CreatedBy, existing.AGUIEndpoint)
+	if err != nil {
+		return nil, err
 	}
-	if existing.RemoteCard, err = resolveRemoteCard(ctx, v.remoteProtocol, existing.AGUIEndpoint, existing.AGUIAuthHeader, existing.AGUIAuthSecret, addedByAdmin); err != nil {
+	if existing.RemoteCard, err = resolveRemoteCard(ctx, v.remoteProtocol, existing.AGUIEndpoint, existing.AGUIAuthHeader, existing.AGUIAuthSecret, addedByAdmin, readErr); err != nil {
 		return nil, err
 	}
 	if err := model.UpdateAgent(ctx, existing); err != nil {

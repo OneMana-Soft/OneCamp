@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/akashc777/OneCamp/helpers"
 	redisInit "github.com/akashc777/OneCamp/initializers/redis"
@@ -147,25 +148,83 @@ func IncrMany(ctx context.Context, counters []CounterIncr, scores []ScoreIncr) {
 	}
 }
 
-// StringSet is one SetString: the key its spec and args build, and its value.
+// StringSet is one SetString: the key its spec and args build, its value, and
+// how long it lasts (zero: its spec's TTL).
 type StringSet struct {
 	Key   CounterKey
 	Value string
+	TTL   time.Duration
 }
 
 // SetStringMany is SetString for several keys in one pipeline, each with its
-// spec's TTL.
+// spec's TTL or its own.
 func SetStringMany(ctx context.Context, sets []StringSet) error {
-	if !IsAvailable() || len(sets) == 0 {
+	return WriteStringsMany(ctx, sets, nil)
+}
+
+// WriteStringsMany is SetStringMany, and deletes each of drop, all in one
+// pipeline.
+func WriteStringsMany(ctx context.Context, sets []StringSet, drop []CounterKey) error {
+	if !IsAvailable() || len(sets)+len(drop) == 0 {
 		return nil
 	}
 	pipe := redisInit.RedisClient.Pipeline()
 	for _, s := range sets {
-		pipe.Set(ctx, s.Key.Spec.Build(s.Key.Args...), s.Value, s.Key.Spec.TTL)
+		ttl := s.TTL
+		if ttl == 0 {
+			ttl = s.Key.Spec.TTL
+		}
+		pipe.Set(ctx, s.Key.Spec.Build(s.Key.Args...), s.Value, ttl)
+	}
+	for _, k := range drop {
+		pipe.Del(ctx, k.Spec.Build(k.Args...))
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
-		helpers.LogErrorWithContext(ctx, "redis store: SetStringMany failed err=%+v", err)
+		helpers.LogErrorWithContext(ctx, "redis store: %d sets and %d deletes failed err=%+v", len(sets), len(drop), err)
 		return err
 	}
 	return nil
+}
+
+// SetStringIfAbsentMany is SetStringIfAbsent for several keys in one
+// pipeline: each key is given value, with ttl, where it holds nothing (SET
+// NX), and read back, so set[i] says this call stored keys[i], and was[i] is
+// what it holds when it didn't ("" when it lapsed in between). Without Redis
+// every key is set, so a caller that guards a duplicate fails open; when the
+// pipeline fails (a dial error leaves its commands without one of their
+// own), or a key's SET NX does, that key is set too, and the error says so.
+func SetStringIfAbsentMany(ctx context.Context, keys []CounterKey, value string, ttl time.Duration) (set []bool, was []string, err error) {
+	set, was = make([]bool, len(keys)), make([]string, len(keys))
+	if !IsAvailable() || len(keys) == 0 {
+		for i := range set {
+			set[i] = true
+		}
+		return set, was, nil
+	}
+	pipe := redisInit.RedisClient.Pipeline()
+	nx := make([]*redis.BoolCmd, len(keys))
+	get := make([]*redis.StringCmd, len(keys))
+	for i, k := range keys {
+		key := k.Spec.Build(k.Args...)
+		nx[i] = pipe.SetNX(ctx, key, value, ttl)
+		get[i] = pipe.Get(ctx, key)
+	}
+	if _, err = pipe.Exec(ctx); errors.Is(err, redis.Nil) {
+		err = nil // a key that lapsed between its SET NX and its GET
+	}
+	failed := err
+	for i := range keys {
+		if e := nx[i].Err(); e != nil || failed != nil {
+			set[i] = true
+			if err == nil {
+				err = e
+			}
+			continue
+		}
+		set[i], was[i] = nx[i].Val(), get[i].Val()
+	}
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "redis store: SetStringIfAbsentMany of %d keys failed err=%+v", len(keys), err)
+	}
+	return set, was, err
 }

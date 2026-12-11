@@ -79,7 +79,7 @@ func ChangeResourceGuestLink(w http.ResponseWriter, r *http.Request) {
 	details := map[string]interface{}{"resource_type": saved.ResourceType, "resource_id": saved.ResourceID, "grant_id": id.String(),
 		"capability": saved.Capability, "password": saved.PasswordHash != nil, "expires_at": saved.ExpiresAt}
 	auditBusiness.Record(r, "guest.link.change", auditBusiness.CategorySecurity, "Changed an external share link", details)
-	recordItemLinkRow(r, linkChanged, saved.ResourceType, saved.ResourceID, id)
+	recordItemLinkRow(r, linkChanged, saved.ResourceType, saved.ResourceID, id, saved.InviteeEmail)
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": linkView(saved, saved.CreatedBy == userInfo.UserPostgresInfo.Id)})
 }
 

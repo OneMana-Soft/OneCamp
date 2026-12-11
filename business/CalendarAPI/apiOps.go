@@ -50,9 +50,10 @@ import (
 // webhooks.go), for the reference.
 var Events = []string{"event.created", "event.updated", "event.cancelled", "event.deleted", "event.restored"}
 
-// noApps is why an app is refused an op that acts on no place: an app has no
-// calendar of its own.
-const noApps = "An app has no calendar: the calendar is a person's."
+// NoApps is why an app is refused an op that acts on no place, here, on
+// CalDAV (router.go) and by the assistant's calendar_find_time (business/AI):
+// an app has no calendar of its own.
+const NoApps = "An app has no calendar: the calendar is a person's."
 
 // The arguments an event is written with: /calendar/events' own (an
 // EventInput, and an EventPatch's sequence), so a body that works there works
@@ -75,10 +76,10 @@ func APIOps() []v1api.Op {
 	reads := v1api.Behaviour{ReadOnly: true, Idempotent: true}
 	return []v1api.Op{
 		{Name: "list_calendars", Summary: "The calendars you may see: your own, then each project's and those shared with you",
-			Method: http.MethodGet, Path: "/calendars", Scope: read, Behaviour: reads, Unplaced: "workspace", AppsRefused: noApps,
+			Method: http.MethodGet, Path: "/calendars", Scope: read, Behaviour: reads, Unplaced: "workspace", AppsRefused: NoApps,
 			Input: json.RawMessage(`{"type":"object","properties":{}}`), Serve: serveCalendars},
 		{Name: "list_events", Summary: "Events between two times: yours, or on one calendar you may see (busy-only calendars answer Busy blocks); room.join is where a member joins one's call",
-			Method: http.MethodGet, Path: "/events", Scope: read, Behaviour: reads, Unplaced: "workspace", AppsRefused: noApps,
+			Method: http.MethodGet, Path: "/events", Scope: read, Behaviour: reads, Unplaced: "workspace", AppsRefused: NoApps,
 			Input: json.RawMessage(`{"type":"object","properties":{"from":{"type":"string","maxLength":40,"description":"RFC 3339"},` +
 				`"to":{"type":"string","maxLength":40,"description":"RFC 3339, at most 400 days after from"},"calendar_id":{"type":"string","maxLength":64},` +
 				`"cursor":{"type":"string","maxLength":16},"limit":{"type":"integer","minimum":1,"maximum":200}},"required":["from","to"]}`),
@@ -87,7 +88,7 @@ func APIOps() []v1api.Op {
 			Method: http.MethodGet, Path: "/events/{id}", Scope: read, Behaviour: reads, Reach: eventReach,
 			Input: json.RawMessage(`{"type":"object","properties":{` + idField + `},"required":["id"]}`), Serve: serveEvent},
 		{Name: "find_time", Summary: "Times you and the people named are free, in each one's working hours, best first",
-			Method: http.MethodPost, Path: "/events/find-time", Scope: read, Behaviour: reads, Unplaced: "workspace", AppsRefused: noApps,
+			Method: http.MethodPost, Path: "/events/find-time", Scope: read, Behaviour: reads, Unplaced: "workspace", AppsRefused: NoApps,
 			Input: json.RawMessage(`{"type":"object","properties":{"participants":{"type":"array","maxItems":20,"items":{"type":"string","maxLength":64}},` +
 				`"duration_minutes":{"type":"integer","minimum":` + strconv.Itoa(availabilityBusiness.MinMeetingMinutes) +
 				`,"maximum":` + strconv.Itoa(availabilityBusiness.MaxMeetingMinutes) + `},"from":{"type":"string","maxLength":40,"description":"an RFC 3339 time, before to"},` +
@@ -95,7 +96,7 @@ func APIOps() []v1api.Op {
 				`"required":["duration_minutes","from","to"]}`),
 			Serve: serveFindTime},
 		{Name: "create_event", Summary: "Make an event on your calendar, or on a calendar you may edit",
-			Method: http.MethodPost, Path: "/events", Scope: write, Behaviour: v1api.Behaviour{}, Unplaced: "self", AppsRefused: noApps,
+			Method: http.MethodPost, Path: "/events", Scope: write, Behaviour: v1api.Behaviour{}, Unplaced: "self", AppsRefused: NoApps,
 			Input: json.RawMessage(`{"type":"object","properties":{` + eventFields + `},"required":["start","end"]}`), Serve: serveCreate},
 		{Name: "update_event", Summary: "Change an event you may change; send the sequence you read, so nobody's newer change is lost",
 			Method: http.MethodPatch, Path: "/events/{id}", Scope: write, Behaviour: v1api.Behaviour{Idempotent: true}, Reach: eventReach,
@@ -288,7 +289,7 @@ func apiError(ctx context.Context, err error) error {
 	case errors.Is(err, calendarBusiness.ErrRoomsTooMany):
 		return v1api.Errorf(http.StatusConflict, "rooms_too_many", "book a shorter stretch, or fewer repeats", "%s", err.Error())
 	case errors.Is(err, calendarBusiness.ErrNoRoom):
-		return v1api.Errorf(http.StatusNotFound, "not_found", "", "that room isn't available")
+		return v1api.Refuse(v1api.Unseen, "")
 	case errors.As(err, &stale):
 		return v1api.Errorf(http.StatusConflict, "conflict", "read it again and send its new sequence", "%s", stale.Error())
 	case errors.As(err, &readOnly):
@@ -296,10 +297,16 @@ func apiError(ctx context.Context, err error) error {
 	case errors.Is(err, calendarBusiness.ErrMoving), errors.Is(err, calendarBusiness.ErrStoreOff):
 		return v1api.Errorf(http.StatusServiceUnavailable, "unavailable", "try again later", "%s", err.Error())
 	case errors.Is(err, calendarBusiness.ErrEventNotFound):
-		return v1api.Errorf(http.StatusNotFound, "not_found", "", "event not found or you don't have access")
+		return v1api.Refuse(v1api.Unseen, "")
+	// The event's rules: only someone on the event reaches them.
 	case errors.Is(err, calendarBusiness.ErrOnlyCreatorChanges), errors.Is(err, calendarBusiness.ErrNotEventCreator),
 		errors.Is(err, calendarBusiness.ErrCreatorCannotLeave), errors.As(err, &refused):
-		return v1api.Errorf(http.StatusForbidden, "forbidden", "", "%s", err.Error())
+		return v1api.Refuse(v1api.Seen, err.Error())
+	// A calendar that takes no events from the member: one they can't see
+	// is one that isn't there.
+	case errors.As(err, &input) && calendarRefused(input):
+		_, sees := input.CalendarRefused()
+		return v1api.Refuse(v1api.SightOf(sees), input.Error())
 	case errors.As(err, &input), errors.Is(err, calendarBusiness.ErrUnavailable):
 		return v1api.Errorf(http.StatusBadRequest, "invalid_argument", "", "%s", err.Error())
 	case errors.As(err, &refusal):
@@ -307,4 +314,10 @@ func apiError(ctx context.Context, err error) error {
 	}
 	helpers.LogErrorWithContext(ctx, "business/CalendarAPI: %+v", err)
 	return v1api.Errorf(http.StatusServiceUnavailable, "unavailable", "try again in a moment", "the calendar couldn't answer")
+}
+
+// calendarRefused is whether e refuses a calendar that takes no events.
+func calendarRefused(e *calendarBusiness.EventInputError) bool {
+	refused, _ := e.CalendarRefused()
+	return refused
 }

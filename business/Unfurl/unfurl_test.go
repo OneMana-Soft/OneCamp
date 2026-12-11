@@ -196,6 +196,10 @@ func TestAPreviewThatFailsIsQuietAndRememberedBriefly(t *testing.T) {
 	f.errs["http://intranet.example/x"] = safefetch.ErrBlocked
 	f.errs["https://db.corp.example/"] = safefetch.ErrResolvesInside
 	f.errs["https://down.example/"] = errors.New("connection refused")
+	// A public host on another port, and one more redirect than is followed
+	// (as http.Client wraps it): neither is "inside the network".
+	f.errs["http://example.com:8080/x"] = safefetch.ErrPort
+	f.errs["https://hops.example/"] = &url.Error{Op: "Get", URL: "https://hops.example/4", Err: safefetch.ErrRedirects}
 	f.pages["https://example.com/file.pdf"] = &safefetch.Response{URL: mustURL("https://example.com/file.pdf"), Status: 200, ContentType: "application/pdf"}
 	f.pages["https://docs.google.com/document/d/1/edit"] = htmlPage("https://accounts.google.com/signin", "<title>Sign in</title>")
 	want := map[string]string{
@@ -204,6 +208,8 @@ func TestAPreviewThatFailsIsQuietAndRememberedBriefly(t *testing.T) {
 		// one it can't reach: no oracle for which internal names exist.
 		"https://db.corp.example/":                  ReasonUnreachable,
 		"https://down.example/":                     ReasonUnreachable,
+		"http://example.com:8080/x":                 ReasonPort,
+		"https://hops.example/":                     ReasonRedirects,
 		"https://example.com/file.pdf":              ReasonNotHTML,
 		"https://example.com/missing":               ReasonBadStatus,
 		"https://docs.google.com/document/d/1/edit": ReasonSignIn,
@@ -268,6 +274,15 @@ func TestStoreRemoteKeepsAPictureForAnEditorOnly(t *testing.T) {
 	}
 	if _, err := StoreRemote(context.Background(), accessBusiness.Subject{}, doc, "https://example.com/huge.png", KindImage, nil); !errors.As(err, &ns) || ns.Reason != ReasonTooLarge {
 		t.Errorf("a picture over the cap: %v; want too_large", err)
+	}
+	// A picture on a public host's port 8080, or behind a fourth redirect: its
+	// own reason, never the inside-the-network one.
+	f.errs["http://example.com:8080/a.png"] = safefetch.ErrPort
+	f.errs["https://example.com/hops.png"] = &url.Error{Op: "Get", URL: "https://example.com/hop4.png", Err: safefetch.ErrRedirects}
+	for raw, reason := range map[string]string{"http://example.com:8080/a.png": ReasonPort, "https://example.com/hops.png": ReasonRedirects} {
+		if _, err := StoreRemote(context.Background(), accessBusiness.Subject{}, doc, raw, KindImage, nil); !errors.As(err, &ns) || ns.Reason != reason {
+			t.Errorf("%s: %v; want %s", raw, err, reason)
+		}
 	}
 	if _, err := StoreRemote(context.Background(), accessBusiness.Subject{}, doc, "https://example.com/a.png", "script", nil); !errors.Is(err, ErrBadKind) {
 		t.Errorf("a bad kind: %v", err)

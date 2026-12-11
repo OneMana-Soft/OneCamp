@@ -37,7 +37,8 @@ func ListMemory(w http.ResponseWriter, r *http.Request) {
 	// Optional channel scoping (permission-intersected in the business layer).
 	scopeChannel := strings.TrimSpace(r.URL.Query().Get("channel"))
 
-	resp, err := business.ListWorkspaceMemory(ctx, &userInfo, kinds, statuses, 100, scopeChannel)
+	// tz: a commitment is overdue from the day after its due day where its owner, the reader, is.
+	resp, err := business.ListWorkspaceMemory(business.WithReaderZone(ctx, r.URL.Query().Get("tz")), &userInfo, kinds, statuses, 100, scopeChannel)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "controllers/ListMemory failed: %+v", err)
 		helpers.WriteJSON(w, http.StatusInternalServerError, helpers.Envolope{
@@ -556,14 +557,15 @@ func UnifiedSearchAnswer(w http.ResponseWriter, r *http.Request) {
 }
 
 // ExtractTasks handles POST /ai/extract-tasks — extract candidate action items
-// from a conversation (channel/dm/group) or pasted text. Read-only; the source
-// transcript is permission-scoped in the business layer.
+// from a conversation (channel/dm/group), a call, a doc, a board's notes (its
+// editors only) or pasted text. Read-only; the source is permission-scoped in
+// the business layer.
 func ExtractTasks(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	userInfo := ctx.Value(helpers.UserInfoContextKey).(userModels.UserInfo)
 
 	var req struct {
-		SourceType string `json:"source_type"` // channel | dm | group | text
+		SourceType string `json:"source_type"` // channel | dm | group | meeting | doc | board | text
 		SourceID   string `json:"source_id"`
 		Text       string `json:"text"`
 	}
@@ -571,7 +573,8 @@ func ExtractTasks(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "invalid request body"})
 		return
 	}
-	resp, err := business.ExtractActionItems(ctx, &userInfo, req.SourceType, req.SourceID, req.Text)
+	// A due day the text states is kept as its midnight where the reader is.
+	resp, err := business.ExtractActionItems(business.WithReaderZone(ctx, r.URL.Query().Get("tz")), &userInfo, req.SourceType, req.SourceID, req.Text)
 	if err != nil {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": ai.ClientWords(r.Context(), err)})
 		return

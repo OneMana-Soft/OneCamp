@@ -483,6 +483,9 @@ func parse(src string, field func(ref string) (string, error), linked func(link,
 	if t := p.peek(); t.kind != tEOF {
 		return nil, nil, syntaxErr(t.pos, "%q doesn't belong here", clip(t.text))
 	}
+	if err := noLooseColumns(n); err != nil {
+		return nil, nil, err
+	}
 	return n, p.refs, nil
 }
 
@@ -637,6 +640,9 @@ func (p *parser) ident(t token) (node, error) {
 		}
 		return nil, syntaxErr(t.pos, "%s isn't a function; a field's name goes in braces, like {%s}", clip(t.text), clip(t.text))
 	}
+	if name == allName {
+		return p.all(t)
+	}
 	fn, ok := functions[name]
 	if !ok {
 		return nil, syntaxErr(t.pos, "There's no function called %s", clip(t.text))
@@ -662,6 +668,9 @@ func (p *parser) ident(t token) (node, error) {
 	}
 	if c := p.next(); c.kind != tRParen {
 		return nil, syntaxErr(c.pos, "%s( has no closing )", name)
+	}
+	if n, done, err := p.total(name, t, args); done {
+		return n, err
 	}
 	if len(args) < fn.min || (fn.max >= 0 && len(args) > fn.max) {
 		return nil, syntaxErr(t.pos, "%s takes %s", name, fn.arity())

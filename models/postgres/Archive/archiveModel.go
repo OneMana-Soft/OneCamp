@@ -6,8 +6,10 @@ package models
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"time"
 
+	archiveDomain "github.com/akashc777/OneCamp/domain/Archive"
 	"github.com/akashc777/OneCamp/models/pgexec"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -93,6 +95,25 @@ func RecordPurge(ctx context.Context, entityType string, removed, bytes int64) e
 	return err
 }
 
+// RunLockKey is the session advisory lock one archive run of entityType holds
+// from its start to its end, on any server: the namespaced name hashed with
+// FNV-64a, the form the import re-check's lock takes (business/Import
+// recheckLock), outside the 32-bit range of the hashtext() keys of the
+// transaction locks.
+func RunLockKey(entityType string) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("onecamp.archive-run:" + entityType))
+	return int64(h.Sum64())
+}
+
+// ClaimRun takes entityType's run lock if no other session holds it: held
+// false (and nothing to release) when a run of that kind is under way on
+// any server. release gives it back, also once ctx has ended
+// (pgexec.TryAdvisoryLock); the run calls it on every way it ends.
+func ClaimRun(ctx context.Context, entityType string) (release func() error, held bool, err error) {
+	return pgexec.TryAdvisoryLock(ctx, RunLockKey(entityType))
+}
+
 // RunningJobExists is whether an archive of this entity type is running.
 func RunningJobExists(ctx context.Context, entityType string) (bool, error) {
 	return pgexec.Scalar[bool](ctx, `SELECT EXISTS(SELECT 1 FROM archive_jobs WHERE entity_type = $1 AND status = 'running')`, entityType)
@@ -134,15 +155,25 @@ func JobItems(ctx context.Context, jobId uuid.UUID) ([]string, error) {
 		func(r pgexec.Row) (id string, err error) { err = r.Scan(&id); return }, jobId)
 }
 
+// UndoRun is what undoing a run needs to know of it.
+type UndoRun struct {
+	EntityType, Status string
+	Metadata           *string
+	// StartedAt and CompletedAt are the run's own window: an item it archived
+	// carries a deletion time from its start to its end, both included, until
+	// someone restores it; deleted again since, it carries a later one. Every
+	// run writes both (RunArchiveJob, then finalizeJob), so one that may be
+	// undone, completed or partly undone, has them.
+	StartedAt, CompletedAt *time.Time
+}
+
 // UndoJob is what undoing a run needs to know of it; found false for none.
-func UndoJob(ctx context.Context, jobId uuid.UUID) (entityType, status string, metadata *string, found bool, err error) {
-	type row struct {
-		t, s string
-		m    *string
-	}
-	r, found, err := pgexec.QueryOne(ctx, `SELECT entity_type, status, metadata FROM archive_jobs WHERE id = $1`,
-		func(rw pgexec.Row) (x row, err error) { err = rw.Scan(&x.t, &x.s, &x.m); return }, jobId)
-	return r.t, r.s, r.m, found, err
+func UndoJob(ctx context.Context, jobId uuid.UUID) (run UndoRun, found bool, err error) {
+	return pgexec.QueryOne(ctx, `SELECT entity_type, status, metadata, started_at, completed_at FROM archive_jobs WHERE id = $1`,
+		func(rw pgexec.Row) (x UndoRun, err error) {
+			err = rw.Scan(&x.EntityType, &x.Status, &x.Metadata, &x.StartedAt, &x.CompletedAt)
+			return
+		}, jobId)
 }
 
 // UndoDeadline bounds an undo once it has begun (business/Archive
@@ -255,6 +286,20 @@ func Restore(ctx context.Context, table string, ids []string) ([]string, error) 
 		return nil, fmt.Errorf("restore: no such table %q", table)
 	}
 	return pgexec.Query(ctx, fmt.Sprintf(`UPDATE %s SET %s WHERE id = ANY($1::uuid[]) AND deleted_at IS NOT NULL RETURNING id::text`, table, set), pgexec.Text, pq.Array(ids))
+}
+
+// RestoreDeletedBetween brings back those of these rows of a table whose
+// deletion time falls from since to until, both included: what an archive
+// run of that window holds deleted still (business/Archive UndoArchiveJob).
+// left is how many of the others are deleted, at another time: restored and
+// deleted again since, by a later run or by hand, they stay deleted. One
+// statement (archiveDomain.RestoreDeletedBetween).
+func RestoreDeletedBetween(ctx context.Context, table string, ids []string, since, until time.Time) (left int64, err error) {
+	set, ok := restoreSet[table]
+	if !ok {
+		return 0, fmt.Errorf("restore: no such table %q", table)
+	}
+	return pgexec.Scalar[int64](ctx, archiveDomain.RestoreDeletedBetween(table, set), pq.Array(ids), since, until)
 }
 
 // Live is which of these rows of a table are live (not soft-deleted): what a

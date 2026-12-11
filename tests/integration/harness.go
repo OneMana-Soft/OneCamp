@@ -122,12 +122,14 @@ func setupEnv(t *testing.T, newDB func(*pgServer) (string, error)) *Env {
 	}
 	env := &Env{t: t, server: srv, database: name, DSN: srv.dsn(name)}
 	t.Cleanup(env.Close)
+	logOwnWork(t)
 
 	db, err := sql.Open("postgres", env.DSN)
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
 	env.PG = db
+	openEnvs.Store(env, struct{}{})
 
 	// Connection pool is small for tests so we don't blow past the
 	// default postgres max_connections of 100 if tests run in parallel.
@@ -149,6 +151,7 @@ func setupEnv(t *testing.T, newDB func(*pgServer) (string, error)) *Env {
 // see one is decided from its rows, models/taskread). A test of task reads
 // that sets up only the graph reads a pool that reaches nothing, and every
 // statement fails saying the test never called this (noPostgres, below).
+// Its statements get a minute (StatementsGetAMinute).
 func ConnectServerPostgres(t *testing.T) *Env {
 	t.Helper()
 	env := SetupEnv(t)
@@ -156,7 +159,22 @@ func ConnectServerPostgres(t *testing.T) *Env {
 		t.Fatalf("connect the server's pool: %v", err)
 	}
 	markConnected(t)
+	StatementsGetAMinute(t)
 	return env
+}
+
+// StatementsGetAMinute gives each statement of the server's pool a minute
+// until the test ends, where production gives it 3 s (ConnectPostgres's
+// dbTimeout). A test checks what the code does and how many statements it
+// runs, never how fast a shared machine runs them: on a loaded run a Row
+// Query window (batches 12-14) and a thread reply (V-1322, load ~20) ran past
+// the 3 s in runs that pass alone. A test that reconnects the pool afterwards
+// is back at 3 s and calls this again.
+func StatementsGetAMinute(t *testing.T) {
+	t.Helper()
+	saved := postgresInit.DBConn.DBTimeout
+	postgresInit.DBConn.DBTimeout = time.Minute
+	t.Cleanup(func() { postgresInit.DBConn.DBTimeout = saved })
 }
 
 // Close drops the test's database and closes the DB pool. Sessions still
@@ -167,6 +185,7 @@ func (e *Env) Close() {
 	if e == nil {
 		return
 	}
+	openEnvs.Delete(e)
 	e.closed.Do(func() {
 		if e.PG != nil {
 			_ = e.PG.Close()
@@ -178,6 +197,18 @@ func (e *Env) Close() {
 			releaseServerPostgres()
 		}
 	})
+}
+
+// LevelRow reads a person's notification level row in a channel straight from
+// Postgres: how many rows there are, and the level and updated_at of the one
+// there is ("" and the epoch when there is none).
+func (e *Env) LevelRow(t *testing.T, userID, channelID string) (rows int, level string, updated time.Time) {
+	t.Helper()
+	if err := e.PG.QueryRow(`SELECT count(*), COALESCE(max(notification_type::text), ''), COALESCE(max(updated_at), 'epoch')
+		FROM users_channel_notification WHERE user_id = $1 AND channel_id = $2`, userID, channelID).Scan(&rows, &level, &updated); err != nil {
+		t.Fatalf("reading a level row: %v", err)
+	}
+	return
 }
 
 // errNeverConnected is what every statement on the server's pool answers
@@ -305,6 +336,7 @@ var migratesItself = map[string]bool{
 	"TestCalendarEventFilesMigrationUpDownUp":                   true,
 	"TestCalendarEventTaskLinksMigrationUpDownUp":               true,
 	"TestCalendarEventRecapsMigrationUpDownUp":                  true,
+	"TestCalendarSyncConflictsMigrationUpDownUp":                true,
 	"TestJ04CMigration593UpDownUp":                              true,
 	"TestChangeSetOperationsMigrationDownUp":                    true,
 	"TestContentIOJobsWaitReadyForAChoice":                      true,
@@ -313,10 +345,12 @@ var migratesItself = map[string]bool{
 	"TestBookingPages":                                          true,
 	"TestBookingQuestionsAndTeamHostsMigrationUpDownUp":         true,
 	"TestCalendarAttendanceMigrationUpDownUp":                   true,
+	"TestCalendarSetByMigrationUpDownUp":                        true,
 	"TestCalendarContainersMigrationUpDownUp":                   true,
 	"TestCalendarFeedsMigrationUpDownUp":                        true,
 	"TestCalendarFeedTargetsMigrationUpDownUp":                  true,
 	"TestCalendarImportMigrationUpDownUp":                       true,
+	"TestCalendarTimesSetAtMigrationUpDownUp":                   true,
 	"TestCallStateMigrationUpDownUp":                            true,
 	"TestCallAdmissionsMigrationUpDownUp":                       true,
 	"TestCallDeclinesMigrationUpDownUp":                         true,
@@ -361,6 +395,9 @@ var migratesItself = map[string]bool{
 	"TestTasksGoogleCalendarIdIndexMigrationUpDownUp":           true,
 	"TestBoptSmallIndexCleanupMigrationUpDownUp":                true,
 
+	// V-1359: drops 463's index and runs 463's SQL again, half way and whole.
+	"TestAnIndexBuildThatStoppedHalfWayStopsTheMigrate": true,
+
 	// The grants migration's up file again, as an upgrade applies it to an
 	// install from before the first-admin setup mark (admin_setup_once_test.go).
 	"TestFirstAdminSetupStaysOpenForAnInstallWithOnlyItsBots":            true,
@@ -380,9 +417,11 @@ var migratesItself = map[string]bool{
 	"TestSoftDeleteMigrationUpDownUp":             true,
 	"TestTableMigrationFieldSettings":             true,
 	"TestTaskViewsSoftDeleteMigrationUpDownUp":    true,
+	"TestTaskViewsSharedMigrationUpDownUp":        true,
 	"TestIntegrationsSoftDeleteMigrationUpDownUp": true,
 	"TestCalendarsSoftDeleteMigrationUpDownUp":    true,
 	"TestTableMigrationRowLedger":                 true,
+	"TestTableEditRulesMigrationUpDownUp":         true,
 	"TestTableRowComments":                        true,
 	"TestTableRowPages":                           true,
 	"TestThreadsMigrationUpDownUp":                true,
@@ -397,6 +436,9 @@ var migratesItself = map[string]bool{
 	// Migration 584 (V-698) takes money values off the kept change log; its "kept log" step applies it itself.
 	"TestV698MoneyFieldsAreForProjectAdminsOnly": true,
 
+	// Migration 609 (V-1283) lets an agent's regression nudge be stored; its test steps 609 down and up again.
+	"TestNudgeKindsMigrationUpDownUp": true,
+
 	// Migration 597 (V-986) keeps a review per pull request; its test runs its own SQL down, up and up again.
 	"TestMigration597ReviewsPerPullRequestGoDownAndUpAgain": true,
 
@@ -407,12 +449,19 @@ var migratesItself = map[string]bool{
 
 	// Migration 592 (A4 H4, a push waits while you're in OneCamp) runs its own SQL down, up and up again.
 	"TestNotificationDeliveriesWaitingMigrationUpDownUp": true,
+	"TestLiveNamesMigrationUpDownUp":                     true,
 
 	// Migration 599 (A4 H5, a dismissal in Priority) runs its own SQL down, up and up again.
 	"TestInboxMarksMigrationUpDownUp": true,
 
+	// Migration 616 (the Row Ledger's (table_id, at) index) runs its own SQL down, up and up again over the index.
+	"TestTheRowLedgerReadsATablesChangesByTimeThroughATableAndTimeIndex": true,
+
 	// Migration 620 (the item a copy's label came with) goes down and up again.
 	"TestItemLabelsFromMigrationUpDownUp": true,
+
+	// Migration 627 (a folded Inbox row's snooze group) goes down, runs P1's statements, and up again.
+	"TestSavedItemsGroupMigrationUpDownUp": true,
 }
 
 var thePostgres shared[pgServer]

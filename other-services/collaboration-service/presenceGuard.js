@@ -25,14 +25,20 @@
 //   - a guest who may only look (a share link's, a call's while guests can't
 //     draw): only that, under an id of their tab's own, since one link's
 //     guests all hold the link's token and are each their own person;
-//   - a call's guest who draws: their pointer and button too, nothing else
-//     (no presenter for anyone to follow);
+//   - a guest who draws (a call's, or an edit link's): their pointer and
+//     button too, and a short cursor chat and what they have selected
+//     (miro-20, liveFieldsOf), nothing else (no presenter for anyone to
+//     follow, no AI cursor);
 //   - a member, reader or editor: what they publish, under their own name and
 //     id; the colour their id gives them, and no hue of their choosing (tabs
 //     work it out from the name and id);
 //   - but only an editor presents, holds everyone on their view, brings
 //     everyone to it or lowers someone's hand: a member who may only read
-//     publishes no presenting (a hold rides in it), no bring and no lower.
+//     publishes no presenting (a hold rides in it), no bring and no lower;
+//   - a cursor chat, a selection and the board AI's cursor (miro-20) go in
+//     their shape and caps (liveFieldsOf), whoever sends them; the AI's
+//     cursor only from an editor (the AI's writes need edit), and at most
+//     CHAT_BURST chats a person in CHAT_WINDOW_MS (pacedChat).
 // Each member's user carries edit, set here from their sign-in (the API's
 // canEdit, from the board's member list, and the connection's read-only),
 // never from what their tab says: a tab honours another's presenting, hold,
@@ -163,6 +169,47 @@ export function signalsOf(state) {
     return out
 }
 
+// A board's presence beyond a cursor (miro-20), as tabs read it (the web's
+// lib/board/presenceFields): a cursor chat, { id, text }, its words plain,
+// without control characters and at most CHAT_MAX characters; a selection,
+// the ids of at most SELECTED_MAX elements; and the AI's cursor, { id, spots },
+// at most AI_SPOTS places on the board. Never stored: they live in a tab's
+// presence as its pointer does.
+export const CHAT_MAX = 80
+export const CHAT_BURST = 5
+export const CHAT_WINDOW_MS = 20_000
+export const SELECTED_MAX = 100
+export const AI_SPOTS = 8
+
+// chatText is a chat's words as tabs draw them: control characters out, runs
+// of space as one, trimmed, at most CHAT_MAX characters.
+export function chatText(raw) {
+    // eslint-disable-next-line no-control-regex
+    return [...String(raw).replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()].slice(0, CHAT_MAX).join('').trim()
+}
+
+// liveFieldsOf is a state's chat, selection and (with `ai`) AI cursor, each
+// in its shape, for the fields the state names; one out of shape is null, so
+// it says nothing.
+export function liveFieldsOf(state, { ai }) {
+    const out = {}
+    if ('chat' in state) {
+        const c = state.chat
+        const text = isObject(c) && isSignalId(c.id) && typeof c.text === 'string' ? chatText(c.text) : ''
+        out.chat = text ? { id: c.id, text } : null
+    }
+    if ('selected' in state) {
+        const ids = Array.isArray(state.selected) ? state.selected.filter(isSignalId).slice(0, SELECTED_MAX) : []
+        out.selected = ids.length ? ids : null
+    }
+    if (ai && 'ai' in state) {
+        const a = state.ai
+        const spots = isObject(a) && isSignalId(a.id) && Array.isArray(a.spots) ? a.spots.filter((p) => isObject(p) && isNumber(p.x) && isNumber(p.y)).slice(0, AI_SPOTS) : []
+        out.ai = spots.length ? { id: a.id, spots: spots.map(({ x, y }) => ({ x, y })) } : null
+    }
+    return out
+}
+
 // presenceAllowed is the state a person may publish, from the one their tab
 // sent (`clientId` is the tab's). null (a tab leaving) stays null.
 export function presenceAllowed(state, who, clientId) {
@@ -179,10 +226,12 @@ export function presenceAllowed(state, who, clientId) {
             const p = state.pointer
             if (isObject(p) && isNumber(p.x) && isNumber(p.y)) out.pointer = { x: p.x, y: p.y, ...(p.tool === 'pointer' || p.tool === 'laser' ? { tool: p.tool } : {}) }
             if (state.button === 'down' || state.button === 'up') out.button = state.button
+            Object.assign(out, liveFieldsOf(state, { ai: false }))
         }
         return { ...out, ...signalsOf(state) }
     }
-    const out = { ...state }
+    const out = { ...state, ...liveFieldsOf(state, { ai: !who.readOnly }) }
+    if (who.readOnly) delete out.ai
     if (named) {
         out.user = { id: who.id, name: who.name, color: colourOf(who.id), edit: !who.readOnly }
         if (typeof state.user.profileKey === 'string') out.user.profileKey = state.user.profileKey
@@ -292,6 +341,42 @@ function claim(document, connection, context, clientId, clock, removal) {
     return true
 }
 
+// Each doc's chats by person (document -> person -> the times of those let
+// through), and each client's last chat (document -> client -> { id, ok }),
+// so a tab that sends its state again with the same chat, as every pointer
+// move does, is answered as its first sending was.
+const chatTimes = new WeakMap()
+const chatsHeard = new WeakMap()
+const mapOf = (weak, document) => {
+    let m = weak.get(document)
+    if (!m) weak.set(document, (m = new Map()))
+    return m
+}
+
+// pacedChat lets a person's new chat through only while they have sent fewer
+// than CHAT_BURST in the last CHAT_WINDOW_MS on this doc (`person`: who the
+// sign-in names, or the client when it names no one); one over is null in the
+// state passed on, and stays so. A client leaving (null) is forgotten.
+export function pacedChat(document, person, clientId, state, now = Date.now()) {
+    const heard = mapOf(chatsHeard, document)
+    if (state === null) {
+        heard.delete(clientId)
+        return state
+    }
+    const chat = state?.chat
+    if (!isObject(chat)) return state
+    let last = heard.get(clientId)
+    if (last?.id !== chat.id) {
+        const people = mapOf(chatTimes, document)
+        const times = (people.get(person) ?? []).filter((t) => now - t < CHAT_WINDOW_MS)
+        last = { id: chat.id, ok: times.length < CHAT_BURST }
+        if (last.ok) times.push(now)
+        people.set(person, times)
+        heard.set(clientId, last)
+    }
+    return last.ok ? state : { ...state, chat: null }
+}
+
 // guardIncoming checks one incoming message (beforeHandleMessage's payload):
 // it applies an awareness update as allowed and leaves Hocuspocus nothing of
 // it, and turns a broadcast into a stateless message to this server. It
@@ -327,7 +412,7 @@ export function guardIncoming({ update, connection, document, context }) {
             same = false
             continue
         }
-        const state = presenceAllowed(e.state, who, e.clientId)
+        const state = pacedChat(document, context?.person || `client:${e.clientId}`, e.clientId, presenceAllowed(e.state, who, e.clientId))
         if (JSON.stringify(state) !== JSON.stringify(e.state)) same = false
         allowed.push({ clientId: e.clientId, clock: e.clock, state })
     }

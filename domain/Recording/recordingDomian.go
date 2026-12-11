@@ -48,6 +48,12 @@ var (
 						dm_is_member: count(dm_participants @filter(uid($userUid)))`}
 )
 
+// recordingStarter is who started a recording, which a direct conversation's
+// rule reads (controllers/Recording inChat, UXA4-1: there only its starter or a
+// workspace admin changes it): its delete, its restore and a transcript
+// correction read it beside the asker's standing. A single uid edge.
+const recordingStarter = `recording_started_by { uid }`
+
 // recordingInfoQuery reads a recording by its egress id in one state, state
 // being dgraphquery.Live (to delete it) or Deleted (to bring it back) on
 // recording_deleted_at: ended, and filed under home, with the asker's standing
@@ -61,6 +67,7 @@ func recordingInfoQuery(home recordingHome, state string) string {
 				recordingInfo(func: eq(recording_egress_id, $id)) @filter(` + dgraphquery.Deleted("recording_ended_at") + ` AND ` + state + ` AND has(` + home.edge + `)) {
 					recording_egress_id
 					recording_obj_key
+					` + recordingStarter + `
 					` + home.edge + ` {
 						` + home.standing + `
 					}
@@ -110,10 +117,30 @@ func GetDeletedDmRecordingInfo(ctx context.Context, egressId string, userDgraphU
 // ended, its length, size and status. Nothing is written for an egress id no
 // recording here has (its webhook was for another server's call).
 func EndRecording(ctx context.Context, egressID string, fields map[string]interface{}) error {
-	query := `query Recording($id: string) {
-		recording as var(func: eq(recording_egress_id, $id)) @filter(` + egressRecording + `)
-	}`
-	return dgraphModels.SetFoundRecordingsFields(ctx, query, map[string]string{"$id": egressID}, "recording", fields)
+	return endRecordings(ctx, []string{egressID}, egressRecording, fields)
+}
+
+// EndRunningRecordings writes, in one upsert, the end of each recording these
+// egress ids name that is still running: one whose end is stamped already
+// keeps it, and nothing is written for an egress id no recording here has.
+func EndRunningRecordings(ctx context.Context, egressIDs []string, fields map[string]interface{}) error {
+	return endRecordings(ctx, egressIDs, runningRecording, fields)
+}
+
+// endRecordings writes fields onto the recordings these egress ids name that
+// filter admits, in one upsert (dgraphModels.SetFoundRecordingsFields): one
+// text for a webhook's end of one recording and the sweep's of many. The ids
+// are query variables, never query text (egressIDVars). Nothing is written
+// when there are none.
+func endRecordings(ctx context.Context, egressIDs []string, filter string, fields map[string]interface{}) error {
+	if len(egressIDs) == 0 {
+		return nil
+	}
+	params, names, variables := egressIDVars(egressIDs)
+	query := fmt.Sprintf(`query Recordings(%s) {
+		recording as var(func: eq(recording_egress_id, [%s])) @filter(%s)
+	}`, params, names, filter)
+	return dgraphModels.SetFoundRecordingsFields(ctx, query, variables, "recording", fields)
 }
 
 // playFields is what the player needs to know about a recording: when it
@@ -358,54 +385,137 @@ var restorableRecording = `(has(recording_stared_at) OR eq(recording_transcript_
 	dgraphquery.Deleted("recording_ended_at") +
 	` AND (has(recording_channel) OR has(recording_dm) OR has(recording_event))`
 
-// RecordingKeysHere is which of keys (egress ids, or call session keys) name a
-// recording the archive keeps here (restorableRecording), deleted or live:
-// what an archive restore may name. In keys' order, each once.
-func RecordingKeysHere(ctx context.Context, keys []string) ([]string, error) {
-	if len(keys) == 0 {
-		return nil, nil
+// ArchiveReach is whose the archive's recordings are, as its list and its
+// restore read them for an asker (CODE-REVIEWER-888 N1): those of the
+// channels and conversations they are in now, by the graph's one membership
+// rule (dgraphModels.MemberRecordingsBlock, as the recordings list and the
+// transcript search's reach), and those of the calendar events in Events,
+// which the caller has found they may change. An asker reaches nothing else.
+type ArchiveReach struct {
+	// UserUID is the asker's graph uid; one that isn't a graph uid reaches
+	// no channel or conversation.
+	UserUID string
+	// Events are the uuids of the events whose calls' recordings they reach.
+	Events []string
+}
+
+// memberReach is the query block that sets ch_recs and dm_recs to the
+// recordings of filter in the channels and conversations of the asker with
+// this graph uid (dgraphModels.MemberRecordingsBlock, read as $userUid);
+// false for one that isn't a graph uid, who reaches none. Pure.
+func memberReach(userUID, filter string) (string, bool) {
+	if userUID == "" || !dgraphquery.AllUIDs([]string{userUID}) {
+		return "", false
 	}
-	query, variables := recordingKeysQuery(keys)
+	return dgraphModels.MemberRecordingsBlock("uid($userUid)", filter), true
+}
+
+// RecordingKeysHere is which of keys (egress ids, or call session keys) name a
+// recording the archive keeps here (restorableRecording), deleted or live,
+// that the asker (userUID, their graph uid) is in the channel or the
+// conversation of: by the graph's membership rule (MemberRecordingsBlock, as
+// the archive's list reads it) and by their standing read on the recording
+// (ReaderIsIn, as its own delete and restore read it), both. In keys' order,
+// each once. Of the rest, each one filed under a calendar event is in byEvent
+// with its event's uuid, for the caller to ask the calendar whether they may
+// change it.
+func RecordingKeysHere(ctx context.Context, userUID string, keys []string) (reached []string, byEvent map[string]string, err error) {
+	if len(keys) == 0 {
+		return nil, nil, nil
+	}
+	query, variables := recordingKeysQuery(userUID, keys)
 	recs, err := dgraphModels.GetDgraphRecordingsList(ctx, query, variables)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "domain/RecordingKeysHere failed: %v", err)
-		return nil, err
+		return nil, nil, err
 	}
 	found := make(map[string]bool, len(recs))
+	byEvent = map[string]string{}
 	for _, r := range recs {
-		found[r.EgressId] = true
+		if r.ReaderIsIn("") {
+			found[r.EgressId] = true
+		}
 	}
-	here := make([]string, 0, len(found))
+	for _, r := range recs {
+		if !found[r.EgressId] && r.Event != "" {
+			byEvent[r.EgressId] = r.Event
+		}
+	}
 	for _, key := range keys {
 		if found[key] {
-			here = append(here, key)
+			reached = append(reached, key)
 			delete(found, key)
 		}
 	}
-	return here, nil
+	return reached, byEvent, nil
 }
 
 // recordingKeysQuery is RecordingKeysHere's read, in one query (a restore
-// names at most the archive controller's cap), and its variables: the keys
-// are query variables, never query text. Pure.
-func recordingKeysQuery(keys []string) (string, map[string]string) {
+// names at most the archive controller's cap), and its variables: the keys'
+// recordings the asker reaches by membership (memberReach) with their
+// standing in its channel or conversation, and those filed under an event,
+// with it. The keys and the asker are query variables, never query text. Pure.
+func recordingKeysQuery(userUID string, keys []string) (string, map[string]string) {
 	params, names, variables := egressIDVars(keys)
+	reach, homes := `has(recording_event)`, ""
+	member, ok := memberReach(userUID, `eq(recording_egress_id, [`+names+`]) AND `+restorableRecording)
+	if ok {
+		params += ", $userUid: string"
+		variables["$userUid"] = userUID
+		reach = `uid(ch_recs, dm_recs) OR has(recording_event)`
+		homes = channelHome.edge + ` {
+						` + channelHome.standing + `
+					}
+					` + dmHome.edge + ` {
+						` + dmHome.standing + `
+					}`
+	}
 	return fmt.Sprintf(`query Recordings(%s) {
-			recordingInfo(func: eq(recording_egress_id, [%s])) @filter(%s) {
+			%s
+			recordingInfo(func: eq(recording_egress_id, [%s])) @filter(%s AND (%s)) {
 				recording_egress_id
+				recording_event
+				%s
 			}
-		}`, params, names, restorableRecording), variables
+		}`, params, member, names, restorableRecording, reach, homes), variables
 }
 
-// CountRecentlyArchivedRecordings returns the number of recordings soft-deleted
-// after cutoff that the archive keeps (restorableRecording).
-func CountRecentlyArchivedRecordings(ctx context.Context, cutoffRFC3339 string) (int64, error) {
-	variables := make(map[string]string)
-	variables["$cutoff"] = cutoffRFC3339
-	query := `query Recordings($cutoff: string){
-		recording_count(func: has(recording_egress_id)) @filter(gt(recording_deleted_at, $cutoff) AND ` + restorableRecording + `) { count(uid) }
-	}`
+// ArchivedRecordingEvents are the uuids of the calendar events whose calls'
+// recordings were deleted after cutoff and the archive keeps
+// (restorableRecording), each once: whose recordings an archive list may
+// hold, for the caller to ask the calendar which the asker may change.
+func ArchivedRecordingEvents(ctx context.Context, cutoffRFC3339 string) ([]string, error) {
+	recs, err := dgraphModels.GetDgraphRecordingsList(ctx, `query Recordings($cutoff: string){
+		recordingInfo(func: has(recording_event)) @filter(gt(recording_deleted_at, $cutoff) AND `+restorableRecording+`) {
+			recording_event
+		}
+	}`, map[string]string{"$cutoff": cutoffRFC3339})
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "domain/ArchivedRecordingEvents failed: %v", err)
+		return nil, err
+	}
+	seen := make(map[string]bool, len(recs))
+	events := make([]string, 0, len(recs))
+	for _, r := range recs {
+		if r.Event != "" && !seen[r.Event] {
+			seen[r.Event] = true
+			events = append(events, r.Event)
+		}
+	}
+	return events, nil
+}
 
+// CountRecentlyArchivedRecordings is how many recordings deleted after
+// cutoff the archive keeps that reach reaches: GetRecentlyArchivedRecordings'
+// total, by its read without the page, so the Archive's stats never count a
+// recording the asker's own restore wouldn't bring back (MAIN, 9 Dec 2026).
+// None for a reach of nothing, unread.
+func CountRecentlyArchivedRecordings(ctx context.Context, cutoffRFC3339 string, reach ArchiveReach) (int64, error) {
+	query, variables := archivedRecordingsQuery(reach, false)
+	if query == "" {
+		return 0, nil
+	}
+	variables["$cutoff"] = cutoffRFC3339
 	list, err := dgraphModels.GetDgraphRecordingsWithCount(ctx, query, variables)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "domain/CountRecentlyArchivedRecordings failed: %v", err)
@@ -415,29 +525,66 @@ func CountRecentlyArchivedRecordings(ctx context.Context, cutoffRFC3339 string) 
 }
 
 // GetRecentlyArchivedRecordings returns the recordings soft-deleted after cutoff
-// that the archive keeps (restorableRecording), paginated, and how many there
-// are: what a restore by their keys brings back.
-func GetRecentlyArchivedRecordings(ctx context.Context, cutoffRFC3339 string, first, offset int) ([]*dgraphStruct.DgraphRecording, int64, error) {
-	variables := make(map[string]string)
+// that the archive keeps (restorableRecording) and the asker reaches (reach),
+// paginated, and how many there are: what a restore by their keys brings back
+// for them. One that reaches nothing gets none, unread.
+func GetRecentlyArchivedRecordings(ctx context.Context, cutoffRFC3339 string, reach ArchiveReach, first, offset int) ([]*dgraphStruct.DgraphRecording, int64, error) {
+	query, variables := archivedRecordingsQuery(reach, true)
+	if query == "" {
+		return nil, 0, nil
+	}
 	variables["$cutoff"] = cutoffRFC3339
 	variables["$first"] = strconv.Itoa(first)
 	variables["$offset"] = strconv.Itoa(offset)
-	query := `query Recordings($cutoff: string, $first: int, $offset: int){
-		recording_count(func: has(recording_egress_id)) @filter(gt(recording_deleted_at, $cutoff) AND ` + restorableRecording + `) { count(uid) }
-		recordingInfo(func: has(recording_egress_id), first: $first, offset: $offset, orderdesc: recording_deleted_at)
-			@filter(gt(recording_deleted_at, $cutoff) AND ` + restorableRecording + `) {
-				uid
-				recording_egress_id
-				recording_deleted_at
-			}
-	}`
-
 	list, err := dgraphModels.GetDgraphRecordingsWithCount(ctx, query, variables)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "domain/GetRecentlyArchivedRecordings failed: %v", err)
 		return nil, 0, err
 	}
 	return list.Recordings, int64(list.Count), nil
+}
+
+// archivedRecordingsQuery is GetRecentlyArchivedRecordings' read of what reach
+// reaches, with its variables but the cutoff and the page's: the recordings
+// of the asker's channels and conversations (memberReach) and of reach's
+// events, deleted after the cutoff, counted, and with page a page of them
+// (without, CountRecentlyArchivedRecordings' count alone); "" when reach
+// reaches nothing. The asker and the events are query variables, never query
+// text. Pure.
+func archivedRecordingsQuery(reach ArchiveReach, page bool) (string, map[string]string) {
+	params, variables := []string{}, map[string]string{}
+	var blocks, uidVars []string
+	if member, ok := memberReach(reach.UserUID, `gt(recording_deleted_at, $cutoff) AND `+restorableRecording); ok {
+		blocks, uidVars = append(blocks, member), append(uidVars, "ch_recs", "dm_recs")
+		params, variables["$userUid"] = append(params, "$userUid: string"), reach.UserUID
+	}
+	if len(reach.Events) > 0 {
+		names := make([]string, len(reach.Events))
+		for i, ev := range reach.Events {
+			names[i] = "$v" + strconv.Itoa(i)
+			params, variables[names[i]] = append(params, names[i]+": string"), ev
+		}
+		blocks = append(blocks, `ev_recs as var(func: eq(recording_event, [`+strings.Join(names, ", ")+`])) @filter(gt(recording_deleted_at, $cutoff) AND `+restorableRecording+`)`)
+		uidVars = append(uidVars, "ev_recs")
+	}
+	if len(uidVars) == 0 {
+		return "", nil
+	}
+	reached := strings.Join(uidVars, ", ")
+	paging, read := "", ""
+	if page {
+		paging = ", $first: int, $offset: int"
+		read = `
+		recordingInfo(func: uid(` + reached + `), first: $first, offset: $offset, orderdesc: recording_deleted_at) {
+				uid
+				recording_egress_id
+				recording_deleted_at
+			}`
+	}
+	return `query Recordings($cutoff: string` + paging + `, ` + strings.Join(params, ", ") + `){
+		` + strings.Join(blocks, "\n\t\t") + `
+		recording_count(func: uid(` + reached + `)) { count(uid) }` + read + `
+	}`, variables
 }
 
 // egressRecording is a recording an egress makes: it started, and has a file

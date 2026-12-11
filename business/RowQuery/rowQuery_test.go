@@ -1,7 +1,10 @@
 package business
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -625,10 +628,12 @@ func TestEveryRowHasAWalkedColumnsEntry(t *testing.T) {
 	}
 }
 
-// A listing goes on as it began: a cursor names the plan that made it, so a
-// first window the one query answered (its walk past WalkBudget) is followed
-// by the one query, never by a walk reading the one query's keys.
-func TestACursorNamesItsPlan(t *testing.T) {
+// A cursor names the plan that made it, and a walk's counts the windows in a
+// row before it whose walk ran out of WalkBudget (maxOuts at most): a window
+// the one query answered after its walk's time-out hands the next window a
+// walk's cursor, at the walk's own keys of its last row. A walk never reads
+// the one query's keys, and a cursor that mixes the two isn't this query's.
+func TestACursorCarriesItsPlanAndItsTimeOuts(t *testing.T) {
 	if got := cursorKind(cursorOf("sql", []interface{}{"a", 1})); got != "sql" {
 		t.Errorf("the one query's cursor: %q", got)
 	}
@@ -637,5 +642,58 @@ func TestACursorNamesItsPlan(t *testing.T) {
 	}
 	if got := cursorKind("not a cursor!"); got != "" {
 		t.Errorf("no cursor: %q", got)
+	}
+	raw := func(s string) query.Cursor { return query.Cursor(base64.RawURLEncoding.EncodeToString([]byte(s))) }
+	keys := []interface{}{0, "a", "p", "00000000-0000-0000-0000-000000000001"}
+	// A cursor with no time-out is written as it always was, so one issued
+	// before this reads as it did.
+	if got, want := cursorOf("walk", keys), raw(`{"k":"walk","v":[0,"a","p","00000000-0000-0000-0000-000000000001"]}`); got != want {
+		t.Errorf("a walk's cursor is written %q, where it always was %q", got, want)
+	}
+	if got, want := cursorOf("sql", []interface{}{"a", 1}), raw(`{"k":"sql","v":["a",1]}`); got != want {
+		t.Errorf("the one query's cursor is written %q, where it always was %q", got, want)
+	}
+	if n := cursorOuts(cursorOf("walk", keys)); n != 0 {
+		t.Errorf("a walk's cursor counts %d time-outs", n)
+	}
+	// After a time-out the walk's cursor carries it, and reads as the walk's
+	// at the same keys.
+	out := walkCursorOf(keys, 1)
+	if k, n := cursorKind(out), cursorOuts(out); k != "walk" || n != 1 {
+		t.Errorf("a walk's cursor after a time-out: kind %q, %d time-outs", k, n)
+	}
+	got, err := readCursor(out, "walk", -1)
+	want, _ := readCursor(cursorOf("walk", keys), "walk", -1)
+	if err != nil || fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("a walk's cursor after a time-out reads %v (%v), where the walk's reads %v", got, err, want)
+	}
+	// Code from before this change reads {k, v} alone: a time-out it doesn't
+	// know is passed over, and the cursor reads as a plain walk's.
+	var before struct {
+		K string        `json:"k"`
+		V []interface{} `json:"v"`
+	}
+	b, _ := base64.RawURLEncoding.DecodeString(string(out))
+	if err := json.Unmarshal(b, &before); err != nil || before.K != "walk" || fmt.Sprint(before.V) != fmt.Sprint(want) {
+		t.Errorf("a walk's cursor after a time-out, read as before: %+v (%v)", before, err)
+	}
+	// A time-out on the one query's or a list's cursor, past the bound, below
+	// none, or not a whole number isn't this query's.
+	walkKeys := `"v":[0,"a","p","00000000-0000-0000-0000-000000000001"]`
+	for _, c := range []struct{ kind, json string }{
+		{"sql", `{"k":"sql","v":["a",1],"o":1}`},
+		{"list", `{"k":"list","v":["key",0,false,"f","v",""],"o":1}`},
+		{"walk", fmt.Sprintf(`{"k":"walk",%s,"o":%d}`, walkKeys, maxOuts+1)},
+		{"walk", `{"k":"walk",` + walkKeys + `,"o":-1}`},
+		{"walk", `{"k":"walk",` + walkKeys + `,"o":0.5}`},
+		{"walk", `{"k":"walk",` + walkKeys + `,"o":"1"}`},
+	} {
+		if _, err := readCursor(raw(c.json), c.kind, -1); !errors.Is(err, ErrBadCursor) {
+			t.Errorf("%s: read, not ErrBadCursor (%v)", c.json, err)
+		}
+	}
+	// A walk is never given the one query's keys.
+	if _, err := runWalks(context.Background(), uuid.Nil, nil, "TRUE", &sqlArgs{base: 1}, nil, asker{}, cursorOf("sql", []interface{}{"a", 1}), 10, 0); !errors.Is(err, ErrBadCursor) {
+		t.Errorf("a walk given the one query's cursor: %v, not ErrBadCursor", err)
 	}
 }

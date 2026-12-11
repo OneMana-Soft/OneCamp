@@ -47,4 +47,8 @@ const (
 	// (basecamp-16, business/ProjectLink): served only by the link's own
 	// route, never by a file route, and never uploaded by a person.
 	ATTACHMENT_SRC_PROJECT_LINK = "projectLink"
+	// A workspace's own emoji's picture (chat B25b, business/Emoji): served
+	// only by GET /emoji/{name}/picture, never by a file route, and added
+	// only through POST /emoji.
+	ATTACHMENT_SRC_EMOJI = "emoji"
 )

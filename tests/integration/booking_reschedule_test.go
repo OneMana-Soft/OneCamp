@@ -16,6 +16,7 @@ package integration_test
 // Run: PKGS=./tests/integration/ ... -run TestBookingReschedule
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -538,6 +539,47 @@ func TestBookingReschedule(t *testing.T) {
 	})
 }
 
+// reminderJob is a booking's guest reminder, a scheduled job of its page's owner.
+type reminderJob struct {
+	id      uuid.UUID
+	runAt   time.Time
+	payload string
+}
+
+// pendingReminders is booking's pending guest reminders of owner's page, soonest first.
+func pendingReminders(t *testing.T, pg *sql.DB, owner uuid.UUID, booking string) []reminderJob {
+	t.Helper()
+	rows, err := pg.Query(`SELECT id, run_at, payload::text FROM scheduled_jobs WHERE job_type = 'booking.guest_reminder'
+		AND user_uuid = $1 AND status = 'pending' AND payload->>'booking_id' = $2 ORDER BY run_at`, owner, booking)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []reminderJob
+	for rows.Next() {
+		var j reminderJob
+		if err := rows.Scan(&j.id, &j.runAt, &j.payload); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, j)
+	}
+	return out
+}
+
+// fireReminder runs owner's reminder id as its time comes: its clock is moved to now.
+func fireReminder(t *testing.T, ctx context.Context, pg *sql.DB, owner, id uuid.UUID) {
+	t.Helper()
+	if _, err := pg.Exec(`UPDATE scheduled_jobs SET run_at = NOW() - interval '1 second' WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := jobModel.ClaimUserJob(ctx, id, owner, "booking-reminders-test")
+	if err != nil || claimed == nil {
+		t.Fatalf("claiming reminder %s: %v", id, err)
+	}
+	schedulerBusiness.RunClaimed(ctx, claimed)
+	settled()
+}
+
 // A booking's guest is reminded of it by email a day and an hour before (gcal-7
 // H2b): the reminders are the page owner's scheduled jobs, carrying no link;
 // a due one mails the guest once, with their link as its button; a guest's
@@ -590,41 +632,9 @@ func TestBookingGuestReminders(t *testing.T) {
 		at := func(h int) time.Time { return day.Add(time.Duration(h) * time.Hour) }
 		mailsTo := func(addr string) []mailedMessage { return mailbox.to(addr) }
 
-		// The booking's pending reminders, soonest first.
-		type job struct {
-			id      uuid.UUID
-			runAt   time.Time
-			payload string
-		}
-		pending := func(booking string) []job {
-			t.Helper()
-			rows, err := env.PG.Query(`SELECT id, run_at, payload::text FROM scheduled_jobs WHERE job_type = 'booking.guest_reminder'
-				AND user_uuid = $1 AND status = 'pending' AND payload->>'booking_id' = $2 ORDER BY run_at`, sam, booking)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer rows.Close()
-			var out []job
-			for rows.Next() {
-				var j job
-				if err := rows.Scan(&j.id, &j.runAt, &j.payload); err != nil {
-					t.Fatal(err)
-				}
-				out = append(out, j)
-			}
-			return out
-		}
-		// fire runs a reminder as its time comes: its clock is moved to now.
-		fire := func(id uuid.UUID) {
-			t.Helper()
-			exec(`UPDATE scheduled_jobs SET run_at = NOW() - interval '1 second' WHERE id = $1`, id)
-			claimed, err := jobModel.ClaimUserJob(ctx, id, sam, "booking-reminders-test")
-			if err != nil || claimed == nil {
-				t.Fatalf("claiming reminder %s: %v", id, err)
-			}
-			schedulerBusiness.RunClaimed(ctx, claimed)
-			settled()
-		}
+		type job = reminderJob
+		pending := func(booking string) []job { return pendingReminders(t, env.PG, sam, booking) }
+		fire := func(id uuid.UUID) { fireReminder(t, ctx, env.PG, sam, id) }
 		plannedFor := func(jobs []job, start time.Time) bool {
 			if len(jobs) != 2 {
 				return false

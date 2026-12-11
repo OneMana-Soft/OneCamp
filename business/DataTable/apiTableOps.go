@@ -97,7 +97,7 @@ func tableChange(ctx context.Context, actor Actor, table uuid.UUID, op, action s
 		return auditItem(ctx, actor, op, "", table, s, done, action)
 	})
 	if err != nil {
-		return nil, schemaErr(ctx, table, actor, err)
+		return nil, schemaErr(err)
 	}
 	return v, nil
 }

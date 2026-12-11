@@ -121,7 +121,7 @@ func TestCalendarTaskBlocks(t *testing.T) {
 
 	// An update keeps the task, and can't keep it on another kind.
 	got.Title = "Brief, first draft"
-	_, err = models.Update(ctx, db, got, nil)
+	_, err = models.Update(ctx, db, got, nil, false)
 	must(err)
 	again, err := models.Get(ctx, db, block)
 	must(err)
@@ -129,13 +129,13 @@ func TestCalendarTaskBlocks(t *testing.T) {
 		t.Fatalf("after an update: %+v", again)
 	}
 	again.Kind = "event"
-	if _, err := models.Update(ctx, db, again, nil); err == nil {
+	if _, err := models.Update(ctx, db, again, nil, false); err == nil {
 		t.Fatal("an event was kept naming a task, by an update")
 	}
 	again, err = models.Get(ctx, db, block)
 	must(err)
 	again.Kind, again.TaskUUID = "event", nil
-	_, err = models.Update(ctx, db, again, nil)
+	_, err = models.Update(ctx, db, again, nil, false)
 	must(err)
 	plain, err := models.Get(ctx, db, block)
 	must(err)

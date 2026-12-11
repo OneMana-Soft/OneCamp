@@ -199,6 +199,22 @@ func (r *registry) scopeFields(kind string) (ScopeFields, bool) {
 	return s, ok
 }
 
+// List is every registered field in the order registered, each a copy: what
+// a person may type. The AI edition's "Filter with AI" lists them to its
+// model (business/AI queryFromWords), names and values, never an index body.
+func (r *registry) List() []Field {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Field, 0, len(r.order))
+	for _, f := range r.order {
+		c := *f
+		c.Aliases = append([]string(nil), f.Aliases...)
+		c.Choices = append([]Choice(nil), f.Choices...)
+		out = append(out, c)
+	}
+	return out
+}
+
 // names is every field name and alias, sorted, for suggestions.
 func (r *registry) names() []string {
 	r.mu.RLock()

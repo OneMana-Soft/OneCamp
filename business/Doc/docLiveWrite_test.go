@@ -10,7 +10,6 @@ import (
 	domain "github.com/akashc777/OneCamp/domain/Doc"
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
-	followModels "github.com/akashc777/OneCamp/models/postgres/Follow"
 	"github.com/akashc777/OneCamp/services/collab"
 )
 
@@ -75,11 +74,11 @@ func TestAQuietSeedWrittenDirectlyKeepsWhoItMentions(t *testing.T) {
 	}
 	kept := map[string][]string{}
 	var bulk []bool
-	syncMentions = func(ctx context.Context, docUUID string, people []string) (followModels.MentionSync, error) {
+	syncMentions = func(ctx context.Context, docUUID string, people []string) (MentionSync, error) {
 		kept[docUUID] = people
 		bulk = append(bulk, helpers.IsBulkImport(ctx))
 		// The doc's first keeping: everyone it mentions is new.
-		return followModels.MentionSync{Added: people, First: true}, nil
+		return MentionSync{Added: people, First: true}, nil
 	}
 	made := time.Now()
 	readDocLinks = func(context.Context, string) (*dgraphStruct.DgraphDoc, error) {
@@ -141,9 +140,9 @@ func TestASeedIntoANonPageWritesNothing(t *testing.T) {
 		wrote++
 		return nil
 	}
-	syncMentions = func(context.Context, string, []string) (followModels.MentionSync, error) {
+	syncMentions = func(context.Context, string, []string) (MentionSync, error) {
 		kept++
-		return followModels.MentionSync{}, nil
+		return MentionSync{}, nil
 	}
 
 	body := `<p><span data-type="mention" data-id="` + maya + `@0x3">@Maya</span> owns the plan.</p>`
@@ -169,7 +168,7 @@ func TestACopiedBodysMentionsKeptFirstTellNobodyFromALoudSave(t *testing.T) {
 	// so its first keeping is an ordinary one.
 	made := time.Now()
 	kept := map[string][]string{}
-	syncMentions = func(_ context.Context, docUUID string, people []string) (followModels.MentionSync, error) {
+	syncMentions = func(_ context.Context, docUUID string, people []string) (MentionSync, error) {
 		was, had := kept[docUUID]
 		var added []string
 		for _, p := range people {
@@ -178,7 +177,7 @@ func TestACopiedBodysMentionsKeptFirstTellNobodyFromALoudSave(t *testing.T) {
 			}
 		}
 		kept[docUUID] = people
-		return followModels.MentionSync{Added: added, First: !had, Since: made.Add(-time.Hour)}, nil
+		return MentionSync{Added: added, First: !had, Since: made.Add(-time.Hour)}, nil
 	}
 	readDocLinks = func(context.Context, string) (*dgraphStruct.DgraphDoc, error) {
 		return &dgraphStruct.DgraphDoc{Uid: "0x8", CreatedAt: &made}, nil

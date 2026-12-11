@@ -89,6 +89,10 @@ type Service interface {
 	// CallArtefactKeysToChange is CallArtefactKeys for whoever may change the
 	// event, to delete what its call made or bring it back (callPeople.go).
 	CallArtefactKeysToChange(ctx context.Context, who *model.UserInfo, id string) (CallKeys, error)
+	// EventsTheyMayChange is which of events (uuids or instances' refs) who
+	// may change, by CallArtefactKeysToChange's rule, for a page in two reads
+	// (changeRule.go): Settings > Archive's recordings filed under events.
+	EventsTheyMayChange(ctx context.Context, who *model.UserInfo, events []string) (map[string]bool, error)
 	// Reminders is the person's own reminders for an event or series (an
 	// instance's are its series'), and whether they are the default's.
 	Reminders(ctx context.Context, who *model.UserInfo, id string) (Reminders, error)
@@ -141,6 +145,27 @@ type Service interface {
 	// (syncLedger.go; the /admin gate is the check).
 	SyncLedger(ctx context.Context, admin *model.UserInfo, q url.Values) (*SyncLedger, error)
 	BreakSyncLink(ctx context.Context, admin *model.UserInfo, id string) error
+	// The caller's sync conflicts (syncConflicts.go): their open ones, Keep
+	// mine (their losing version back, as their own edit) and dismiss. Only
+	// the event's owner: ErrNoSuchSyncConflict for anyone else.
+	SyncConflicts(ctx context.Context, who *model.UserInfo, q url.Values) (*SyncConflicts, error)
+	KeepMine(ctx context.Context, who *model.UserInfo, id string) (*Event, error)
+	DismissConflict(ctx context.Context, who *model.UserInfo, id string) error
+	// CalDAV read (gcal-8 H5a, caldav.go): who's calendars with their ctags,
+	// the events on one with their etags and its ctag, and one event as
+	// iCalendar.
+	DAVCalendars(ctx context.Context, who *model.UserInfo) ([]DAVCalendar, error)
+	DAVItems(ctx context.Context, who *model.UserInfo, calendarID string, withToken bool) (DAVListing, error)
+	DAVEvent(ctx context.Context, who *model.UserInfo, calendarID, eventID string) ([]byte, string, error)
+	// CalDAV reports (gcal-8 H5b, caldavReport.go): calendar-query,
+	// calendar-multiget and sync-collection on one calendar.
+	DAVQuery(ctx context.Context, who *model.UserInfo, calendarID string, from, to *time.Time, withData bool) ([]DAVObject, error)
+	DAVMultiget(ctx context.Context, who *model.UserInfo, calendarID string, eventIDs []string, withData bool) ([]DAVObject, error)
+	DAVSync(ctx context.Context, who *model.UserInfo, calendarID, token string, withData bool) (DAVSyncDelta, error)
+	// CalDAV write (gcal-8 H6, caldavWrite.go): a PUT and a DELETE at an
+	// app's href on a calendar.
+	DAVPut(ctx context.Context, who *model.UserInfo, calendarID, name string, body []byte, ifMatch, ifNoneMatch string) (DAVWrite, error)
+	DAVDelete(ctx context.Context, who *model.UserInfo, calendarID, name, ifMatch string) error
 }
 
 // DontSendIf is ctx for a write whose writer answered "Tell guests?" with

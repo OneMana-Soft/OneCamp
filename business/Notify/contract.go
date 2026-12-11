@@ -43,6 +43,9 @@ const (
 	CauseReply    Cause = "chat.reply"    // a reply in a thread they're in (thread_reply)
 	CauseReaction Cause = "chat.reaction" // a reaction to their message
 	CauseCall     Cause = "chat.call"     // a huddle started where they are
+	// CauseCallMissed is a call that rang them, where they still are, and
+	// that ended without them (business/Huddle, at the call's end).
+	CauseCallMissed Cause = "chat.call.missed"
 
 	// The router's causes for chat (A4 H1), with the two above under the
 	// design's names.

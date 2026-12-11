@@ -51,9 +51,11 @@ func newChatRouters(root, admin, channel, post, dm, group chi.Router) chatRouter
 func mountChatProgramme(rt chatRouters) {
 	mountConversations(rt) // A9: the conversation service and group conversations
 	mountPins(rt)          // B25: pinned messages
+	mountEmoji(rt)         // B25b: a workspace's own emoji
 	mountDrafts(rt)        // P5: drafts kept on the server
 	mountChatThreads(rt)   // P2: threads you follow
 	mountChatReach(rt)     // P3: mentions that reach
 	mountSlackDMs(rt)      // item 2: each member's own Slack DMs
 	mountChatNotify(rt)    // A4 H3: send me a test, why am I seeing this
+	mountTabs(rt)          // B16: conversation tabs
 }

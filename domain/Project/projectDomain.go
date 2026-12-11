@@ -85,7 +85,7 @@ func CheckIfProjectExistByProjectNameAndTeamID(ctx context.Context, projectName 
         SELECT EXISTS (
             SELECT 1
             FROM projects
-            WHERE project_name = $1 AND team_id = $2
+            WHERE project_name = $1 AND team_id = $2 AND deleted_at IS NULL
         );
     `
 
@@ -132,6 +132,18 @@ func UpdateProjectDeletedTimeByUUID(ctx context.Context, projectUUID uuid.UUID, 
 	}
 
 	return
+}
+
+// TouchProject marks the project changed at `at` (a file added to it), and
+// nothing more: an archived project stays archived (only its restore brings
+// it back, through the live-name key).
+func TouchProject(ctx context.Context, projectUUID uuid.UUID, at time.Time) error {
+	const query = `UPDATE projects SET updated_at = $1 WHERE id = $2`
+	if err := models.TouchProject(ctx, query, at, projectUUID); err != nil {
+		helpers.LogErrorWithContext(ctx, "domain/TouchProject Failed to touch project err: %+v", err)
+		return err
+	}
+	return nil
 }
 
 func UpdateProjectDeletedTimeToNullByUUID(ctx context.Context, projectUUID uuid.UUID, updatedTime *time.Time) (err error) {
@@ -580,11 +592,11 @@ func GetDgraphProjectMemberInfo(ctx context.Context, projectUUID string, userDgr
 					project_name
 					project_is_member: count(project_members @filter(uid($userUid)))
 					project_is_admin: count(project_admins @filter(uid($userUid)))
-					project_admins {
+					project_admins @filter(` + dgraphquery.Live("user_deleted_at") + `) {
 						user_uuid
 						user_name
 					}
-					project_members @filter(NOT eq(is_external, true)) {
+					project_members @filter(NOT eq(is_external, true) AND ` + dgraphquery.Live("user_deleted_at") + `) {
 						uid
 						user_uuid
 						user_name
@@ -602,8 +614,9 @@ func GetDgraphProjectMemberInfo(ctx context.Context, projectUUID string, userDgr
 
 	dgraphProject, err = dgraphModels.GetDgraphProjectInfoByUUID(ctx, query, variables)
 	if err == nil && dgraphProject != nil {
-		// By name, sorted here: Dgraph stops a sorted block at 1,000. Callers
-		// walk the two lists side by side, so both are sorted alike.
+		// By name, sorted here: Dgraph stops a sorted block at 1,000. Both
+		// edges hold live people only (a deactivated member is listed as
+		// neither); callers mark admins by set (dgraphStruct.MarkAdmins).
 		dgraphStruct.SortUsersByName(dgraphProject.Admins)
 		dgraphStruct.SortUsersByName(dgraphProject.Members)
 	}
@@ -717,7 +730,9 @@ func GetBasicDgraphProjectInfoWithGivenMemberUUID(ctx context.Context, projectUU
 						uid
 						user_uuid
 						user_name
+						user_full_name
 						is_external
+						is_bot
 						user_deleted_at
 					}
 					project_admins @filter(eq(user_uuid, $memberUuid)){

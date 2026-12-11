@@ -6,7 +6,6 @@ package business
 
 import (
 	"context"
-	"errors"
 
 	domain "github.com/akashc777/OneCamp/domain/Task"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
@@ -72,15 +71,12 @@ func Reparent(ctx context.Context, taskID uuid.UUID, parent string, user *dgraph
 			return ErrTaskNotVisible
 		}
 		if parent == "" {
-			return mayChangeInTxn(ctx, c.Child, user)
+			return asNotVisible(mayChangeInTxn(ctx, c.Child, user))
 		}
 		if c.Parent == nil || c.ParentPlace == nil || c.Parent.Project == nil {
 			return ErrTaskNotVisible
 		}
-		if err := mayLinkInTxn(ctx, c.Child, c.Parent, user); err != nil {
-			if errors.Is(err, ErrDependencyMissing) {
-				return ErrTaskNotVisible
-			}
+		if err := asNotVisible(mayLinkInTxn(ctx, c.Child, c.Parent, user)); err != nil {
 			return err
 		}
 		return domain.MayParent(*c.ChildPlace, c.ParentPlace)

@@ -30,7 +30,7 @@ const correctionBodyMost = 64 << 10
 // PATCH .../recordings/{key}/transcript/lines/{line_uid} {text, was}, in the
 // app and through a write-scoped token. Who may: the line's speaker, and
 // whoever may delete the recording (inChannel, inChat: the delete's own
-// rule); everyone else who can read it is told so (403), and anyone who
+// rule, so in a direct conversation its starter or a workspace admin); everyone else who can read it is told so (403), and anyone who
 // can't read it gets the missing line's 404. A line changed since the asker
 // read it is a 409 with who changed it and its words now. 200: {"line"}.
 func HandleCorrectTranscriptLine(w http.ResponseWriter, r *http.Request) {
@@ -72,8 +72,9 @@ func HandleCorrectTranscriptLine(w http.ResponseWriter, r *http.Request) {
 }
 
 // mayDelete is the recording's delete rule as its routes apply it to who:
-// a channel's moderators and workspace admins in it (inChannel), anyone in a chat
-// (inChat). Through an API token a workspace admin is only a member
+// a channel's moderators and workspace admins in it (inChannel), anyone in a
+// group and, in a direct conversation, the recording's starter or a workspace
+// admin in it (inChat). Through an API token a workspace admin is only a member
 // (helpers.ActsThroughToken), as on every route a token reaches.
 func mayDelete(ctx context.Context, who *userModel.UserInfo) func(*dgraphStruct.DgraphRecording) bool {
 	asked := *who

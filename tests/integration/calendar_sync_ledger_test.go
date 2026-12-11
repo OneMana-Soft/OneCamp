@@ -41,6 +41,8 @@ type syncLedgerRow struct {
 	ErrorClass string `json:"error_class"`
 	Refusals   int    `json:"refusals"`
 	DeadSends  int    `json:"dead_sends"`
+	// OpenConflicts counts the link's open sync conflicts (gcal-8 H3a).
+	OpenConflicts int `json:"open_conflicts"`
 }
 
 func TestCalendarSyncLedgerAdmin(t *testing.T) {

@@ -30,6 +30,8 @@ import (
 	chatAdapter "github.com/akashc777/OneCamp/adapter/Chat"
 	postAdapter "github.com/akashc777/OneCamp/adapter/Post"
 	callStateBusiness "github.com/akashc777/OneCamp/business/CallState"
+	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
+	notifyBusiness "github.com/akashc777/OneCamp/business/Notify"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	sendBusiness "github.com/akashc777/OneCamp/business/Send"
 	sweepBusiness "github.com/akashc777/OneCamp/business/Sweep"
@@ -90,6 +92,14 @@ type Face struct {
 // FactsFaces is the most faces an ended call's card keeps.
 const FactsFaces = 8
 
+// Declines is who declined a call: IDs is every one of them, first declined
+// first, for who missed it; Faces is the card's, the first FactsFaces of them
+// named as people see them now (someone since deactivated is left off).
+type Declines struct {
+	IDs   []string
+	Faces []Face
+}
+
 // The reads and writes, seams for tests.
 var seams = struct {
 	session      func(context.Context, string) (*callStateBusiness.Session, error)
@@ -101,10 +111,14 @@ var seams = struct {
 	publish      func(context.Context, string)
 	setPostFacts func(context.Context, string, string) error
 	setChatFacts func(context.Context, string, string) error
-	declined     func(context.Context, string) ([]Face, error)
+	declined     func(context.Context, string) (Declines, error)
 	postless     func(context.Context, time.Time, int, int) ([]string, error)
 	noteTry      func(context.Context, string, bool) error
 	now          func() time.Time
+	// The ring's people, and the missed call's door and inbox (M9).
+	rung       func(context.Context, string) ([]string, error)
+	tellMissed func(context.Context, notifyBusiness.Event) []notifyBusiness.Decision
+	noteMissed func(context.Context, notificationBusiness.Notice, []notificationBusiness.NoticeRecipient) []string
 }{
 	session:      callStateBusiness.Get,
 	actor:        userDomain.ActorByUUID,
@@ -115,10 +129,13 @@ var seams = struct {
 	publish:      callStateBusiness.Publish,
 	setPostFacts: postDgraphModels.SetCallFactsByUUID,
 	setChatFacts: chatDgraphModels.SetCallFactsByUUID,
-	declined:     declinedFaces,
+	declined:     readDeclines,
 	postless:     postlessHuddles,
 	noteTry:      notePostTry,
 	now:          time.Now,
+	rung:         notifyBusiness.WhomTold,
+	tellMissed:   notifyBusiness.Tell,
+	noteMissed:   notificationBusiness.Tell,
 }
 
 func postlessHuddles(ctx context.Context, before time.Time, tries, limit int) ([]string, error) {
@@ -152,7 +169,9 @@ func run(ctx context.Context, e resourceEventBusiness.Event) {
 		return
 	}
 	if e.Kind == resourceEventBusiness.CallEnded {
-		finish(ctx, s)
+		declined := declinesOnce(ctx, s)
+		finish(ctx, s, declined)
+		tellMissed(ctx, s, declined)
 		if err := report(ctx, s); err != nil {
 			helpers.LogErrorWithContext(ctx, "business/Huddle: call %s's report (the sweep tries again): %+v", s.ID, err)
 		}
@@ -194,15 +213,12 @@ func repair(ctx context.Context) error {
 // finish gives the call's post its end and length: a write of the facts
 // alone, so the card is never edited. Open apps see it on their next read of
 // the conversation; chat P10 dresses the card.
-func finish(ctx context.Context, s *callStateBusiness.Session) {
+func finish(ctx context.Context, s *callStateBusiness.Session, declined func() (Declines, error)) {
 	if s.PostUUID == "" || s.EndedAt == nil {
 		return
 	}
-	declined, derr := seams.declined(ctx, s.ID)
-	if derr != nil {
-		helpers.LogErrorWithContext(ctx, "business/Huddle: call %s's declines (its card goes without them): %+v", s.ID, derr)
-	}
-	facts, _ := json.Marshal(endFacts(s, declined))
+	d, _ := declined() // a failed read is logged (declinesOnce); the card goes without them
+	facts, _ := json.Marshal(endFacts(s, d.Faces))
 	var err error
 	switch s.Resource.Kind {
 	case "channel":
@@ -238,34 +254,40 @@ func endFacts(s *callStateBusiness.Session, declined []Face) Facts {
 	return f
 }
 
-// declinedFaces is who declined a call (business/CallState Decline), first
-// declined first, at most FactsFaces, each named as people see them now:
-// one read of the declines and one of their names. Someone since deactivated
-// is left off.
-func declinedFaces(ctx context.Context, session string) ([]Face, error) {
+// declineReads are readDeclines' store and name reads, seams for tests
+// (apart from seams, whose declined is readDeclines).
+var declineReads = struct {
+	ids   func(context.Context, uuid.UUID) ([]uuid.UUID, error)
+	names func(context.Context, []string) (map[string]userDomain.UserDisplay, error)
+}{callStateModel.Declines, userDomain.ResolveUserDisplays}
+
+// readDeclines is who declined a call (business/CallState Decline, above):
+// one read of every decline, and one of the names of the card's first
+// FactsFaces of them, never more.
+func readDeclines(ctx context.Context, session string) (Declines, error) {
 	id, err := uuid.Parse(session)
 	if err != nil {
-		return nil, err
+		return Declines{}, err
 	}
-	ids, err := callStateModel.Declines(ctx, id, FactsFaces)
+	ids, err := declineReads.ids(ctx, id)
 	if err != nil || len(ids) == 0 {
-		return nil, err
+		return Declines{}, err
 	}
-	who := make([]string, len(ids))
-	for i, d := range ids {
-		who[i] = d.String()
+	d := Declines{IDs: make([]string, len(ids))}
+	for i, u := range ids {
+		d.IDs[i] = u.String()
 	}
-	names, err := userDomain.ResolveUserDisplays(ctx, who)
+	card := d.IDs[:min(len(d.IDs), FactsFaces)]
+	names, err := declineReads.names(ctx, card)
 	if err != nil {
-		return nil, err
+		return Declines{}, err
 	}
-	faces := make([]Face, 0, len(who))
-	for _, d := range who {
-		if n, ok := names[d]; ok {
-			faces = append(faces, Face{UUID: d, Name: n.Display})
+	for _, u := range card {
+		if n, ok := names[u]; ok {
+			d.Faces = append(d.Faces, Face{UUID: u, Name: n.Display})
 		}
 	}
-	return faces, nil
+	return d, nil
 }
 
 // errNoStarter is a call whose starter can't be read as a person: it can't

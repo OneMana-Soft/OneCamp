@@ -144,6 +144,7 @@ func TestEveryBoardShareAndExportIsInTheAuditLog(t *testing.T) {
 			{"GenerateBoardDiagramStream", boardController.GenerateBoardDiagramStream, inBody, nil, ""},
 			{"RefineBoardDiagram", boardController.RefineBoardDiagram, inBody, nil, ""},
 			{"ClusterBoard", boardController.ClusterBoard, inBody, nil, ""},
+			{"AskBoard", boardController.AskBoard, inBody, nil, ""},
 			{"GenerateBoardUI", boardController.GenerateBoardUI, inBody, nil, ""},
 			{"RefineBoardUI", boardController.RefineBoardUI, inBody, nil, ""},
 		}

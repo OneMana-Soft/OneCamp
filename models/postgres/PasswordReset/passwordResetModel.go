@@ -9,6 +9,7 @@ import (
 
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
+	"github.com/akashc777/OneCamp/models/pgexec"
 	"github.com/google/uuid"
 )
 
@@ -100,37 +101,32 @@ func GetValidResetToken(token string) (resetToken *PasswordResetToken, err error
 	return &rt, nil
 }
 
-func MarkTokenUsed(tokenID uuid.UUID) (err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), postgresInit.DBConn.DBTimeout)
-	defer cancel()
-
-	query := `UPDATE password_reset_tokens SET used = true WHERE id = $1`
-
-	_, err = postgresInit.DBConn.SqlDB.ExecContext(ctx, query, tokenID)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"models/MarkTokenUsed Failed to mark token as used err: %+v",
-			err)
+// ClaimResetToken uses the reset token tokenID up, if it is still unused and
+// unexpired, and returns the account it resets. claimed is false when it was
+// used or has expired: of two requests with one link, exactly one claims it.
+// Made with a ctx in pgexec.InTx, the claim is part of that transaction, and a
+// rollback gives the link back.
+func ClaimResetToken(ctx context.Context, tokenID uuid.UUID) (userID uuid.UUID, claimed bool, err error) {
+	userID, claimed, err = pgexec.QueryOne(ctx, `
+		UPDATE password_reset_tokens SET used = true
+		WHERE id = $1 AND used = false AND expires_at > NOW()
+		RETURNING user_id`, func(r pgexec.Row) (id uuid.UUID, err error) {
+		err = r.Scan(&id)
 		return
+	}, tokenID)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "models/ClaimResetToken Failed to claim reset token err: %+v", err)
 	}
-
 	return
 }
 
-// InvalidateAllTokensForUser marks all unused tokens for a user as used (e.g., after password reset)
-func InvalidateAllTokensForUser(userID uuid.UUID) (err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), postgresInit.DBConn.DBTimeout)
-	defer cancel()
-
-	query := `UPDATE password_reset_tokens SET used = true WHERE user_id = $1 AND used = false`
-
-	_, err = postgresInit.DBConn.SqlDB.ExecContext(ctx, query, userID)
+// InvalidateAllTokensForUser marks every unused reset token of the account
+// used, as a reset does. Made with a ctx in pgexec.InTx, it is part of that
+// transaction.
+func InvalidateAllTokensForUser(ctx context.Context, userID uuid.UUID) error {
+	_, err := pgexec.Exec(ctx, `UPDATE password_reset_tokens SET used = true WHERE user_id = $1 AND used = false`, userID)
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"models/InvalidateAllTokensForUser Failed to invalidate tokens err: %+v",
-			err)
-		return
+		helpers.LogErrorWithContext(ctx, "models/InvalidateAllTokensForUser Failed to invalidate tokens err: %+v", err)
 	}
-
-	return
+	return err
 }

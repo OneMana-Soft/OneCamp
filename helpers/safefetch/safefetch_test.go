@@ -388,3 +388,33 @@ func TestNumbersNeverReachTheResolver(t *testing.T) {
 		t.Errorf("looked up %v and dialled %v; a numeric host is never resolved", f.lookups, f.dialled)
 	}
 }
+
+// A link from a message is a page (chat P4): with WebPortsOnly a fetch keeps
+// to 80 and 443, where it starts and at every redirect, and the 8080 and 8443
+// that docs' previews allow are refused before anything is dialled there.
+func TestWebPortsOnlyRefusesEveryOtherPortAtTheStartAndAtEachRedirect(t *testing.T) {
+	f := useFakeNet(t)
+	f.name("page.test", addrs(pub))
+	f.serve(t, pub, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://page.test:8080/admin", http.StatusFound)
+	}))
+	for _, raw := range []string{"http://page.test:8080/", "https://page.test:8443/", "http://page.test:22/"} {
+		if _, err := Fetch(context.Background(), raw, Options{WebPortsOnly: true}); !errors.Is(err, ErrPort) {
+			t.Errorf("%s: %v; want ErrPort", raw, err)
+		}
+	}
+	if len(f.dialled) != 0 {
+		t.Fatalf("dialled %v before refusing the port", f.dialled)
+	}
+	if _, err := Fetch(context.Background(), "http://page.test/", Options{WebPortsOnly: true}); !errors.Is(err, ErrPort) {
+		t.Fatalf("a redirect to :8080: %v; want ErrPort", err)
+	}
+	if len(f.dialled) != 1 || f.dialled[0] != pub+":80" {
+		t.Errorf("dialled %v; want only the first request, on 80", f.dialled)
+	}
+	// Without it, a docs preview still follows to 8080 as before.
+	f.dialled = nil
+	if _, err := Fetch(context.Background(), "http://page.test:8080/", Options{}); errors.Is(err, ErrPort) {
+		t.Errorf("8080 without WebPortsOnly: %v; it stays allowed for docs", err)
+	}
+}

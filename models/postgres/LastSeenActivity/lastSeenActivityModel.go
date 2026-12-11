@@ -32,24 +32,3 @@ func CreateOrUpdateLastSeenActivity(query string, userID uuid.UUID, lastSeenActi
 
 	return
 }
-
-func GetLastSeenActivityByUserId(query string, userID uuid.UUID) (lastSeenActivityTime time.Time, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), postgresInit.DBConn.DBTimeout)
-	defer cancel()
-	err = postgresInit.DBConn.SqlDB.QueryRowContext(
-		ctx,
-		query,
-		userID,
-	).Scan(&lastSeenActivityTime)
-	if err != nil {
-		// Log error only if it's not "no rows" as it's expected for new users
-		if err.Error() != "sql: no rows in result set" {
-			helpers.LogErrorWithContext(ctx,
-				"models/GetLastSeenActivityByUserId Failed to get last seen activity err: %+v",
-				err)
-		}
-		return
-	}
-
-	return
-}

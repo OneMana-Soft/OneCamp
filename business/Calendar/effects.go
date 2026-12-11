@@ -57,8 +57,48 @@ func legacyInput(e *models.Event, guests []string) adapter.CreateOrUpdateEventIn
 
 type liveEffects struct{ s *service }
 
+// The one-event copy's writes at Google: the copy "Add to Google Calendar
+// too" makes, and its later change, delete and a guest leaving it. Swapped
+// in tests.
+var (
+	copyToGoogle   = integrationBusiness.SyncEventToGoogleCalendar
+	changeAtGoogle = integrationBusiness.UpdateGoogleCalendarEvent
+	deleteAtGoogle = integrationBusiness.DeleteGoogleCalendarEvent
+	leaveAtGoogle  = integrationBusiness.RemoveAttendeeFromGoogleCalendarEvent
+)
+
+// syncKeeps is whether two-way Google sync writes e at Google: its owner's
+// Google link carries e's calendar (googleSyncSends). Its push takes the
+// one-event copy over on the primary calendar, or deletes it once e is on
+// another (pushOne's copiedTo), so the copy's own writes stop and Google
+// hears of e once.
+func (l liveEffects) syncKeeps(ctx context.Context, e *models.Event) bool {
+	_, _, ok := l.s.googleSyncSends(ctx, e)
+	return ok
+}
+
+// syncDeletes is whether two-way sync sends e's delete to Google: it carries
+// e and keeps where e is there. It never sends the delete of an event it
+// never sent (changedToPush), so a copy it hasn't taken over yet is deleted
+// by the copy's own delete (CR-782 F2).
+func (l liveEffects) syncDeletes(ctx context.Context, e *models.Event) bool {
+	link, _, ok := l.s.googleSyncSends(ctx, e)
+	if !ok {
+		return false
+	}
+	refs, err := l.s.ledger.refsAmong(ctx, link.ID, []uuid.UUID{e.ID})
+	_, held := refs[e.ID]
+	return err == nil && held
+}
+
+// created makes the one-event copy "Add to Google Calendar too" asks for,
+// unless two-way sync sends e to Google already: its sync entry (this same
+// change's) makes it there once (F2).
 func (l liveEffects) created(ctx context.Context, who *model.UserInfo, e *models.Event, guests []string, syncToGoogle bool) {
 	if !syncToGoogle {
+		return
+	}
+	if _, _, sent := l.s.googleSyncSends(ctx, e); sent {
 		return
 	}
 	in, user, id := legacyInput(e, guests), *who, e.ID
@@ -66,7 +106,7 @@ func (l liveEffects) created(ctx context.Context, who *model.UserInfo, e *models
 	helpers.GoSafeNamed("business/Calendar/googleCreate", func() {
 		ctx, cancel := outbound(ctx)
 		defer cancel()
-		if err := integrationBusiness.SyncEventToGoogleCalendar(ctx, id, in, &user, true); err != nil {
+		if err := copyToGoogle(ctx, id, in, &user, true); err != nil {
 			helpers.LogErrorWithContext(ctx, "business/Calendar: event %s wasn't copied to Google: %v", id, err)
 		}
 	})
@@ -75,13 +115,13 @@ func (l liveEffects) created(ctx context.Context, who *model.UserInfo, e *models
 // updated follows a change: Google's copy, and the booking it may be. Guests
 // taken off are told with everyone else a change is for (notify.go).
 func (l liveEffects) updated(ctx context.Context, who *model.UserInfo, before, after *models.Event, guestsBefore, guestsAfter []models.Attendee, guestsSent bool, removed []string) {
-	if gid := before.GoogleEventID; gid != "" {
+	if gid := before.GoogleEventID; gid != "" && !l.syncKeeps(ctx, before) {
 		in, user, id := legacyInput(after, guestIDs(guestsAfter)), *who, after.ID
 		in.Title = l.s.titler(ctx, subjectOf(who), []*models.Event{after})(after)
 		helpers.GoSafeNamed("business/Calendar/googleUpdate", func() {
 			ctx, cancel := outbound(ctx)
 			defer cancel()
-			err := integrationBusiness.UpdateGoogleCalendarEvent(ctx, gid, in, &user, guestsSent)
+			err := changeAtGoogle(ctx, gid, in, &user, guestsSent)
 			var gone *integrationBusiness.GCalEventGoneError
 			if errors.As(err, &gone) {
 				// Deleted on Google: forget the copy, so later edits stop
@@ -97,12 +137,12 @@ func (l liveEffects) updated(ctx context.Context, who *model.UserInfo, before, a
 }
 
 func (l liveEffects) deleted(ctx context.Context, who *model.UserInfo, e *models.Event, guests []models.Attendee) {
-	if gid := e.GoogleEventID; gid != "" {
+	if gid := e.GoogleEventID; gid != "" && !l.syncDeletes(ctx, e) {
 		user := *who
 		helpers.GoSafeNamed("business/Calendar/googleDelete", func() {
 			ctx, cancel := outbound(ctx)
 			defer cancel()
-			if err := integrationBusiness.DeleteGoogleCalendarEvent(ctx, gid, &user); err != nil {
+			if err := deleteAtGoogle(ctx, gid, &user); err != nil {
 				helpers.LogErrorWithContext(ctx, "business/Calendar: Google's copy of an event wasn't deleted: %v", err)
 			}
 		})
@@ -112,7 +152,7 @@ func (l liveEffects) deleted(ctx context.Context, who *model.UserInfo, e *models
 
 func (l liveEffects) left(ctx context.Context, who *model.UserInfo, e *models.Event) {
 	gid := e.GoogleEventID
-	if gid == "" {
+	if gid == "" || l.syncKeeps(ctx, e) {
 		return
 	}
 	leaver, organiser := who.UserPostgresInfo.EmailID, e.CreatedBy
@@ -125,7 +165,7 @@ func (l liveEffects) left(ctx context.Context, who *model.UserInfo, e *models.Ev
 			helpers.LogErrorWithContext(ctx, "business/Calendar: a guest leaving wasn't sent to Google: the organiser couldn't be read: %v", err)
 			return
 		}
-		if err := integrationBusiness.RemoveAttendeeFromGoogleCalendarEvent(ctx, gid, leaver, &model.UserInfo{UserPostgresInfo: *creator}); err != nil {
+		if err := leaveAtGoogle(ctx, gid, leaver, &model.UserInfo{UserPostgresInfo: *creator}); err != nil {
 			helpers.LogErrorWithContext(ctx, "business/Calendar: a guest leaving wasn't sent to Google: %v", err)
 		}
 	})

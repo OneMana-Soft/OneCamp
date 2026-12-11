@@ -150,7 +150,7 @@ func PlanWeek(ctx context.Context, who *userModels.UserInfo, in PlanInput, now t
 	}
 	asker := who.UserDgraphInfo.Uuid
 	// Two weeks read: next week's whole when this one is over.
-	people, _, read, err := readPeople(ctx, asker, []string{asker}, now, now.Add(maxRange), in.Hours)
+	people, _, read, err := readPeople(ctx, asker, []string{asker}, now, now.Add(maxRange), calendarBusiness.SearchedHours{Hours: in.Hours}, calendarBusiness.WorkingHours{}, nil)
 	if err != nil {
 		return nil, err
 	}

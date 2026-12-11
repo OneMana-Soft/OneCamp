@@ -53,8 +53,7 @@ const (
 	handoffGroup      = "listeners"
 	// handoffAliveKey is set by every process that drains, and lapses when
 	// none does: the system check reads it.
-	handoffAliveKey   = "events:handoff:alive"
-	handoffDonePrefix = "events:handoff:done:"
+	handoffAliveKey = "events:handoff:alive"
 )
 
 // The drain's numbers.
@@ -74,7 +73,8 @@ var (
 	// hold a slot for ever.
 	handoffWaitMax = 10 * time.Minute
 	handoffSlots   = 16
-	// handoffOpenFor is how long a task's open mark (handedOffEvent.OpenTask)
+	// handoffOpenFor is how long what the dispatching write read of the store
+	// (its task's open mark, a project without a cycle schedule: helpers.Marks)
 	// holds on the far side: a worker takes a fresh entry in well under a
 	// second. One that takes it later (none was running, or all were busy)
 	// reads the task's restriction, which may have been set while it waited.
@@ -92,104 +92,76 @@ func HandEventsToWorkers() (undo func()) {
 	return func() { handingOff.Store(false) }
 }
 
-// handedOffEvent is one event as it crosses: what happened, when, the context
-// the listeners read (handoffOrigin, OpenTask), and the event's own data, as
-// JSON (a list arrives as []interface{}, which every listener reads).
+// handoffVersion is the shape of the entries this build writes. 2: Origin is
+// every mark of the dispatching context (helpers.Marks), the token's among
+// them. 1 carried where an event's words came from and its action, and its
+// task's open mark beside them (OpenTask).
+const handoffVersion = 2
+
+// handedOffEvent is one event as it crosses: what happened, when, the marks
+// of the context it was dispatched on, which the listeners read (Origin), and
+// the event's own data, as JSON (a list arrives as []interface{}, which every
+// listener reads).
 type handedOffEvent struct {
-	V      int           `json:"v"`
-	Kind   string        `json:"kind"`
-	At     time.Time     `json:"at"`
-	Origin handoffOrigin `json:"origin"`
-	// OpenTask is the event's own task when the dispatching context marks it
-	// open (helpers.WithOpenTasks: one of a batch just made), so the workers
-	// needn't read its restriction either. Only that task's mark crosses: a
-	// batch of n tasks is n events, and each would carry all n.
+	V    int       `json:"v"`
+	Kind string    `json:"kind"`
+	At   time.Time `json:"at"`
+	// Origin is every mark the dispatching context had, so the listeners on
+	// the workers hear the event as the listeners of one process do: one that
+	// came from GitHub or a public form is no member's ask, an agent given a
+	// task through an API token is held to a member's powers. Of the tasks the
+	// context marks open (helpers.WithOpenTasks: a batch just made), only the
+	// event's own crosses: a batch of n tasks is n events, and each would
+	// carry all n. An entry of version 1 says nothing of a token, and reads as
+	// none: that is how every entry read before the token's mark crossed, so
+	// none is done worse than before an upgrade, and only an api of the old
+	// build writes one, so the last of them is taken soon after it stops.
+	// Taking them for a token's would make up a token's call, with no id or
+	// scopes, for every event and listener the backlog holds.
+	Origin helpers.Marks `json:"origin"`
+	// OpenTask is a version 1 entry's open task (Origin.OpenTasks since).
 	OpenTask string                 `json:"open_task,omitempty"`
 	Data     map[string]interface{} `json:"data"`
+	// Once is the event's own id when it can come again (DispatchDurable):
+	// the listeners' claims are on it, so a run again is heard once. Without
+	// it they are on the entry's id, which a redelivery keeps.
+	Once string `json:"once,omitempty"`
 }
 
-// handoffOrigin is what the listeners read from the dispatching context
-// besides the event (business/AIAgent eventAsker): whether its words came
-// from outside the workspace, so no member is taken to have asked for what an
-// agent does with them. A workflow's or a bulk import's events never get this
-// far (DispatchEvent).
-type handoffOrigin struct {
-	GitHub           bool `json:"github,omitempty"`
-	PublicSubmission bool `json:"public_submission,omitempty"`
-	// Door is the door a stranger's submission came through (helpers.SubmissionDoor);
-	// a handoff written before doors were named has none: a form.
-	Door       string `json:"submission_door,omitempty"`
-	AgentWrite bool   `json:"agent_write,omitempty"`
-	// Action is the action the event is one of (helpers.WithOrigin), so
-	// what the rule runs it sets going tell is told together there too.
-	Action string `json:"action,omitempty"`
-}
-
-func originOf(ctx context.Context) handoffOrigin {
-	return handoffOrigin{
-		GitHub:           helpers.IsGitHubOrigin(ctx),
-		PublicSubmission: helpers.IsPublicSubmission(ctx),
-		Door:             helpers.SubmissionDoor(ctx),
-		AgentWrite:       helpers.IsAgentWrite(ctx),
-		Action:           actionOf(ctx),
-	}
-}
-
-// actionOf is the action ctx is one of, or "".
-func actionOf(ctx context.Context) string {
-	id, _ := helpers.OriginOf(ctx)
-	return id
-}
-
-// context is the dispatching context's flags again, on a fresh context.
-func (o handoffOrigin) context() context.Context {
-	ctx := context.Background()
-	if o.GitHub {
-		ctx = helpers.WithGitHubOrigin(ctx)
-	}
-	if o.PublicSubmission {
-		ctx = helpers.WithSubmissionDoor(ctx, o.Door)
-	}
-	if o.AgentWrite {
-		ctx = helpers.WithAgentWrite(ctx)
-	}
-	return helpers.WithOrigin(ctx, o.Action)
-}
-
-// openTaskOf is the task data names (taskOfEvent) when ctx marks it open, or "".
-func openTaskOf(ctx context.Context, data map[string]interface{}) string {
-	if task := taskOfEvent(data); helpers.TasksOpen(ctx, task) {
-		return task
-	}
-	return ""
+// handedOff is the entry that hands an event dispatched on ctx to the workers.
+func handedOff(ctx context.Context, eventType string, data map[string]interface{}, once string) handedOffEvent {
+	return handedOffEvent{V: handoffVersion, Kind: eventType, At: time.Now().UTC(),
+		Origin: helpers.MarksOf(ctx, taskOfEvent(data)), Data: data, Once: once}
 }
 
 // context is the context the listeners get on the far side: the dispatching
-// context's flags, and its mark on the event's own task while the entry is
-// fresh (handoffOpenFor).
+// context's marks on a fresh one. What its write read of the store (the
+// event's task open) holds while the entry is fresh (handoffOpenFor).
 func (ev handedOffEvent) context(now time.Time) context.Context {
-	ctx := ev.Origin.context()
-	if task, err := uuid.Parse(ev.OpenTask); err == nil && now.Sub(ev.At) <= handoffOpenFor {
-		ctx = helpers.WithOpenTasks(ctx, task)
+	origin := ev.Origin
+	if task, err := uuid.Parse(ev.OpenTask); err == nil && ev.V < 2 {
+		origin.OpenTasks = append(origin.OpenTasks, task)
 	}
-	return ctx
+	return origin.Context(context.Background(), now.Sub(ev.At) <= handoffOpenFor)
 }
 
 // handOff sends the event to the workers when this process hands its events
 // over, and says whether it did; when it doesn't, the caller runs the
-// listeners here.
-func handOff(ctx context.Context, eventType string, data map[string]interface{}) bool {
+// listeners here. An error says the workers weren't given it: an event that
+// can come again (once) is then run again.
+func handOff(ctx context.Context, eventType string, data map[string]interface{}, once string) (bool, error) {
 	if !handingOff.Load() {
-		return false
+		return false, nil
 	}
-	if err := enqueueEvent(ctx, eventType, data); err != nil {
-		helpers.LogErrorWithContext(ctx, "business/Webhook could not hand %s to the workers, so no agent, workflow or bridge will see it err: %+v", eventType, err)
+	if err := enqueueEvent(ctx, eventType, data, once); err != nil {
+		helpers.LogErrorWithContext(ctx, "business/Webhook could not hand %s to the workers, so no agent, workflow or bridge will see it unless it is run again err: %+v", eventType, err)
+		return true, err
 	}
-	return true
+	return true, nil
 }
 
-func enqueueEvent(ctx context.Context, eventType string, data map[string]interface{}) error {
-	body, err := json.Marshal(handedOffEvent{V: 1, Kind: eventType, At: time.Now().UTC(), Origin: originOf(ctx), OpenTask: openTaskOf(ctx, data), Data: data})
+func enqueueEvent(ctx context.Context, eventType string, data map[string]interface{}, once string) error {
+	body, err := json.Marshal(handedOff(ctx, eventType, data, once))
 	if err != nil {
 		return err
 	}
@@ -365,39 +337,22 @@ func (d *eventDrain) handle(ctx context.Context, m redis.XMessage) {
 	stop := d.keepClaimed(ctx, m.ID)
 	defer stop()
 
-	doneKey := handoffDonePrefix + m.ID
-	done, err := d.c.HGetAll(ctx, doneKey).Result()
-	if err != nil {
-		helpers.LogErrorWithContext(ctx, "business/Webhook event drain could not read which listeners had %s, leaving it for later err: %+v", m.ID, err)
-		return
+	// The listeners' claims are on the event's own id when it can come again,
+	// else on this entry's, which a redelivery keeps (listenerClaims.go).
+	once := ev.Once
+	if once == "" {
+		once = "entry:" + m.ID
 	}
 	evCtx := ev.context(time.Now())
 	// A restricted task's events reach only the listeners that may be told
 	// of them (RegisterEventListenerSeeingRestricted), as in-process.
-	restricted := restrictedTaskEvent(evCtx, ev.Data)
-	var wg sync.WaitGroup
-	var failed atomic.Int32
-	for _, l := range currentListeners() {
-		if done[l.name] != "" || (restricted && !l.seesRestricted) {
-			continue
-		}
-		wg.Add(1)
-		helpers.GoSafeNamed("business/Webhook/eventHandoff:handle", func() {
-			defer wg.Done()
-			if !runListener(evCtx, l, ev) {
-				failed.Add(1)
-				return
-			}
-			pipe := d.c.TxPipeline()
-			pipe.HSet(ctx, doneKey, l.name, "1")
-			pipe.Expire(ctx, doneKey, 24*time.Hour)
-			if _, err := pipe.Exec(ctx); err != nil {
-				helpers.LogErrorWithContext(ctx, "business/Webhook event drain could not record that %s had %s err: %+v", l.name, m.ID, err)
-			}
-		})
-	}
+	run, held := claimed(evCtx, once, toHear(currentListeners(), restrictedTaskEvent(evCtx, ev.Data)))
+	var failed int
 	all := make(chan struct{})
-	helpers.GoSafeNamed("business/Webhook/eventHandoff:handle", func() { wg.Wait(); close(all) })
+	helpers.GoSafeNamed("business/Webhook/eventHandoff:handle", func() {
+		defer close(all)
+		failed = hear(evCtx, once, run, ev.Kind, ev.Data, "business/Webhook/eventHandoff:handle")
+	})
 	select {
 	case <-all:
 	case <-time.After(handoffWaitMax):
@@ -406,7 +361,10 @@ func (d *eventDrain) handle(ctx context.Context, m redis.XMessage) {
 	case <-ctx.Done():
 		return
 	}
-	if failed.Load() > 0 {
+	// One that panicked gave its claim back, and one another run holds is that
+	// run's to settle: either way the entry stays pending, to be delivered
+	// again (sweep) until every listener has had it.
+	if failed > 0 || held > 0 {
 		return
 	}
 	d.finish(ctx, m.ID)
@@ -414,23 +372,21 @@ func (d *eventDrain) handle(ctx context.Context, m redis.XMessage) {
 
 // runListener runs one listener, and says whether it returned rather than
 // panicked.
-func runListener(ctx context.Context, l namedListener, ev handedOffEvent) (ok bool) {
+func runListener(ctx context.Context, l namedListener, eventType string, data map[string]interface{}) (ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			helpers.LogErrorWithContext(ctx, "business/Webhook listener %s panicked on %s: %v", l.name, ev.Kind, r)
+			helpers.LogErrorWithContext(ctx, "business/Webhook listener %s panicked on %s: %v", l.name, eventType, r)
 			ok = false
 		}
 	}()
-	l.fn(ctx, ev.Kind, ev.Data)
+	l.fn(ctx, eventType, data)
 	return true
 }
 
-// finish acknowledges an entry and forgets which listeners had it.
+// finish acknowledges an entry. Which listeners had it is in their claims,
+// which lapse by themselves.
 func (d *eventDrain) finish(ctx context.Context, id string) {
-	pipe := d.c.TxPipeline()
-	pipe.XAck(ctx, handoffStream, handoffGroup, id)
-	pipe.Del(ctx, handoffDonePrefix+id)
-	if _, err := pipe.Exec(ctx); err != nil {
+	if err := d.c.XAck(ctx, handoffStream, handoffGroup, id).Err(); err != nil {
 		helpers.LogErrorWithContext(ctx, "business/Webhook event drain could not acknowledge %s err: %+v", id, err)
 	}
 }

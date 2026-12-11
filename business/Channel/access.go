@@ -21,7 +21,7 @@ func CanRead(channel *dgraphStruct.DgraphChannel) bool {
 	if channel.IsMember > 0 || channel.IsAdmin > 0 {
 		return true
 	}
-	return channel.IsPrivate != nil && !*channel.IsPrivate
+	return !IsPrivate(channel)
 }
 
 // PostReadableIn reports whether post may be shown to someone who asked for it
@@ -72,7 +72,7 @@ func IsPublic(ctx context.Context, userUUID, channelID string) (bool, error) {
 	if err != nil || ch == nil {
 		return false, err
 	}
-	return ch.IsPrivate != nil && !*ch.IsPrivate, nil
+	return !IsPrivate(ch), nil
 }
 
 // readAs is the channel as the person with userUUID sees it, or nil when they

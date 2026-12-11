@@ -347,7 +347,7 @@ func writeReportSection(sb *strings.Builder, heading string, items []*dgraphStru
 		}
 		due := ""
 		if it.DueAt != nil {
-			due = " (due " + it.DueAt.Format("2006-01-02") + ")"
+			due = " (due " + memoryDueDay(*it.DueAt).String() + ")"
 		}
 		sb.WriteString("<p>• ")
 		sb.WriteString(line)

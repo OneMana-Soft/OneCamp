@@ -29,6 +29,8 @@ var revokeSettles = []struct {
 	// A board unshared, made private, deleted.
 	{"business/Board/boardBusiness.go", "UpdateBoardPermissions", "SettleBoardSearch"},
 	{"business/Board/boardBusiness.go", "UpdateBoard", "SettleBoardSearch"},
+	// A person's role taken by the sweep once their end has passed.
+	{"business/Board/accessEnds.go", "EndAccess", "SettleBoardSearch"},
 	// DeleteBoard and DiscardBoard (a scratch board, CR-247 F2) both delete through deleteBoard.
 	{"business/Board/boardBusiness.go", "deleteBoard", "settleBoardDelete"},
 }

@@ -54,20 +54,22 @@ func ProgressOf(t *dgraphStruct.DgraphTask) TaskProgress {
 // Burndown is a cycle's (or a release's) work by day, in the reader's zone.
 // Scope and Remaining run only up to today, or to the day it was completed;
 // Ideal is an even pace from the first day's scope to nothing by the end of
-// its last day (null when it has none: a release with no target day). The
-// hour series are null unless some task has an estimate, and the point
-// series unless the project estimates in points.
+// its last day (left out when it has none: a release with no target day).
+// The hour series are left out unless some task has an estimate, and the
+// point series unless the project estimates in points: omitzero, so
+// WriteJSON's nil-list-as-[] pass doesn't turn "does not apply" into an
+// empty series (the web offers a unit only when its series is there).
 type Burndown struct {
 	Days            []string  `json:"days"`
 	Scope           []int     `json:"scope"`
 	Remaining       []int     `json:"remaining"`
-	Ideal           []float64 `json:"ideal"`
-	ScopeHours      []float64 `json:"scope_hours"`
-	RemainingHours  []float64 `json:"remaining_hours"`
-	IdealHours      []float64 `json:"ideal_hours"`
-	ScopePoints     []float64 `json:"scope_points"`
-	RemainingPoints []float64 `json:"remaining_points"`
-	IdealPoints     []float64 `json:"ideal_points"`
+	Ideal           []float64 `json:"ideal,omitzero"`            // null = does not apply
+	ScopeHours      []float64 `json:"scope_hours,omitzero"`      // null = does not apply
+	RemainingHours  []float64 `json:"remaining_hours,omitzero"`  // null = does not apply
+	IdealHours      []float64 `json:"ideal_hours,omitzero"`      // null = does not apply
+	ScopePoints     []float64 `json:"scope_points,omitzero"`     // null = does not apply
+	RemainingPoints []float64 `json:"remaining_points,omitzero"` // null = does not apply
+	IdealPoints     []float64 `json:"ideal_points,omitzero"`     // null = does not apply
 	// Tasks in the cycle, Done of them (cancelled ones aren't), Open still to
 	// do, and Estimated with an estimate; Hours is their estimates added up.
 	// Pointed have points, and Points is what they all count as.

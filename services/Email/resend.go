@@ -24,12 +24,12 @@ const resendAPIURL = "https://api.resend.com/emails"
 // which matters when the worker drains a queue burst.
 var SharedHTTPClient = &http.Client{Timeout: 15 * time.Second}
 
-// IsEmailEnabled is the global feature flag. The whole notification email
-// system is a no-op when this returns false: the dispatcher, queue inserts,
-// worker, and digest scheduler all check it. An operator who deploys
-// OneCamp without a sending key gets exactly zero email-related behaviour:
-// no rows inserted, no goroutines started, no log noise beyond a one-time
-// startup notice.
+// IsEmailEnabled is whether a sending key is set at all (Admin > Email or
+// RESEND_API_KEY): the key, not the send rule. Whether mail goes out is
+// EssentialEmailEnabled (invitations, resets) or NotificationEmailEnabled
+// (everything else), which the public demo turns off whatever key is set;
+// ask those. This only says why they are off: no key, or the demo
+// (BootLine, the "email" system check).
 func IsEmailEnabled() bool {
 	return apiKeyFrom() != ""
 }
@@ -249,23 +249,6 @@ func (b *senderTokenBucket) take(ctx context.Context) error {
 	}
 }
 
-// SendEmail keeps the legacy fire-and-forget signature for the existing
-// password-reset and invitation flows. Internally it delegates to SendEmailWithOptions
-// so the new throttling and retry behaviour applies to those paths too.
-func SendEmail(ctx context.Context, from string, to string, subject string, htmlBody string, textBody ...string) error {
-	opts := SendOptions{
-		From:    from,
-		To:      to,
-		Subject: subject,
-		HTML:    htmlBody,
-	}
-	if len(textBody) > 0 && textBody[0] != "" {
-		opts.Text = textBody[0]
-	}
-	_, err := SendEmailWithOptions(ctx, opts)
-	return err
-}
-
 // SendEmailWithOptions performs a single Resend API call honouring rate
 // limits and basic deliverability headers. Callers that need retries should
 // wrap this and persist their state in the email queue (the worker does this).
@@ -291,10 +274,10 @@ func SendEmailWithOptions(ctx context.Context, opt SendOptions) (SendResult, err
 	// addresses like "noreply@" (empty domain) produce a 422 that is hard
 	// to diagnose in production.
 	if _, err := mail.ParseAddress(opt.From); err != nil {
-		return SendResult{}, fmt.Errorf("%w %q: %v", ErrBadSender, opt.From, err)
+		return SendResult{}, fmt.Errorf("%w %s: %s", ErrBadSender, helpers.AddressTag(opt.From), helpers.ScrubAddresses(err.Error()))
 	}
 	if _, err := mail.ParseAddress(opt.To); err != nil {
-		return SendResult{}, fmt.Errorf("%w %q: %v", ErrBadRecipient, opt.To, err)
+		return SendResult{}, fmt.Errorf("%w %s: %s", ErrBadRecipient, helpers.AddressTag(opt.To), helpers.ScrubAddresses(err.Error()))
 	}
 	if !Deliverable(ctx, opt.To) {
 		return SendResult{}, ErrUndeliverable
@@ -378,24 +361,28 @@ func SendEmailWithOptions(ctx context.Context, opt SendOptions) (SendResult, err
 	if resp.StatusCode >= 400 {
 		// Treat 401/403/404 (auth or domain misconfig) and 422 (invalid
 		// payload) as terminal so the worker can give up. 429 / 5xx are
-		// transient and the worker should back off + retry.
-		errStr := fmt.Sprintf("resend API returned status %d: %s", resp.StatusCode, respBody.String())
+		// transient and the worker should back off + retry. The answer can
+		// quote an address (the account's own, when it may send only to it),
+		// and every caller logs the error, so its addresses go as tags.
+		body := helpers.ScrubAddresses(respBody.String())
+		errStr := fmt.Sprintf("resend API returned status %d: %s", resp.StatusCode, body)
 		helpers.LogErrorWithContext(ctx,
-			"services/Email/SendEmailWithOptions failed status=%d body=%s", resp.StatusCode, respBody.String())
+			"services/Email/SendEmailWithOptions failed status=%d body=%s", resp.StatusCode, body)
 		var refused resendResponse
 		_ = json.Unmarshal(respBody.Bytes(), &refused)
 		return SendResult{}, &SendError{
 			StatusCode: resp.StatusCode,
 			Message:    errStr,
 			Terminal:   isTerminalStatus(resp.StatusCode),
-			Detail:     strings.TrimSpace(refused.Message),
+			Detail:     helpers.ScrubAddresses(strings.TrimSpace(refused.Message)),
 		}
 	}
 
 	var parsed resendResponse
 	_ = json.Unmarshal(respBody.Bytes(), &parsed)
+	// The kind, not the subject, which can carry a person's name.
 	helpers.LogInfoWithContext(ctx,
-		"services/Email/SendEmailWithOptions sent to=%s subject=%q id=%s", opt.To, opt.Subject, parsed.ID)
+		"services/Email/SendEmailWithOptions sent to=%s tags=%v id=%s", helpers.AddressTag(opt.To), opt.Tags, parsed.ID)
 
 	return SendResult{MessageID: parsed.ID}, nil
 }
@@ -489,7 +476,11 @@ func SendPasswordResetEmail(ctx context.Context, to string, senderEmail string, 
 
 	textBody := fmt.Sprintf("Reset your OneCamp password\n\nWe received a request to reset your password. Open the link below to set a new password:\n\n%s\n\nThis link expires in 1 hour. If you didn't request this, you can safely ignore this email.", resetLink)
 
-	return SendEmail(ctx, senderEmail, to, subject, htmlBody, textBody)
+	_, err := SendEmailWithOptions(ctx, SendOptions{
+		From: senderEmail, To: to, Subject: subject, HTML: htmlBody, Text: textBody,
+		Tags: map[string]string{"kind": "password_reset"},
+	})
+	return err
 }
 
 // resendTagText makes a tag name or value one Resend accepts: ASCII letters,

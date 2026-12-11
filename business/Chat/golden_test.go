@@ -103,7 +103,7 @@ func recordChatSinks(t *testing.T, stored *dgraphStruct.DgraphChat, storedErr er
 		rec.access = append(rec.access, accessCall{kind, id, change, append([]string(nil), people...)})
 		rec.mu.Unlock()
 	}
-	notifyChat = func(_ context.Context, title, body, sender, grp string, mentions []*dgraphStruct.DgraphUser, chat, username string, _ *string, replyTo string, tell outboxBusiness.Told) {
+	notifyChat = func(_ context.Context, title, body, sender, grp string, mentions []*dgraphStruct.DgraphUser, chat, username string, _ *string, replyTo string, tell *outboxBusiness.Notices) {
 		var ids []string
 		for _, m := range mentions {
 			ids = append(ids, m.Uuid)
@@ -127,6 +127,13 @@ func recordChatSinks(t *testing.T, stored *dgraphStruct.DgraphChat, storedErr er
 		rec.mu.Lock()
 		rec.events = append(rec.events, event)
 		rec.mu.Unlock()
+	}
+	// The events sink's way out records what the fan-out's does.
+	pDurable := dispatchChatDurable
+	t.Cleanup(func() { dispatchChatDurable = pDurable })
+	dispatchChatDurable = func(ctx context.Context, _ uuid.UUID, name string, data map[string]interface{}) error {
+		dispatchChatEvent(ctx, name, data)
+		return nil
 	}
 	firstTime = func(context.Context, outboxBusiness.Event, string, string) bool { return true }
 	readChat = func(context.Context, string) (*dgraphStruct.DgraphChat, error) { return stored, storedErr }

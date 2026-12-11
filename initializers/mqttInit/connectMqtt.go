@@ -9,12 +9,12 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	userDomain "github.com/akashc777/OneCamp/domain/User"
 	"github.com/akashc777/OneCamp/helpers"
-	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	mqttStruct "github.com/akashc777/OneCamp/models/mqtt"
 	MQTT "github.com/eclipse/paho.mqtt.golang"
 	"github.com/golang-jwt/jwt/v5"
@@ -34,6 +34,9 @@ type MqttConfig struct {
 
 type mqttClientConnect struct {
 	ClientUserName string `json:"username"`
+	ClientID       string `json:"clientid"`
+	// Reason is why the broker ended the session (a disconnect's only).
+	Reason string `json:"reason"`
 }
 
 var MqttClient MQTT.Client
@@ -42,13 +45,6 @@ var MqttClient MQTT.Client
 // to answer. A bare token.Wait() waits for ever: with the broker slow or gone,
 // every publish's goroutine stayed parked, one per message, until it came back.
 const PublishWait = 10 * time.Second
-
-var userLocks sync.Map
-
-func getUserLock(userID string) *sync.Mutex {
-	lock, _ := userLocks.LoadOrStore(userID, &sync.Mutex{})
-	return lock.(*sync.Mutex)
-}
 
 // How the broker connection is made and kept. Variables so tests can shorten
 // them; nothing else changes them.
@@ -286,6 +282,30 @@ func subscribeClientEvents(client MQTT.Client) {
 	}
 }
 
+// The presence writes and the device update's publish, seams for the
+// handlers' tests.
+var (
+	connectDevice    = userDomain.ConnectDevice
+	disconnectDevice = userDomain.DisconnectDevice
+	publishDevice    = PublishUserDevice
+)
+
+// clientIDOf is the MQTT client id a broker client event is about: the
+// payload's clientid, else the client segment of its topic
+// ($SYS/brokers/<node>/clients/<client id>/connected).
+func clientIDOf(msg MQTT.Message, payloadID string) string {
+	if id := strings.TrimSpace(payloadID); id != "" {
+		return id
+	}
+	parts := strings.Split(msg.Topic(), "/")
+	for i := 0; i+2 < len(parts); i++ {
+		if parts[i] == "clients" {
+			return strings.TrimSpace(parts[i+1])
+		}
+	}
+	return ""
+}
+
 var connectMessageHandler MQTT.MessageHandler = func(client MQTT.Client, msg MQTT.Message) {
 
 	var mqttClientConnectInfo mqttClientConnect
@@ -304,51 +324,13 @@ var connectMessageHandler MQTT.MessageHandler = func(client MQTT.Client, msg MQT
 	if !ok {
 		return
 	}
-	userIdString := userUUID.String()
+	DeviceConnected(context.Background(), userUUID.String(), clientIDOf(msg, mqttClientConnectInfo.ClientID))
+}
 
-	lock := getUserLock(userIdString)
-	lock.Lock()
-	defer lock.Unlock()
-
-	ctx := context.Background()
-
-	dgraphUser, err := userDomain.GetDgraphUserInfoByUUID(ctx, userUUID.String())
-	if err != nil || dgraphUser == nil {
-		helpers.MessageLogs.ErrorLog.Printf(
-			"mqttInit/connectMessageHandler failed to get user dgraph userInfo err: %+v",
-			err)
-		return
-	}
-
-	currentCount := 0
-
-	if dgraphUser.DevicesConnected != nil {
-		currentCount = *dgraphUser.DevicesConnected
-	}
-
-	newCount := currentCount + 1
-	dgraphUserUpdated := &dgraphStruct.DgraphUser{
-		DevicesConnected: &newCount,
-		Uuid:             dgraphUser.Uuid,
-	}
-
-	_, err = userDomain.CreateOrUpdateDgraphUser(ctx, dgraphUserUpdated)
-
-	if err != nil {
-		helpers.MessageLogs.ErrorLog.Printf(
-			"mqttInit/connectMessageHandler Failed to increment device connected count err: %+v",
-			err)
-		return
-	}
-
-	mqttCreatePost := mqttStruct.MqttUserDevice{
-		Type:     mqttStruct.TYPE_UPDATE,
-		Device:   newCount,
-		UserUuid: dgraphUser.Uuid,
-	}
-
-	go PublishUserDevice(&mqttCreatePost)
-
+// DeviceConnected is a person's device connecting: userIdString names them and
+// clientID is the device's MQTT client id (clientIDOf).
+func DeviceConnected(ctx context.Context, userIdString, clientID string) {
+	deviceChanged(ctx, "DeviceConnected", userIdString, clientID, connectDevice)
 }
 
 var disconnectMessageHandler MQTT.MessageHandler = func(client MQTT.Client, msg MQTT.Message) {
@@ -360,61 +342,41 @@ var disconnectMessageHandler MQTT.MessageHandler = func(client MQTT.Client, msg 
 			err)
 		return
 	}
+	// A session ended because a new one took over its client id ("takenover":
+	// the web keeps one id per tab and its session) or replaced it
+	// ("discarded") is no device going away: the client id is still connected,
+	// and the new session's connect may have been handled first.
+	if r := mqttClientConnectInfo.Reason; r == "takenover" || r == "discarded" {
+		return
+	}
 
 	// As on connect: only a person's client is a person's device.
 	userUUID, ok := helpers.ParseMqttUsername(mqttClientConnectInfo.ClientUserName)
 	if !ok {
 		return
 	}
-	userIdString := userUUID.String()
+	DeviceDisconnected(context.Background(), userUUID.String(), clientIDOf(msg, mqttClientConnectInfo.ClientID))
+}
 
-	lock := getUserLock(userIdString)
-	lock.Lock()
-	defer lock.Unlock()
+// DeviceDisconnected is a person's device disconnecting, as DeviceConnected.
+func DeviceDisconnected(ctx context.Context, userIdString, clientID string) {
+	deviceChanged(ctx, "DeviceDisconnected", userIdString, clientID, disconnectDevice)
+}
 
-	ctx := context.Background()
-
-	dgraphUser, err := userDomain.GetDgraphUserInfoByUUID(ctx, userUUID.String())
-	if err != nil || dgraphUser == nil {
-		helpers.MessageLogs.ErrorLog.Printf(
-			"mqttInit/disconnectMessageHandler failed to get user dgraph userInfo err: %+v",
-			err)
+// deviceChanged records the device's event in the person's device set, and
+// tells their contacts' apps the set's size. It never reads or writes the
+// graph, and never forgets a profile: nothing cached carries the count.
+func deviceChanged(ctx context.Context, op, userIdString, clientID string, change func(context.Context, string, string) (int, error)) {
+	if clientID == "" {
+		helpers.MessageLogs.ErrorLog.Printf("mqttInit/%s: an event without a client id for user %s", op, userIdString)
 		return
 	}
-
-	currentCount := 0
-
-	if dgraphUser.DevicesConnected != nil {
-		currentCount = *dgraphUser.DevicesConnected
-	}
-
-	newCount := currentCount - 1
-	if newCount < 0 {
-		newCount = 0
-	}
-
-	dgraphUserUpdated := &dgraphStruct.DgraphUser{
-		DevicesConnected: &newCount,
-		Uuid:             userIdString,
-	}
-
-	_, err = userDomain.CreateOrUpdateDgraphUser(ctx, dgraphUserUpdated)
-
+	count, err := change(ctx, userIdString, clientID)
 	if err != nil {
-		helpers.MessageLogs.ErrorLog.Printf(
-			"mqttInit/disconnectMessageHandler Failed to decrement device connected count err: %+v",
-			err)
+		helpers.MessageLogs.ErrorLog.Printf("mqttInit/%s: the device set of user %s err: %+v", op, userIdString, err)
 		return
 	}
-
-	mqttCreatePost := mqttStruct.MqttUserDevice{
-		Type:     mqttStruct.TYPE_UPDATE,
-		Device:   newCount,
-		UserUuid: dgraphUser.Uuid,
-	}
-
-	go PublishUserDevice(&mqttCreatePost)
-
+	go publishDevice(&mqttStruct.MqttUserDevice{Type: mqttStruct.TYPE_UPDATE, Device: count, UserUuid: userIdString})
 }
 
 func PublishUserDevice(mqttUserStatus *mqttStruct.MqttUserDevice) {

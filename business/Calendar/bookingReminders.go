@@ -20,6 +20,7 @@ import (
 	userDgraphModels "github.com/akashc777/OneCamp/models/dgraph/User"
 	bookingModel "github.com/akashc777/OneCamp/models/postgres/Booking"
 	jobModel "github.com/akashc777/OneCamp/models/postgres/ScheduledJob"
+	model "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/akashc777/OneCamp/models/redis/registry"
 	redisStore "github.com/akashc777/OneCamp/models/redis/store"
 	"github.com/google/uuid"
@@ -180,7 +181,15 @@ func fireGuestReminder(ctx context.Context, job *jobModel.ScheduledJob) error {
 	if du == nil || helpers.IsSoftDeleted(du.DeletedAt) {
 		return nil
 	}
-	remindGuest(ctx, b, p, bookingOwnerName(du), r, now)
+	// Named as the booking's host: a round-robin booking's may not be the owner.
+	_, name, err := bookingHost(ctx, &model.UserInfo{UserPostgresInfo: model.User{Id: p.UserId}, UserDgraphInfo: *du}, bookingOwnerName(du), b)
+	if errors.Is(err, ErrNoPage) {
+		return nil // its host has left the workspace
+	}
+	if err != nil {
+		return err
+	}
+	remindGuest(ctx, b, p, name, r, now)
 	return nil
 }
 

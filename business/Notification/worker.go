@@ -138,19 +138,52 @@ var sendEmail = emailService.SendEmailWithOptions
 var retryLater = emailQueueModels.RetryLater
 
 // processBatch claims what is due, with each batched row's window-mates, and
-// settles it.
+// settles it. The claim closes what the person no longer wants (stillWanted).
 func processBatch(shutdownCtx context.Context) {
-	items, err := emailQueueModels.FetchAndLockPending(batchSize, claimMates)
-	if err != nil || len(items) == 0 {
+	items, closed, err := emailQueueModels.FetchAndLockPending(batchSize, claimMates, stillWanted)
+	if err != nil || len(items)+len(closed) == 0 {
 		return
 	}
-	settle(shutdownCtx, items)
+	settle(shutdownCtx, items, closed)
+}
+
+// Why the claim closes a row (stillWanted): its person was removed, or turned
+// their email off (in their settings or by an email's unsubscribe link), or
+// turned that kind off, since it was queued; or their settings can't be read.
+const (
+	whyRemoved    = "no longer in the workspace"
+	whyEmailOff   = "email is turned off"
+	whyKindOff    = "this kind of email is turned off"
+	whyUnreadable = "settings unreadable"
+)
+
+// stillWanted is the person's side of the send, asked at the claim with who
+// they are now (the claim reads them in its own statements): why it.To no
+// longer wants the row, or "" when they do. Someone removed is sent nothing,
+// and settings that can't be read close this row alone (fail closed). With
+// no settings row they have the defaults, every switch on. Otherwise it is
+// the enqueue's own rule, whyUnwanted. Pure.
+func stillWanted(it *emailQueueModels.QueueItem) string {
+	why := ""
+	switch p := it.To.Prefs; {
+	case it.To.Removed:
+		why = whyRemoved
+	case it.To.Unreadable:
+		why = whyUnreadable
+	case p != nil:
+		why = whyUnwanted(EventType(it.EventType), it.To.Requested, p)
+	}
+	if why == "" {
+		return ""
+	}
+	return "suppressed: " + why
 }
 
 // settle asks every claimed row again (recheck.go) and sends what still
 // holds: a person's batched rows as one email (batch.go), any other row as
-// its own. Each outcome is one UPDATE over its rows.
-func settle(shutdownCtx context.Context, items []*emailQueueModels.QueueItem) {
+// its own. Each outcome is one UPDATE over its rows; closed, the rows the
+// claim closed already, take their log rows with the re-check's.
+func settle(shutdownCtx context.Context, items, closed []*emailQueueModels.QueueItem) {
 	held := verdicts(shutdownCtx, items)
 	var live, gone, later []*emailQueueModels.QueueItem
 	for _, it := range items {
@@ -163,7 +196,7 @@ func settle(shutdownCtx context.Context, items []*emailQueueModels.QueueItem) {
 			live = append(live, it)
 		}
 	}
-	suppress(gone, "no longer told")
+	suppress(gone, "no longer told", closed...)
 	_ = retryLater(emailQueueModels.IDsOf(later), "what it is about couldn't be read", time.Now().Add(time.Minute))
 	groups := groupsOf(live)
 	if len(groups) == 0 {
@@ -294,22 +327,34 @@ func logEmail(g group, m mail, status string, providerID, errMsg *string) {
 }
 
 // suppress records that items' emails are not sent, and why: one UPDATE
-// over their rows, and a log row each, in one INSERT.
-func suppress(items []*emailQueueModels.QueueItem, why string) {
-	if len(items) == 0 {
+// over their rows, and a log row each saying the same, in one INSERT. closed
+// are rows the claim closed already, each with its own why: only their log
+// rows, each saying its why, in the same INSERT.
+func suppress(items []*emailQueueModels.QueueItem, why string, closed ...*emailQueueModels.QueueItem) {
+	said := "suppressed: " + why
+	if len(items) > 0 {
+		_ = emailQueueModels.MarkSuppressed(emailQueueModels.IDsOf(items), said)
+	}
+	all := append(slices.Clip(items), closed...)
+	if len(all) == 0 {
 		return
 	}
-	_ = emailQueueModels.MarkSuppressed(emailQueueModels.IDsOf(items), "suppressed: "+why)
-	rows := make([]emailLogModels.LogRow, len(items))
-	for i, it := range items {
+	rows := make([]emailLogModels.LogRow, len(all))
+	for i, it := range all {
+		// Each line says why: items say why, a closed row what the claim said.
+		msg := &said
+		if i >= len(items) {
+			msg = it.ErrorMessage
+		}
 		rows[i] = emailLogModels.LogRow{
-			UserID:    &it.UserID,
-			ToEmail:   it.ToEmail,
-			EventType: it.EventType,
-			Subject:   it.Subject,
-			Status:    emailLogModels.StatusSuppressed,
-			QueueID:   &it.ID,
-			Attempts:  it.Attempts,
+			UserID:       &it.UserID,
+			ToEmail:      it.ToEmail,
+			EventType:    it.EventType,
+			Subject:      it.Subject,
+			Status:       emailLogModels.StatusSuppressed,
+			ErrorMessage: msg,
+			QueueID:      &it.ID,
+			Attempts:     it.Attempts,
 		}
 	}
 	_ = emailLogModels.InsertMany(rows)

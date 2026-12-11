@@ -614,7 +614,7 @@ func TestCallATranscriptIsKeptOnlyWhileOnAndIsListedDeletableAndRetained(t *test
 		t.Fatal("a live call's transcript is listed as if it were over")
 	}
 
-	liveKitBusiness.EndCallSession(ctx, key, time.Unix(room.CreationTime, 0))
+	liveKitBusiness.EndCallSession(ctx, key, time.Unix(room.CreationTime, 0), time.Now())
 	rec := listed()
 	if rec == nil || !rec.TranscriptOnly {
 		t.Fatalf("the ended call's transcript is not listed with the channel's recordings: %+v", rec)

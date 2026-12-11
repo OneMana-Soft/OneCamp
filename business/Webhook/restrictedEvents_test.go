@@ -48,9 +48,9 @@ func TestARestrictedTasksEventsReachOnlyTheListenersMeantForThem(t *testing.T) {
 		}
 	}
 
-	notifyEventListeners(context.Background(), "task.updated", map[string]interface{}{"task_id": "open"})
+	notifyEventListeners(context.Background(), "task.updated", map[string]interface{}{"task_id": "open"}, "")
 	wait(2)
-	notifyEventListeners(context.Background(), "task.updated", map[string]interface{}{"task_id": "secret"})
+	notifyEventListeners(context.Background(), "task.updated", map[string]interface{}{"task_id": "secret"}, "")
 	wait(1)
 	select {
 	case <-done:

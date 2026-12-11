@@ -8,38 +8,55 @@ package business
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	lastSeenActivityBusiness "github.com/akashc777/OneCamp/business/LastSeenActivity"
-	lastSeenActivityDomain "github.com/akashc777/OneCamp/domain/LastSeenActivity"
-	lastSeenChannelDomain "github.com/akashc777/OneCamp/domain/LastSeenChannel"
-	lastSeenChatDomain "github.com/akashc777/OneCamp/domain/LastSeenChat"
-	"github.com/akashc777/OneCamp/helpers"
+	readStateDomain "github.com/akashc777/OneCamp/domain/ReadState"
 	dgraphModels "github.com/akashc777/OneCamp/models/dgraph/Activity"
 	"github.com/google/uuid"
 )
 
 // looks is what the person has looked at: their Inbox as a whole (the last
-// look, which only POST /activity/seen moves) and each conversation they have
+// look, which only POST /activity/seen moves), each conversation they have
 // read (its ReadState marker, the last_seen_channel and last_seen_chat rows
-// that reading it moves: business/ReadState).
+// that reading it moves: business/ReadState), and each thread they have read
+// (thread_participants.last_read_at, the marker the Threads badge counts by),
+// by its root's lower-case uuid.
 type looks struct {
 	inbox    time.Time
 	channels map[string]time.Time
 	chats    map[string]time.Time
+	threads  map[string]time.Time
+	// snoozed are the items snoozed from the Inbox, by key, with the time each
+	// comes back (dropSnoozed).
+	snoozed map[string]time.Time
+	// returned are the items whose snooze came back at its time since the
+	// last look, by key, with the time each came back (since).
+	returned map[string]time.Time
 }
 
-// engaged reports whether they have read item's conversation at or after the
-// item: its channel, or its DM or group, by the conversation's marker. An
-// item with no conversation (a reaction, a notice, a mention on a task) has
-// none to read it in.
-func (l looks) engaged(item *dgraphModels.UnifiedActivityItem) bool {
-	kind, id := activityScope(item)
-	if id == "" {
+// engaged reports whether they have read item where it is since at (when it
+// came, or came back from a snooze: since): a notice by its own read mark
+// (they opened what it is about since: NoticeItem.Read; a snooze that comes
+// back clears the mark, business/SavedItem comeBack, so a read before it
+// doesn't count), a reply, or a mention in one, by its thread's marker, and
+// an item in a channel, a DM or a group by the conversation's marker, at or
+// after the item. One rule for every place a thing is read in: reading a
+// thread clears its replies from the Inbox as it does from Threads. An item
+// in none of these (a reaction, a mention on a task) has nowhere to be read.
+func (l looks) engaged(item *dgraphModels.UnifiedActivityItem, at time.Time) bool {
+	if item.Notice != nil && item.Notice.Read {
+		return true
+	}
+	if at.IsZero() {
 		return false
 	}
-	at := parseActivityTime(item.Time)
-	if at.IsZero() {
+	if seen, ok := l.threads[threadOf(item)]; ok && !seen.Before(at) {
+		return true
+	}
+	kind, id := activityScope(item)
+	if id == "" {
 		return false
 	}
 	var seen time.Time
@@ -61,7 +78,25 @@ func (l looks) engaged(item *dgraphModels.UnifiedActivityItem) bool {
 // never counts what they can't open. Pure.
 func unreadInInbox(item *dgraphModels.UnifiedActivityItem, l looks) bool {
 	at, err := time.Parse(activityTimeLayout, item.Time)
-	return err == nil && at.After(l.inbox) && !l.engaged(item)
+	if err != nil {
+		return false
+	}
+	at = l.since(item, at)
+	return at.After(l.inbox) && !l.engaged(item, at)
+}
+
+// since is when item came to the Inbox: at, its own time, or, when a snooze
+// of it came back after that (linear-45 N2), the time it came back. A notice
+// that came back is new again: unread from then, as an arrival, on every
+// device, until the next look or a read of it after it came back. Pure.
+func (l looks) since(item *dgraphModels.UnifiedActivityItem, at time.Time) time.Time {
+	if len(l.returned) == 0 {
+		return at
+	}
+	if back, ok := l.returned[itemKey(item)]; ok && back.After(at) {
+		return back
+	}
+	return at
 }
 
 // markUnread sets each item's Unread by unreadInInbox and answers how many
@@ -77,63 +112,58 @@ func markUnread(items []dgraphModels.UnifiedActivityItem, l looks) int {
 	return n
 }
 
-// inConversation reports whether any of items is in a channel or a
-// conversation, so has a marker to read: a page of reactions and notices
-// needs none, and costs no read.
-func inConversation(items []dgraphModels.UnifiedActivityItem) bool {
-	for i := range items {
-		if _, id := activityScope(&items[i]); id != "" {
-			return true
-		}
-	}
-	return false
+// threadOf is the root (its lower-case uuid) of the thread item lives in
+// (activityThread): a reply's, a mention's in a reply, or a mention's in the
+// root message itself, which its thread shows. "" for an item in no thread.
+// Pure.
+func threadOf(item *dgraphModels.UnifiedActivityItem) string {
+	_, id := activityThread(item)
+	return strings.ToLower(id)
 }
 
-// Seams for the badge's tests: the stored count, the last look, the
-// conversations' markers, and the feed's page.
+// Seams for the badge's tests: the stored count since a last look, the read
+// marks (readStateDomain.Marks: the last look, every conversation's and the
+// threads' since the last look, in one statement), and the feed's page.
 var (
 	storedUnread = lastSeenActivityBusiness.GetTotalUnreadActivityCount
-	lastLookOf   = lastSeenActivityDomain.GetLastSeenActivityByUserId
-	markersOf    = func(ctx context.Context, user uuid.UUID) (channels, chats map[string]time.Time, err error) {
-		channels, err = lastSeenChannelDomain.GetAllLastSeenChannelsForUser(ctx, user)
-		if err != nil {
-			return nil, nil, err
-		}
-		chats, err = lastSeenChatDomain.GetAllLastSeenChatsForUser(ctx, user)
-		if err != nil {
-			// The channels' markers still say what they read there.
-			helpers.LogErrorWithContext(ctx, "business/Activity: %s's conversation markers couldn't be read: %+v", user, err)
-			return channels, nil, nil
-		}
-		return channels, chats, nil
-	}
-	pageOf = feedPage
+	marksOf      = readStateDomain.Marks
+	pageOf       = feedPage
 )
 
-// readLooks reads what the person has looked at, as far as items need: the
-// conversations' markers only when one of them is in a conversation. Markers
-// that can't be read are logged and left out (nothing counts as read in its
-// conversation); a last look that can't be read is the error.
-func readLooks(ctx context.Context, user uuid.UUID, items []dgraphModels.UnifiedActivityItem) (looks, error) {
-	var l looks
-	if inConversation(items) {
-		channels, chats, err := markersOf(ctx, user)
-		if err != nil {
-			helpers.LogErrorWithContext(ctx, "business/Activity: %s's channel markers couldn't be read: %+v", user, err)
-		}
-		l.channels, l.chats = channels, chats
-	}
-	last, err := lastLookOf(ctx, user)
+// readLooks reads what the person has looked at: their read marks, once. Marks
+// that can't be read are the error, and nothing is marked unread.
+func readLooks(ctx context.Context, user uuid.UUID) (looks, error) {
+	s, err := marksOf(ctx, user)
 	if err != nil {
-		return l, err
+		return looks{}, err
 	}
-	l.inbox = last
-	return l, nil
+	return looksFrom(s), nil
 }
 
-// NoticeTimes reads the same notices as NoticeSource, bare: each item's kind
-// and time, with none of the titles, people or access reads the Inbox draws
-// them with, which the badge has no use for. business/Follow sets it from its
+// looksFrom is what the person has looked at, by the marks s: their Inbox's
+// last look, each conversation's mark and each thread's.
+func looksFrom(s readStateDomain.State) looks {
+	l := looks{inbox: s.Activity, snoozed: s.Snoozed, returned: s.Returned}
+	if len(s.Channels) > 0 {
+		l.channels = make(map[string]time.Time, len(s.Channels))
+		for id, m := range s.Channels {
+			l.channels[id] = m.At
+		}
+	}
+	if len(s.Chats) > 0 {
+		l.chats = make(map[string]time.Time, len(s.Chats))
+		for id, m := range s.Chats {
+			l.chats[id] = m.At
+		}
+	}
+	l.threads = s.Threads
+	return l
+}
+
+// NoticeTimes reads NoticeSource's notices, unread only and bare: each item's
+// kind and time, with none of the titles, people or access reads the Inbox
+// draws them with, which the badge has no use for. A read notice never
+// counts, so the badge's page reads none. business/Follow sets it from its
 // init; until then there are none.
 var NoticeTimes func(ctx context.Context, userUUID string, before time.Time, limit int) ([]dgraphModels.UnifiedActivityItem, error)
 
@@ -150,7 +180,7 @@ var UrgentNudges func(ctx context.Context, user uuid.UUID, limit int) ([]dgraphM
 // their dots on exactly what the badge counts. A last look that can't be read
 // is the error, and marks nothing, as with the feed.
 func MarkUnread(ctx context.Context, user uuid.UUID, items []dgraphModels.UnifiedActivityItem) error {
-	l, err := readLooks(ctx, user, items)
+	l, err := readLooks(ctx, user)
 	if err != nil {
 		return err
 	}

@@ -64,8 +64,10 @@ var personalTools = map[string]string{
 	"github_list_issues": "connected accounts",
 	"github_comment":     "connected accounts",
 	// The calendar tools read and write the sponsor's own calendar, and their
-	// Google Calendar with it.
+	// Google Calendar with it; calendar_find_time reads teammates' free or busy
+	// as the sponsor may see it.
 	"calendar_list_events":  "calendar",
+	"calendar_find_time":    "calendar",
 	"calendar_create_event": "calendar",
 	// set_reminder writes a reminder to the sponsor's Later list.
 	"set_reminder": "Later list",

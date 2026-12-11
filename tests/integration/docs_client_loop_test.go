@@ -37,7 +37,7 @@ import (
 	"github.com/akashc777/OneCamp/initializers/opensearchInit"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
-	reviewModel "github.com/akashc777/OneCamp/models/postgres/ClientReview"
+	approvalsModel "github.com/akashc777/OneCamp/models/postgres/Approvals"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/akashc777/OneCamp/tests/integration"
 )
@@ -243,19 +243,12 @@ func TestDocsClientLoopEndToEnd(t *testing.T) {
 	if w := call(http.MethodPost, "/guest/doc-review/"+link.Token, `{"display_name":"Dana","decision":"changes","note":"Move the launch to May"}`, nil); w.Code != http.StatusOK {
 		t.Fatalf("a verdict: %d %s", w.Code, w.Body)
 	}
-	if r, err := reviewModel.LatestForDoc(doc); err != nil || r == nil || r.Decision != reviewModel.Changes || r.Note != "Move the launch to May" {
+	// Kept as an approval decision, the one ledger (store audit F3).
+	if r, err := approvalsModel.LatestClientVerdict(ctx, approvalsModel.KindDoc, doc); err != nil || r == nil || r.Verdict != approvalsModel.VerdictChanges || r.Comment != "Move the launch to May" {
 		t.Fatalf("the doc's verdict: %+v %v", r, err)
 	}
 	if w := call(http.MethodGet, "/doc/client-review?doc_uuid="+doc, "", userOf("rea")); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Move the launch to May") {
 		t.Errorf("the team's view of the verdict: %d %s", w.Code, w.Body)
-	}
-	// Task reviews still work beside it.
-	task, project := uuid.New(), uuid.New()
-	if _, err := reviewModel.Add(task, project, link.GrantID, reviewModel.Approved, "Dana", ""); err != nil {
-		t.Fatalf("a task review after the rename: %v", err)
-	}
-	if got, err := reviewModel.LatestForProject(project); err != nil || got[task].Decision != reviewModel.Approved {
-		t.Errorf("task reviews after the rename: %+v %v", got, err)
 	}
 
 	// Each removal is recorded.

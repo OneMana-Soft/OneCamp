@@ -25,7 +25,7 @@ func TestANameAloneGetsNoPlace(t *testing.T) {
 		"u-dee": {ID: dee, Name: "Dee Moss"},
 	}
 	in, left := joining([]string{"u-ana", "u-bo", "u-cy", "u-dee", "u-new", "u-bo"}, []string{"u-ana", "u-bo"}, matched)
-	if want := []sourceMember{{id: bo, admin: true}, {id: cy}}; !slices.Equal(in, want) {
+	if want := []sourceMember{{id: bo, name: "Bo Ray", admin: true}, {id: cy, name: "Cy Wu"}}; !slices.Equal(in, want) {
 		t.Errorf("who joins: %+v, want %+v", in, want)
 	}
 	if want := []string{"Ana Lima", "Dee Moss"}; !slices.Equal(left, want) {

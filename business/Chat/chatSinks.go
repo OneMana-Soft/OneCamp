@@ -17,7 +17,8 @@ package business
 //     written as an index, so a retry is the same entry;
 //   - notify:   the Activity item, push and email notifyNewChat sends, each
 //     person told once (outbox FirstTime);
-//   - events:   chat.created to the listeners and webhooks (DispatchEvent).
+//   - events:   chat.created to the listeners and webhooks (DispatchDurable,
+//     as the event's own id, so a retry is the same delivery).
 //
 // The AI edition's embedding is its own sink, in chatEmbedSink.go.
 
@@ -32,6 +33,7 @@ import (
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	mqttStruct "github.com/akashc777/OneCamp/models/mqtt"
+	"github.com/google/uuid"
 )
 
 // MessageTopic is the outbox topic every message's events are on, a channel
@@ -59,6 +61,7 @@ var (
 	readChat  = domain.ReadChatForSinks
 	indexChat = domain.IndexChatWithAttachments
 	firstTime = outboxBusiness.FirstTime
+	giveBack  = outboxBusiness.GiveBack
 )
 
 // chatRead keeps the message one event's sinks read, for the length of a
@@ -184,10 +187,9 @@ func chatNotifySink(ctx context.Context, ev outboxBusiness.Event) error {
 	}
 	created := asCreated(chatKind(ev), c)
 	a := created.author
-	notifyChat(ctx, created.pushTitle(), helpers.HTMLToPlainText(created.html), a.Uuid, created.grp, created.mentions, created.id, a.DisplayName(), a.ProfileKey, replyParentChatAuthorUUID(created.replyTo), func(how, recipient string) bool {
-		return firstTime(ctx, ev, sinkChatNotify+":"+how, recipient)
-	})
-	return nil
+	tell := outboxBusiness.NoticesOf(ctx, ev, sinkChatNotify, firstTime, giveBack)
+	notifyChat(ctx, created.pushTitle(), helpers.HTMLToPlainText(created.html), a.Uuid, created.grp, created.mentions, created.id, a.DisplayName(), a.ProfileKey, replyParentChatAuthorUUID(created.replyTo), tell)
+	return tell.Err()
 }
 
 func chatEventsSink(ctx context.Context, ev outboxBusiness.Event) error {
@@ -195,9 +197,14 @@ func chatEventsSink(ctx context.Context, ev outboxBusiness.Event) error {
 	if err != nil || c == nil {
 		return err
 	}
+	// As the event's own id, the same on every run, so a run again queues
+	// nothing twice; one that isn't queued is run again.
+	id, err := uuid.Parse(ev.EventID)
+	if err != nil {
+		return err
+	}
 	created := asCreated(chatKind(ev), c)
-	dispatchChatEvent(context.WithoutCancel(ctx), "chat.created", created.createdEvent())
-	return nil
+	return dispatchChatDurable(context.WithoutCancel(ctx), id, "chat.created", created.createdEvent())
 }
 
 func init() {

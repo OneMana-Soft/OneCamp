@@ -10,7 +10,6 @@ import (
 	adapter "github.com/akashc777/OneCamp/adapter/Doc"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
-	followModels "github.com/akashc777/OneCamp/models/postgres/Follow"
 )
 
 const (
@@ -68,8 +67,8 @@ func TestASaveTellsOnlyThePeopleItNewlyMentions(t *testing.T) {
 	oldS, oldR, oldW := syncMentions, readDocLinks, writeDocLinks
 	t.Cleanup(func() { syncMentions, readDocLinks, writeDocLinks = oldS, oldR, oldW })
 	newly := []string{sam, maya}
-	syncMentions = func(_ context.Context, _ string, people []string) (followModels.MentionSync, error) {
-		return followModels.MentionSync{Added: newly}, nil
+	syncMentions = func(_ context.Context, _ string, people []string) (MentionSync, error) {
+		return MentionSync{Added: newly}, nil
 	}
 	var linked []string
 	readDocLinks = func(context.Context, string) (*dgraphStruct.DgraphDoc, error) {
@@ -112,9 +111,9 @@ func TestASaveTellsOnlyThePeopleItNewlyMentions(t *testing.T) {
 
 	// A save that mentions and links to what the last one did touches no store.
 	synced := 0
-	syncMentions = func(context.Context, string, []string) (followModels.MentionSync, error) {
+	syncMentions = func(context.Context, string, []string) (MentionSync, error) {
 		synced++
-		return followModels.MentionSync{}, nil
+		return MentionSync{}, nil
 	}
 	mentionsSaved(context.Background(), Change{DocUUID: "doc", Body: body + "<p>typing</p>", SavedAt: at})
 	if synced != 0 {
@@ -136,10 +135,10 @@ func TestAQuietSaveKeepsWhoItMentionsAndTellsNobody(t *testing.T) {
 	since := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
 	made := since.Add(time.Hour)
 	kept := map[string][]string{}
-	syncMentions = func(_ context.Context, docUUID string, people []string) (followModels.MentionSync, error) {
+	syncMentions = func(_ context.Context, docUUID string, people []string) (MentionSync, error) {
 		kept[docUUID] = people
 		// The doc's first keeping: everyone it mentions is new.
-		return followModels.MentionSync{Added: people, First: true, Since: since}, nil
+		return MentionSync{Added: people, First: true, Since: since}, nil
 	}
 	readDocLinks = func(context.Context, string) (*dgraphStruct.DgraphDoc, error) {
 		return &dgraphStruct.DgraphDoc{Uid: "0x1", CreatedAt: &made}, nil
@@ -182,22 +181,22 @@ func TestWhoASavesMentionsTell(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		save Change
-		kept followModels.MentionSync
+		kept MentionSync
 		doc  *dgraphStruct.DgraphDoc
 		want []string
 	}{
-		{"a later save", byMaya, followModels.MentionSync{Added: []string{sam, maya}, Since: since}, made(before), []string{sam}},
-		{"a conversion, nobody's edit", Change{}, followModels.MentionSync{Added: []string{sam}, Since: since}, made(after), nil},
-		{"an agent's save", Change{Agents: []AgentContributor{{AgentUUID: jo, AskerUUID: maya}}}, followModels.MentionSync{Added: []string{sam}}, made(before), []string{sam}},
-		{"the first keeping of a doc made before", byMaya, followModels.MentionSync{Added: []string{sam, jo}, First: true, Since: since}, made(before), nil},
-		{"the first keeping of a doc made since", byMaya, followModels.MentionSync{Added: []string{sam, maya}, First: true, Since: since}, made(after), []string{sam}},
-		{"the first keeping of a doc made at the start", byMaya, followModels.MentionSync{Added: []string{sam}, First: true, Since: since}, made(since), []string{sam}},
-		{"the first keeping of a doc not read", byMaya, followModels.MentionSync{Added: []string{sam}, First: true, Since: since}, nil, nil},
-		{"the first keeping of a doc with no time", byMaya, followModels.MentionSync{Added: []string{sam}, First: true, Since: since}, &dgraphStruct.DgraphDoc{Uid: "0x1"}, nil},
-		{"the first keeping when the start isn't known", byMaya, followModels.MentionSync{Added: []string{sam}, First: true}, made(after), nil},
-		{"a quiet save", Change{Contributors: []string{maya}, Quiet: true}, followModels.MentionSync{Added: []string{sam, jo}, Since: since}, made(before), nil},
-		{"the quiet first keeping of a doc made since", Change{Contributors: []string{maya}, Quiet: true}, followModels.MentionSync{Added: []string{sam}, First: true, Since: since}, made(after), nil},
-		{"an agent's quiet save", Change{Agents: []AgentContributor{{AgentUUID: jo, AskerUUID: maya}}, Quiet: true}, followModels.MentionSync{Added: []string{sam}}, made(before), nil},
+		{"a later save", byMaya, MentionSync{Added: []string{sam, maya}, Since: since}, made(before), []string{sam}},
+		{"a conversion, nobody's edit", Change{}, MentionSync{Added: []string{sam}, Since: since}, made(after), nil},
+		{"an agent's save", Change{Agents: []AgentContributor{{AgentUUID: jo, AskerUUID: maya}}}, MentionSync{Added: []string{sam}}, made(before), []string{sam}},
+		{"the first keeping of a doc made before", byMaya, MentionSync{Added: []string{sam, jo}, First: true, Since: since}, made(before), nil},
+		{"the first keeping of a doc made since", byMaya, MentionSync{Added: []string{sam, maya}, First: true, Since: since}, made(after), []string{sam}},
+		{"the first keeping of a doc made at the start", byMaya, MentionSync{Added: []string{sam}, First: true, Since: since}, made(since), []string{sam}},
+		{"the first keeping of a doc not read", byMaya, MentionSync{Added: []string{sam}, First: true, Since: since}, nil, nil},
+		{"the first keeping of a doc with no time", byMaya, MentionSync{Added: []string{sam}, First: true, Since: since}, &dgraphStruct.DgraphDoc{Uid: "0x1"}, nil},
+		{"the first keeping when the start isn't known", byMaya, MentionSync{Added: []string{sam}, First: true}, made(after), nil},
+		{"a quiet save", Change{Contributors: []string{maya}, Quiet: true}, MentionSync{Added: []string{sam, jo}, Since: since}, made(before), nil},
+		{"the quiet first keeping of a doc made since", Change{Contributors: []string{maya}, Quiet: true}, MentionSync{Added: []string{sam}, First: true, Since: since}, made(after), nil},
+		{"an agent's quiet save", Change{Agents: []AgentContributor{{AgentUUID: jo, AskerUUID: maya}}, Quiet: true}, MentionSync{Added: []string{sam}}, made(before), nil},
 	} {
 		if got := whoToTell(c.save, c.kept, c.doc); !slices.Equal(got, c.want) {
 			t.Errorf("%s: tells %v, want %v", c.name, got, c.want)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -18,6 +19,9 @@ const (
 	tableArg = `"id":{"type":"string","maxLength":64,"description":"The table's id."}`
 	rowArg   = `"row":{"type":"string","maxLength":64,"description":"The row's id."}`
 	pageArg  = `"cursor":{"type":"string","maxLength":64,"description":"The next_cursor of the page before."}`
+	// timePageArg is pageArg for a list whose next_cursor is a helpers.TimeCursor
+	// (a time and an id: 90 characters at most).
+	timePageArg = `"cursor":{"type":"string","maxLength":128,"description":"The next_cursor of the page before."}`
 )
 
 // rowOps are the tables ops on rows beside the query and the update (tables
@@ -111,7 +115,199 @@ func rowOps() []v1api.Op {
 		Reach:     tableReach,
 		Cost:      func(map[string]any) int { return historyPage },
 		Serve:     serveRowHistory,
+	}, {
+		Name:    "tables.row.restore",
+		Summary: "Put a row, or some of its cells, back as it was right after a change of its history: a new change, and the history after it kept",
+		Method:  http.MethodPost, Path: "/tables/{id}/rows/{row}/restore", Scope: apiTokenBusiness.ScopeTablesWrite,
+		Behaviour: v1api.Behaviour{Idempotent: true, Recoverable: true},
+		UndoneBy:  []string{"tables.row.history", "tables.row.restore"},
+		Input: json.RawMessage(fmt.Sprintf(`{"type":"object","properties":{`+tableArg+`,`+rowArg+`,
+			"change_set":{"type":"string","maxLength":64,"description":"The change of the row's history (tables.row.history) to put the row back to."},
+			"fields":{"type":"array","maxItems":%d,"items":{"type":"string","maxLength":64},"description":"Only these fields' cells."}},
+			"required":["id","row","change_set"]}`, maxBatch)),
+		Reach: tableReach,
+		Serve: serveRowRestore,
+	}, {
+		Name: "tables.rows.restore_to",
+		Summary: "Put a table's rows back as they were at a time: cells, links and order; rows made since go to the trash and rows deleted since come back. " +
+			"For those who manage the table; a preview counts what it would change and writes nothing",
+		Method: http.MethodPost, Path: "/tables/{id}/rows/restore-to", Scope: apiTokenBusiness.ScopeTablesWrite,
+		Behaviour: v1api.Behaviour{Idempotent: true, Recoverable: true},
+		UndoneBy:  []string{"tables.row.restore", "tables.rows.restore_to", "tables.trash.restore"},
+		Input: json.RawMessage(`{"type":"object","properties":{` + tableArg + `,
+			"at":{"type":"string","maxLength":64,"description":"The time to put the rows back to, as an RFC 3339 date-time (2026-11-20T09:00:00Z)."},
+			"preview":{"type":"boolean","description":"Count what it would change, and write nothing."}},
+			"required":["id","at"]}`),
+		Reach: tableReach,
+		Cost:  func(map[string]any) int { return maxBatch },
+		Serve: serveRowsRestoreTo,
+	}, {
+		Name: "tables.versions.list",
+		Summary: "A table's named versions, newest first, a page at a time: each a name on a time of its history, " +
+			"which tables.rows.restore_to puts the table back to with its at",
+		Method: http.MethodGet, Path: "/tables/{id}/versions", Scope: apiTokenBusiness.ScopeTablesRead,
+		Behaviour: v1api.Behaviour{ReadOnly: true, Idempotent: true},
+		Input:     json.RawMessage(`{"type":"object","properties":{` + tableArg + `,` + timePageArg + `},"required":["id"]}`),
+		Reach:     tableReach,
+		Cost:      func(map[string]any) int { return versionPage },
+		Serve:     serveVersions,
+	}, {
+		Name: "tables.version.name",
+		Summary: "Name a time of a table's history, now or one that has passed, to find it and put the table back to it later. " +
+			"For those who may edit its rows; nothing is copied, and a table keeps 1,000 named versions",
+		Method: http.MethodPost, Path: "/tables/{id}/versions", Scope: apiTokenBusiness.ScopeTablesWrite,
+		Input: json.RawMessage(`{"type":"object","properties":{` + tableArg + `,` + versionNameArg + `,
+			"at":{"type":"string","maxLength":64,"description":"The time to name, as an RFC 3339 date-time (2026-11-20T09:00:00Z); now when not sent."}},
+			"required":["id","name"]}`),
+		Reach: tableReach,
+		Serve: serveVersionName,
+	}, {
+		Name:    "tables.version.rename",
+		Summary: "Rename a table's named version: one's own, or anyone's for those who manage the table",
+		Method:  http.MethodPatch, Path: "/tables/{id}/versions/{version}", Scope: apiTokenBusiness.ScopeTablesWrite,
+		Behaviour: v1api.Behaviour{Idempotent: true},
+		Input:     json.RawMessage(`{"type":"object","properties":{` + tableArg + `,` + versionArg + `,` + versionNameArg + `},"required":["id","version","name"]}`),
+		Reach:     tableReach,
+		Serve:     serveVersionRename,
+	}, {
+		Name:    "tables.version.delete",
+		Summary: "Delete a table's named version: one's own, or anyone's for those who manage the table. The table's history is kept; only the name goes",
+		Method:  http.MethodDelete, Path: "/tables/{id}/versions/{version}", Scope: apiTokenBusiness.ScopeTablesWrite,
+		Behaviour: v1api.Behaviour{Destructive: true, Idempotent: true},
+		Input:     json.RawMessage(`{"type":"object","properties":{` + tableArg + `,` + versionArg + `},"required":["id","version"]}`),
+		Reach:     tableReach,
+		Serve:     serveVersionDelete,
 	}}
+}
+
+// The JSON Schema pieces the version ops share.
+const (
+	versionArg     = `"version":{"type":"string","maxLength":64,"description":"The named version's id (tables.versions.list)."}`
+	versionNameArg = `"name":{"type":"string","maxLength":200,"description":"The version's name: 1 to 120 characters, trimmed."}`
+)
+
+// timeArg is the date-time args[name] holds, RFC 3339: the zero time and
+// false when it isn't sent.
+func timeArg(args map[string]any, name string) (time.Time, bool, error) {
+	s, _ := args[name].(string)
+	if s == "" {
+		return time.Time{}, false, nil
+	}
+	at, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}, false, v1api.Errorf(http.StatusBadRequest, "invalid_argument", "send "+name+" as a date-time, such as 2026-11-20T09:00:00Z", "%s isn't a date-time", name)
+	}
+	return at, true, nil
+}
+
+func serveVersions(ctx context.Context, call v1api.Call) (any, error) {
+	actor, table, err := tableCall(ctx, call)
+	if err != nil {
+		return nil, err
+	}
+	cursor, _ := call.Args["cursor"].(string)
+	p, err := ListVersions(ctx, table, cursor, actor)
+	if err != nil {
+		return nil, apiErr(unseen(err))
+	}
+	return v1api.Page[VersionItem]{Items: p.Items, NextCursor: p.Next}, nil
+}
+
+func serveVersionName(ctx context.Context, call v1api.Call) (any, error) {
+	actor, table, err := tableCall(ctx, call)
+	if err != nil {
+		return nil, err
+	}
+	in := VersionInput{}
+	in.Name, _ = call.Args["name"].(string)
+	at, sent, err := timeArg(call.Args, "at")
+	if err != nil {
+		return nil, err
+	}
+	if sent {
+		in.At = &at
+	}
+	v, err := NameVersion(ctx, table, in, actor)
+	if err != nil {
+		return nil, apiErr(unseen(err))
+	}
+	return v, nil
+}
+
+func serveVersionRename(ctx context.Context, call v1api.Call) (any, error) {
+	actor, table, version, err := versionCall(ctx, call)
+	if err != nil {
+		return nil, err
+	}
+	in := VersionInput{}
+	in.Name, _ = call.Args["name"].(string)
+	v, err := RenameVersion(ctx, table, version, in, actor)
+	if err != nil {
+		return nil, apiErr(unseen(err))
+	}
+	return v, nil
+}
+
+func serveVersionDelete(ctx context.Context, call v1api.Call) (any, error) {
+	actor, table, version, err := versionCall(ctx, call)
+	if err != nil {
+		return nil, err
+	}
+	v, err := DeleteVersion(ctx, table, version, actor)
+	if err != nil {
+		return nil, apiErr(unseen(err))
+	}
+	return v, nil
+}
+
+// versionCall is tableCall and the named version the call names.
+func versionCall(ctx context.Context, call v1api.Call) (Actor, uuid.UUID, uuid.UUID, error) {
+	actor, table, err := tableCall(ctx, call)
+	if err != nil {
+		return Actor{}, uuid.Nil, uuid.Nil, err
+	}
+	version, err := idArg(call.Args, "version")
+	return actor, table, version, err
+}
+
+func serveRowRestore(ctx context.Context, call v1api.Call) (any, error) {
+	actor, table, row, err := rowCall(ctx, call)
+	if err != nil {
+		return nil, err
+	}
+	var in PutBackRowInput
+	if in.ChangeSet, err = idArg(call.Args, "change_set"); err != nil {
+		return nil, err
+	}
+	fields, err := idsArg(call.Args, "fields")
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range fields {
+		in.Fields = append(in.Fields, f.String())
+	}
+	done, err := PutBackRow(ctx, table, row, in, actorBy(apiBy(ctx, actor)))
+	if err != nil {
+		return nil, apiErr(unseen(err))
+	}
+	return done, nil
+}
+
+func serveRowsRestoreTo(ctx context.Context, call v1api.Call) (any, error) {
+	actor, table, err := tableCall(ctx, call)
+	if err != nil {
+		return nil, err
+	}
+	var in PutBackTableInput
+	if in.At, _, err = timeArg(call.Args, "at"); err != nil {
+		return nil, err
+	}
+	in.Preview, _ = call.Args["preview"].(bool)
+	done, err := PutBackTable(ctx, table, in, actorBy(apiBy(ctx, actor)))
+	if err != nil {
+		return nil, apiErr(unseen(err))
+	}
+	return done, nil
 }
 
 func serveRowGet(ctx context.Context, call v1api.Call) (any, error) {
@@ -121,7 +317,7 @@ func serveRowGet(ctx context.Context, call v1api.Call) (any, error) {
 	}
 	rows, err := RowsByID(ctx, table, actor, []uuid.UUID{row})
 	if err != nil {
-		return nil, apiErr(unseen(err))
+		return nil, apiErr(err)
 	}
 	if len(rows) != 1 {
 		return nil, apiErr(errRowNotFound)
@@ -140,7 +336,7 @@ func serveRowsGet(ctx context.Context, call v1api.Call) (any, error) {
 	}
 	rows, err := RowsByID(ctx, table, actor, ids)
 	if err != nil {
-		return nil, apiErr(unseen(err))
+		return nil, apiErr(err)
 	}
 	return v1api.Page[*model.Row]{Items: rows}, nil
 }
@@ -178,7 +374,7 @@ func serveRowsBatch(ctx context.Context, call v1api.Call) (any, error) {
 	}
 	done, err := Batch(ctx, table, in, actorBy(apiBy(ctx, actor)))
 	if err != nil {
-		return nil, apiErr(unseen(err))
+		return nil, apiErr(err)
 	}
 	return done, nil
 }
@@ -197,7 +393,7 @@ func serveRowDelete(ctx context.Context, call v1api.Call) (any, error) {
 		return nil, err
 	}
 	if err := (ledgerWriter{}).Delete(ctx, apiBy(ctx, actor), table, []uuid.UUID{row}); err != nil {
-		return nil, apiErr(unseen(err))
+		return nil, apiErr(err)
 	}
 	return apiDeleted{ID: row, Deleted: true}, nil
 }
@@ -222,7 +418,7 @@ func serveTrashList(ctx context.Context, call v1api.Call) (any, error) {
 	}
 	trash, err := TableTrash(ctx, table, before, actor)
 	if err != nil {
-		return nil, apiErr(unseen(err))
+		return nil, apiErr(err)
 	}
 	out := apiTrash{Items: trash.Rows, Fields: trash.Fields, Views: trash.Views}
 	if trash.More && len(trash.Rows) > 0 {
@@ -248,7 +444,7 @@ func serveTrashRestore(ctx context.Context, call v1api.Call) (any, error) {
 	}
 	done, err := RestoreFromTrash(ctx, table, in, actorBy(apiBy(ctx, actor)))
 	if err != nil {
-		return nil, apiErr(unseen(err))
+		return nil, apiErr(err)
 	}
 	return done, nil
 }
@@ -264,7 +460,7 @@ func serveRowHistory(ctx context.Context, call v1api.Call) (any, error) {
 	}
 	h, err := RowHistory(ctx, table, row, before, actor)
 	if err != nil {
-		return nil, apiErr(unseen(err))
+		return nil, apiErr(err)
 	}
 	page := v1api.Page[HistoryItem]{Items: h.Items}
 	if h.More && len(h.Items) > 0 {

@@ -193,10 +193,10 @@ func TestAGuestByEmailAndABusyViewSeeNoLinkedTask(t *testing.T) {
 	}
 }
 
-// A meeting's node links the tasks it carries, beside the docs, so a task's
-// Connected panel and backlinks show the meeting; an event of one person
-// alone with a task on it is a node for that task, and one unlinked leaves
-// it.
+// An event of one person alone is a node while it carries a task, a doc or a
+// board: they are the node's EntityLink edges (store audit D3), so its
+// refers_to names none of them, and a task's Connected panel and backlinks
+// show the meeting once; with the last one taken off it has no node.
 func TestAMeetingsNodeLinksTheTasksItCarries(t *testing.T) {
 	h := opensAs(newHarness(t), nil)
 	ctx := context.Background()
@@ -215,16 +215,21 @@ func TestAMeetingsNodeLinksTheTasksItCarries(t *testing.T) {
 	if !ok {
 		t.Fatal("no node")
 	}
-	want := []workGraph.Ref{{Kind: workGraph.KindTask, UUID: launchTask}, {Kind: workGraph.KindDoc, UUID: briefDoc}}
-	if got := p.Edges[workGraph.RefersTo]; !slices.Equal(got, want) {
-		t.Errorf("links %v, want %v", got, want)
+	if got := p.Edges[workGraph.RefersTo]; len(got) != 0 {
+		t.Errorf("refers_to %v, want none (the files are the node's own edges)", got)
 	}
 	for _, ref := range []FileRef{doc(briefDoc), task(launchTask)} {
 		if _, err := h.s.RemoveFile(ctx, sam, alone.ID.String(), ref); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if _, ok := h.nodes(alone.ID)[alone.ID.String()]; !ok {
+		t.Error("the task and doc unlinked, it lost its node while it carries the board")
+	}
+	if _, err := h.s.RemoveFile(ctx, sam, alone.ID.String(), board(roomBoard)); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := h.nodes(alone.ID)[alone.ID.String()]; ok {
-		t.Error("the task unlinked, it still has a node")
+		t.Error("the last file unlinked, it still has a node")
 	}
 }

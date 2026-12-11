@@ -116,6 +116,9 @@ type computed struct {
 	// now and loc are the read's moment and the reader's zone.
 	now time.Time
 	loc *time.Location
+	// totals is the column totals its formulas read, by ref, once the
+	// read has asked for them (columnTotals).
+	totals map[string]formula.Value
 }
 
 // reach is what one read takes in, however deep its rollups go: the links it
@@ -784,6 +787,7 @@ func (c *computed) apply(ctx context.Context, rows []*model.Row) {
 	c.now, c.loc = now, loc // a rollup's formula reads today where the reader is
 	c.readLinks(ctx, ids)
 	c.loadLinked(ctx, ids, now, loc)
+	totals := c.columnTotals(ctx)
 	// Each row's links to items, by field, as stored; then named, all at once.
 	stored := make([][]fieldTypes.ItemRef, len(page)*len(c.items))
 	var wanted []fieldTypes.ItemRef
@@ -857,6 +861,9 @@ func (c *computed) apply(ctx context.Context, rows []*model.Row) {
 		if !c.program.Empty() {
 			worked := c.program.RunRow(formulaRow(pr.row), func(id string) (formula.Value, int) {
 				if v, ok := values[id]; ok {
+					return v, 0
+				}
+				if v, ok := totals[id]; ok {
 					return v, 0
 				}
 				if r := c.linkedReads[id]; r != nil {
@@ -1569,6 +1576,12 @@ func (p *pageRow) raw(id string) interface{} {
 func (p *pageRow) cell(id, fieldType string) (formula.Value, int) {
 	i, ok := p.at[id]
 	if !ok {
+		if _, total := formula.TotalOf(id); total {
+			// A read that doesn't answer totals (a linked table's
+			// formulas, which read alike for everyone; a row's title):
+			// columnTotals answers a table's own read.
+			return totalOutside, 0
+		}
 		return fieldTypes.FormulaValue(fieldType, nil), 0
 	}
 	raw := p.row.Values[p.cells[i].value:p.cells[i].end]

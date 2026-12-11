@@ -28,7 +28,6 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/akashc777/OneCamp/helpers"
 	aiModels "github.com/akashc777/OneCamp/models/postgres/AI"
@@ -268,7 +267,7 @@ func persistMemoryItemReturningID(ctx context.Context, it rawExtractedItem, scop
 
 	// Parse a stated due date (YYYY-MM-DD) for commitments.
 	if it.Due != "" {
-		if t, err := time.Parse("2006-01-02", it.Due); err == nil {
+		if t, ok := memoryDueAt(it.Due); ok {
 			in.DueAt = &t
 		}
 	}
@@ -433,7 +432,7 @@ func formatMemoryForLLM(items []*memoryModels.MemoryItem) string {
 		}
 		due := ""
 		if it.DueAt != nil {
-			due = " (due " + it.DueAt.Format("2006-01-02") + ")"
+			due = " (due " + memoryDueDay(*it.DueAt).String() + ")"
 		}
 		sb.WriteString(fmt.Sprintf("- [%s] %s%s\n", label, line, due))
 	}

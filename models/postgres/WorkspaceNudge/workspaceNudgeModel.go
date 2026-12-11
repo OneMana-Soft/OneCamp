@@ -20,7 +20,9 @@ import (
 	"github.com/lib/pq"
 )
 
-// Kinds — keep aligned with the CHECK constraint in migration 75.
+// Kinds: the kinds workspace_nudges_kind_check admits, as migration 609 last
+// wrote it. A new kind needs a migration that re-adds the check with it;
+// TestTheKindsAreTheKindCheck fails until one does.
 const (
 	KindOverdueCommitment = "overdue_commitment"
 	KindStaleQuestion     = "stale_question"

@@ -210,14 +210,21 @@ type fieldsReadBy struct {
 // write read them, earlier in the same request, to validate the cells it
 // writes (indexChanges): the index keeps each cell as it was written. A
 // change to the fields themselves reads them again in its transaction, where
-// a type may have changed.
+// a type may have changed. The table's edit rules take them too, in the same
+// transaction (business/DataTable's ruled: a new row's defaults, and which
+// field shows a link where), so the write reads its table's fields once
+// (V-1660).
 func WithFieldsRead(ctx context.Context, table uuid.UUID, fields []*model.Field) context.Context {
 	return context.WithValue(ctx, fieldsReadKey{}, fieldsReadBy{table: table, fields: fields})
 }
 
-func fieldsRead(ctx context.Context, table uuid.UUID) ([]*model.Field, bool) {
+// FieldsRead is table's live fields as a write of kind read them before its
+// transaction (WithFieldsRead); false when it read none of table's, or when
+// it changes the fields themselves (ChangeField), which reads them again in
+// its transaction, where a type may have changed.
+func FieldsRead(ctx context.Context, table uuid.UUID, kind rowLedger.ChangeKind) ([]*model.Field, bool) {
 	r, ok := ctx.Value(fieldsReadKey{}).(fieldsReadBy)
-	if !ok || r.table != table {
+	if !ok || r.table != table || kind == rowLedger.ChangeField {
 		return nil, false
 	}
 	return r.fields, true
@@ -229,8 +236,8 @@ func fieldsRead(ctx context.Context, table uuid.UUID) ([]*model.Field, bool) {
 // which ctx carries from here on.
 func indexChanges(ctx context.Context, tx *sql.Tx, cs *rowLedger.ChangeSet) error {
 	ctx = pgexec.WithTx(ctx, tx)
-	fields, ok := fieldsRead(ctx, cs.Table)
-	if !ok || cs.Kind == rowLedger.ChangeField {
+	fields, ok := FieldsRead(ctx, cs.Table, cs.Kind)
+	if !ok {
 		var err error
 		if fields, err = model.LiveFields(ctx, cs.Table); err != nil {
 			return err
@@ -597,6 +604,7 @@ func retryWait(failures int) time.Duration {
 // every table made after it, and its error was logged every pass; now it's
 // logged at the first failure, and once more when the table is indexed.
 func indexTables(ctx context.Context) error {
+	sayIfFindUnindexed(ctx)
 	until := time.Now().Add(passBudget)
 	for time.Now().Before(until) {
 		tables, err := model.TablesWithoutIndex(ctx, 10, IndexVersion)

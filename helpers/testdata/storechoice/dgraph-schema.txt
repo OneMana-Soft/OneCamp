@@ -1,0 +1,16 @@
+	op.Schema = `
+		comment_text: string .
+		comment_by: uid .
+		comment_created_at: dateTime .
+		user_name: string @index(exact) .
+
+		type Comment {
+			comment_text
+			comment_by: User
+			comment_created_at
+		}
+
+		type User {
+			user_name
+		}
+	`

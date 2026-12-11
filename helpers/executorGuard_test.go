@@ -33,10 +33,20 @@ import (
 // on one write; 1,092 once V-1060 read a task's reviews through pgexec on the
 // caller's ctx; 1,090 once H4 put a task list's reads on one pgexec.Batch;
 // 1,087 once the mail door's PutAll, its text in domain/, took the place of
-// triage's Put and its INSERT written in models).
+// triage's Put and its INSERT written in models; 1,171 once V-1312 wrote a
+// deactivation through pgexec on the caller's ctx; 1,152 once V-1518's edit
+// rules read the far tables (TablesByIDs) through pgexec, in the write's
+// transaction (1,159 on its own head, before beta B331 came in)); 1,142 once
+// asana-14's field rights read a person's project roles (RolesIn) through
+// pgexec, with beta B334 merged in; 1,141 once B337b (asana-14) and zoom-17,
+// each one fewer on its own base, met in B338; 1,139 once C5a (K5 counted a
+// guest's bookings through pgexec inside Reserve's transaction) and
+// store-audit D1, each one fewer on its own base, met in B340; 1,133 once
+// store-audit D3 (one fewer: the event-files move) and F3 (five fewer:
+// models/postgres/ClientReview deleted), each on its own base, met in B341.
 // It only goes down: move a function onto the generics, then lower this to the
 // count the test reports.
-const handExecutorBaseline = 1159
+const handExecutorBaseline = 1132
 
 // backgroundTimeoutBaseline is how many times models/ starts a statement's
 // timeout from context.Background() instead of the caller's ctx (206 at the
@@ -45,7 +55,7 @@ const handExecutorBaseline = 1159
 // reactivation onto pgexec; 142 once V-986 wrote a pull request's reviews on
 // the caller's ctx; 141 once gcal-18 read a config key on the caller's ctx,
 // configByKey; 140 once V-1060 read them on it). It only goes down.
-const backgroundTimeoutBaseline = 131
+const backgroundTimeoutBaseline = 121 // 127 until BH1-C2 dropped CheckIfChannelExist; 122 until store audit F3 deleted models/postgres/ClientReview
 
 // executorCalls are the calls that run a statement or a query on a store
 // client, or open a graph transaction to run one in (an HTTP client's Do is

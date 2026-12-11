@@ -3,14 +3,18 @@ package Calendar
 // The calendar's meetings in the work graph (DG13). A meeting's node is a
 // thin projection that business/Refs keeps (domain/WorkGraph nodes.go): who
 // organised it and who it's with, the project, channel or team calendar it's
-// on, the docs, tasks and projects its notes link to, and the docs and tasks
-// it carries as files (eventFiles.go), so a doc's or a task's backlinks and
-// Connected panel show the meeting. Postgres stays the source; the node is
-// rebuilt from it.
+// on, and the docs, tasks and projects its notes link to. Postgres stays the
+// source; the node is rebuilt from it. The docs, boards and tasks it carries
+// as files (eventFiles.go) are the node's own links (business/EntityLink,
+// linked_docs / linked_boards / linked_tasks: store audit D3), which a
+// re-projection never changes (domain/WorkGraph Edge.Kept), so a doc's or a
+// task's backlinks and Connected panel show the meeting once.
 //
 // WHICH EVENTS HAVE ONE. A standalone event or a series that connects
 // something beyond its organiser: a member invited who hasn't declined, a
-// container's calendar, a link in its notes, or a doc or task it carries. An
+// container's calendar, a link in its notes, or a doc, board or task it
+// carries (any other event that carries one keeps a node holding its links
+// alone: domain/WorkGraph NodeDiff). An
 // instance changed on its
 // own counts as its series, and an event read from an address, someone's
 // own time (ownTimeKinds) and an event of one person alone have none.
@@ -24,7 +28,6 @@ package Calendar
 
 import (
 	"context"
-	"slices"
 	"strings"
 
 	refsBusiness "github.com/akashc777/OneCamp/business/Refs"
@@ -57,8 +60,10 @@ func init() {
 // nothing wrote: an import, Google's changes (a seam for tests).
 var nodesChanged = refsBusiness.NodesChanged
 
-// maxWith is how many people a meeting's node is with: an all-hands of 200
-// reaches each of them, and a larger one its first 200 invited.
+// maxWith caps the member guests a meeting's node is read with: an all-hands
+// of 200 reaches each of them. The cap counts every invited member, those who
+// declined included, so a meeting over 200 is with those among its first 200
+// invited who still go: fewer than 200.
 const maxWith = 200
 
 // ownTimeKinds are the events that are someone's own time, never a meeting:
@@ -131,7 +136,7 @@ func (s *service) eventNodes(ctx context.Context, ids []string) (map[string]work
 		if hasContainer {
 			onCalendar = &container
 		}
-		if p, ok := meetingNode(e, guests[e.ID], onCalendar, files[e.ID]); ok {
+		if p, ok := meetingNode(e, goingOf(e, guests[e.ID]), onCalendar, len(files[e.ID]) > 0); ok {
 			out[e.ID.String()] = p
 		}
 	}
@@ -154,10 +159,10 @@ func mayBeMeeting(e *models.Event) bool {
 }
 
 // meetingNode is e's projection, with its member guests in the order they
-// were invited, the container whose calendar it's on (nil for none) and its
-// files, and whether it should have a node: one that connects something
-// beyond its organiser. Pure.
-func meetingNode(e *models.Event, guests []uuid.UUID, on *workGraph.Ref, files []models.EventFile) (workGraph.Projection, bool) {
+// were invited, the container whose calendar it's on (nil for none) and
+// whether it carries files, and whether it should have a node: one that
+// connects something beyond its organiser. Pure.
+func meetingNode(e *models.Event, guests []uuid.UUID, on *workGraph.Ref, carries bool) (workGraph.Projection, bool) {
 	var with []workGraph.Ref
 	for _, g := range guests {
 		if len(with) == maxWith {
@@ -167,8 +172,8 @@ func meetingNode(e *models.Event, guests []uuid.UUID, on *workGraph.Ref, files [
 			with = append(with, workGraph.Ref{Kind: workGraph.KindPerson, UUID: g.String()})
 		}
 	}
-	links := withFileLinks(refsBusiness.BodyLinks(workGraph.KindEvent, e.ID.String(), e.Notes), files)
-	if len(with) == 0 && on == nil && len(links) == 0 {
+	links := refsBusiness.BodyLinks(workGraph.KindEvent, e.ID.String(), e.Notes)
+	if len(with) == 0 && on == nil && len(links) == 0 && !carries {
 		return workGraph.Projection{}, false
 	}
 	p := workGraph.Projection{Changed: e.UpdatedAt, Edges: map[string][]workGraph.Ref{
@@ -186,23 +191,6 @@ func meetingNode(e *models.Event, guests []uuid.UUID, on *workGraph.Ref, files [
 		}
 	}
 	return p, true
-}
-
-// fileTargets are the work graph's kinds of the files a meeting links: a doc
-// and a task. A board is no link's target in the work graph
-// (workGraph.RefTargets), so it has none.
-var fileTargets = map[string]workGraph.Kind{fileDoc: workGraph.KindDoc, fileTask: workGraph.KindTask}
-
-// withFileLinks is links with the docs and tasks among files after them, each
-// once: one on a meeting links it as a link in its notes does. Pure.
-func withFileLinks(links []workGraph.Ref, files []models.EventFile) []workGraph.Ref {
-	for _, f := range files {
-		k, ok := fileTargets[f.Kind]
-		if r := (workGraph.Ref{Kind: k, UUID: f.Ref.String()}); ok && !slices.Contains(links, r) {
-			links = append(links, r)
-		}
-	}
-	return links
 }
 
 // eventNodesAfter is the nightly pass's page: up to n ids, after the cursor
@@ -229,4 +217,18 @@ func (s *service) eventNodesAfter(ctx context.Context, after string, n int) ([]s
 		next = out[n-1]
 	}
 	return out, next, nil
+}
+
+// goingOf is the members among guests (e's first, by when they were invited)
+// who haven't declined, as each answer stands for e's time (standingAnswer,
+// V-816): a decline for a time the meeting no longer has doesn't leave them
+// out. Pure.
+func goingOf(e *models.Event, guests []models.Attendee) []uuid.UUID {
+	var out []uuid.UUID
+	for _, g := range guests {
+		if g.UserID != nil && standingAnswer(e, g).Response != responseDeclined {
+			out = append(out, *g.UserID)
+		}
+	}
+	return out
 }

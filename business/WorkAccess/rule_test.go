@@ -3,6 +3,7 @@ package business
 import (
 	"context"
 	"errors"
+	roleModel "github.com/akashc777/OneCamp/models/postgres/ProjectRole"
 	"strings"
 	"testing"
 	"time"
@@ -178,12 +179,12 @@ func TestARefusalSaysWhoCan(t *testing.T) {
 		{Standing{ProjectUUID: "p", Role: RoleMember, EditWho: EditMembers}, NeedManage, TaskFacts{}, "Only the project's admins can change its settings."},
 		{Standing{ProjectUUID: "p", Role: RoleMember, EditWho: EditMembers}, NeedArchive, TaskFacts{}, "Only the project's admins and its team's admins can archive it."},
 	} {
-		err := c.s.CheckTask(c.need, c.facts)
+		err := c.s.checkTask(c.need, c.facts)
 		if !errors.Is(err, ErrNotAllowed) || err.Error() != c.words {
 			t.Errorf("%+v need %d: %v", c.s, c.need, err)
 		}
 	}
-	if err := (Standing{ProjectUUID: "p", Role: RoleMember, EditWho: EditMembers}).CheckTask(NeedEditTask, TaskFacts{}); err != nil {
+	if err := (Standing{ProjectUUID: "p", Role: RoleMember, EditWho: EditMembers}).checkTask(NeedEditTask, TaskFacts{}); err != nil {
 		t.Errorf("allowed: %v", err)
 	}
 }
@@ -193,14 +194,14 @@ func fakeRoles(t *testing.T, rows map[uuid.UUID]string, policy string) {
 	t.Helper()
 	oldRoles, oldWho := rolesIn, editWho
 	t.Cleanup(func() { rolesIn, editWho = oldRoles, oldWho })
-	rolesIn = func(_ context.Context, _ uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]string, error) {
+	rolesIn = func(_ context.Context, _ uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]roleModel.Held, bool, error) {
 		out := map[uuid.UUID]string{}
 		for _, id := range ids {
 			if r, ok := rows[id]; ok {
 				out[id] = r
 			}
 		}
-		return out, nil
+		return rolesOnly(out), false, nil
 	}
 	editWho = func(context.Context, string) string { return policy }
 }
@@ -236,22 +237,37 @@ func TestARoleIsTheLowerOfTheGraphsAndTheRows(t *testing.T) {
 
 // Of reads the standing the graph gives when no row says otherwise: an admin
 // edge an admin, a member edge a member, the team's admin count a steward,
-// the deletion an archive.
+// the deletion an archive. It names the person (Who), and a role holder
+// carries the project's field rules, unset here: "editors" in every group
+// (asana-14), which allows exactly today's people.
 func TestOfReadsTheGraphsStanding(t *testing.T) {
 	fakeRoles(t, nil, EditMembers)
 	ctx := context.Background()
+	who := uuid.NewString()
+	unset := FieldRules{Status: FieldEditors, Dates: FieldEditors, Assignee: FieldEditors, Values: FieldEditors,
+		Planning: FieldEditors, Content: FieldEditors}
 	for _, c := range []struct {
 		p    dgraphStruct.DgraphProject
 		want Standing
 	}{
-		{dgraphStruct.DgraphProject{Uuid: "P1", IsProjectAdmin: 1, IsProjectMember: 1}, Standing{ProjectUUID: "p1", Role: RoleAdmin, EditWho: EditMembers}},
-		{dgraphStruct.DgraphProject{Uuid: "p3", IsProjectMember: 1}, Standing{ProjectUUID: "p3", Role: RoleMember, EditWho: EditMembers}},
-		{dgraphStruct.DgraphProject{Uuid: "p4", Team: &dgraphStruct.DgraphTeam{IsAdmin: 1}}, Standing{ProjectUUID: "p4", Steward: true}},
+		{dgraphStruct.DgraphProject{Uuid: "P1", IsProjectAdmin: 1, IsProjectMember: 1}, Standing{ProjectUUID: "p1", Role: RoleAdmin, EditWho: EditMembers, FieldWho: unset, Who: who}},
+		{dgraphStruct.DgraphProject{Uuid: "p3", IsProjectMember: 1}, Standing{ProjectUUID: "p3", Role: RoleMember, EditWho: EditMembers, FieldWho: unset, Who: who}},
+		{dgraphStruct.DgraphProject{Uuid: "p4", Team: &dgraphStruct.DgraphTeam{IsAdmin: 1}}, Standing{ProjectUUID: "p4", Steward: true, Who: who}},
 	} {
 		p := c.p
-		got, err := Of(ctx, uuid.NewString(), &p)
+		got, err := Of(ctx, who, &p)
 		if err != nil || got != c.want {
 			t.Errorf("%+v: %+v %v, want %+v", c.p, got, err, c.want)
+		}
+		// Unset rules allow exactly today's people (306481e76's rule).
+		today := got
+		today.FieldWho = FieldRules{}
+		for _, n := range fieldNeeds {
+			for _, f := range allFacts {
+				if got.CanOnTask(n, f) != todayOnTask(today, n, f) {
+					t.Errorf("%s need %d %+v: %v, today %v", c.p.Uuid, n, f, got.CanOnTask(n, f), !got.CanOnTask(n, f))
+				}
+			}
 		}
 	}
 }

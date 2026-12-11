@@ -153,11 +153,32 @@ func NextZoneChange(t time.Time) time.Time {
 	return time.Date(y+1, 1, 1, 0, 0, 0, 0, time.UTC).In(t.Location())
 }
 
-// DayStart is the midnight that starts t's day in loc. Days are counted in
-// the reader's zone, so "today" is the day their calendar shows.
+// DayStart is the first instant of t's day in loc (StartOfDay). Days are
+// counted in the reader's zone, so "today" is the day their calendar shows.
 func DayStart(t time.Time, loc *time.Location) time.Time {
 	y, m, d := t.In(loc).Date()
-	return time.Date(y, m, d, 0, 0, 0, 0, loc)
+	return StartOfDay(y, m, d, loc)
+}
+
+// StartOfDay is the first instant of the day y-m-d in loc: its midnight, or,
+// where a clock change skips that midnight (America/Santiago on 6 Sep 2026,
+// America/Havana on 8 Mar 2026: 23:59:59 is followed by 01:00), the first
+// time the day has. time.Date resolves a skipped time with the offset from
+// after the change, which lands before the change, at 23:00 the day before;
+// moved on by the gap it is the day's first time, as the web's dayFromParts
+// and localMidnight have it (a Date built in a skipped time moves on by the
+// gap). East of UTC (Beirut, Cairo) time.Date already lands after the change.
+// A day the month hasn't (31 Feb) is the day it rolls over to. Pure.
+func StartOfDay(y int, m time.Month, d int, loc *time.Location) time.Time {
+	y, m, d = time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Date()
+	t := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	if t.Day() == d {
+		return t
+	}
+	_, before := t.Zone()
+	_, change := t.ZoneBounds()
+	_, after := change.Zone()
+	return t.Add(time.Duration(after-before) * time.Second)
 }
 
 // PlaceName is a time zone as people say it: its city, "New York" for

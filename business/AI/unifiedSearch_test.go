@@ -90,25 +90,6 @@ func TestWorkspaceHits_TitleMetaAndRouting(t *testing.T) {
 	}
 }
 
-func TestUnifiedSearchCacheArgs(t *testing.T) {
-	a := unifiedSearchCacheArgs("user-1", "  Hello World ")
-	b := unifiedSearchCacheArgs("user-1", "hello world")
-	if len(a) != 2 || a[0] != "user-1" {
-		t.Fatalf("unexpected args: %v", a)
-	}
-	// Normalization: case + surrounding whitespace must not change the key.
-	if a[1] != b[1] {
-		t.Fatalf("normalized queries should share a hash: %q vs %q", a[1], b[1])
-	}
-	// Different user → different namespace arg; different query → different hash.
-	if c := unifiedSearchCacheArgs("user-2", "hello world"); c[0] == a[0] {
-		t.Fatal("different users must not share the user arg")
-	}
-	if d := unifiedSearchCacheArgs("user-1", "different"); d[1] == a[1] {
-		t.Fatal("different queries must not share the hash")
-	}
-}
-
 func TestQueryTokensAndMatch(t *testing.T) {
 	toks := queryTokens("  Launch DATE, q3!! ")
 	// lowercased, punctuation-trimmed, deduped, drops <2-char tokens

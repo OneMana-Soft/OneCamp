@@ -111,6 +111,10 @@ func ChangeBoardLink(ctx context.Context, grantID uuid.UUID, in BoardLinkChange)
 	if g == nil || g.RevokedAt != nil || grantExpired(ctx, g) || g.ResourceType != guestModel.ResourceBoard {
 		return nil, ErrNotABoardLink
 	}
+	// An invite always ends (InviteDays): "never" is refused, its end kept.
+	if in.NeverExpires && g.InviteeEmail != nil {
+		return nil, ErrInviteNeverEnds
+	}
 	c := guestModel.LinkChange{Capability: g.Capability, ExpiresAt: g.ExpiresAt, PasswordHash: g.PasswordHash}
 	if in.Capability != nil {
 		if c.Capability, err = BoardRole(*in.Capability); err != nil {

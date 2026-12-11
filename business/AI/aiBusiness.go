@@ -152,8 +152,9 @@ func connectorAwarenessPrompt(connected []string) string {
 	var sb strings.Builder
 	sb.WriteString("\n\n## Connected Accounts\n")
 	if len(connected) == 0 {
-		sb.WriteString("The user has NOT connected any external accounts (Gmail, Google Calendar, GitHub) yet. ")
+		sb.WriteString("The user has NOT connected any external accounts (Gmail, GitHub) yet. ")
 		sb.WriteString("If they ask you to access one, tell them to connect it first under Settings → Connectors. Do not claim you performed an action you cannot.\n")
+		sb.WriteString(calendarNeedsNoConnectorLine)
 		return sb.String()
 	}
 	sb.WriteString("The user HAS connected these accounts, and you CAN access them via your tools right now: ")
@@ -162,8 +163,19 @@ func connectorAwarenessPrompt(connected []string) string {
 	sb.WriteString("- When the user asks about a connected account, USE the matching tool — do NOT say you lack access. You have access.\n")
 	sb.WriteString("- For accounts NOT in the connected list, tell the user to connect it under Settings → Connectors.\n")
 	sb.WriteString("- Keep answers about connected accounts concise. For a simple yes/no like \"can you access my email?\", answer in one short sentence and offer to help.\n")
+	sb.WriteString(calendarNeedsNoConnectorLine)
 	return sb.String()
 }
+
+// calendarNeedsNoConnectorLine keeps calendar asks off the connector advice
+// above. The calendar tools read and write the OneCamp calendar as the member
+// asking, with no connector (a linked Google Calendar only gets a copy), and a
+// new event goes to the member as a card to confirm before anything is written.
+// Without it the model sent "when are Maya and Jonas both free?" to Settings →
+// Connectors and narrated a booking it never proposed (V-1697).
+const calendarNeedsNoConnectorLine = "- The calendar tools (calendar_list_events, calendar_find_time, calendar_create_event) work on the user's OneCamp calendar with no connector: " +
+	"use them whenever the user asks about their schedule, when people are free or to book a meeting, and never ask them to connect a calendar first. " +
+	"calendar_create_event shows the user the event to confirm, and nothing is on the calendar until they do, so never say a meeting is scheduled or booked.\n"
 
 // AskAISystemPromptWithConnectors composes the Q&A system prompt and appends
 // per-user connector awareness so the model knows what it can actually reach.
@@ -1181,11 +1193,13 @@ func agentMaxIterations() int {
 // endpoint — no provider-specific function-calling API is assumed. The bounded
 // iteration count keeps cost/latency predictable on paid cloud endpoints too.
 //
-// Returns the final assistant text (sanitized) and the deferred write actions
-// from the final round.
+// Returns the final assistant text (sanitized, and never claiming a change that
+// waits on the member's confirm: see runReadLoop) and the deferred write actions
+// of every round.
 func RunAgentReadLoop(
 	ctx context.Context,
 	userInfo *userModels.UserInfo,
+	question string,
 	baseMessages []ai.ChatMessage,
 	initialText string,
 	initialActions []ai.ProposedAction,
@@ -1195,13 +1209,9 @@ func RunAgentReadLoop(
 	cb *ai.CircuitBreaker,
 ) (string, []ai.ProposedAction) {
 	svc := ai.GetService()
-	text := initialText
-	actions := initialActions
-	var writes []ai.ProposedAction
-
 	if svc == nil || !svc.IsEnabled() {
-		_, writes = ai.ClassifyActions(actions)
-		return text, writes
+		_, writes := ai.ClassifyActions(initialActions)
+		return HoldUnconfirmedWriteClaim(question, initialText, writes), writes
 	}
 	// Fall back to the workspace default client/breaker if the caller did not
 	// resolve one (defensive: keeps the loop usable from any call site).
@@ -1215,6 +1225,73 @@ func RunAgentReadLoop(
 	// Work on a copy so we never mutate the caller's prompt slice.
 	msgs := make([]ai.ChatMessage, len(baseMessages))
 	copy(msgs, baseMessages)
+
+	// ask is one extra model round: the model's last turn and a user turn are
+	// added to the conversation, and the model answers. assistant→user ordering
+	// preserves the strict role alternation some providers (e.g. Anthropic)
+	// require. Every round is bound by the same resiliency gate as the primary
+	// chat call — a loop must never bypass the breaker/limiter — and uses the
+	// per-model breaker so the picked model's health is isolated.
+	ask := func(iter int, assistantTurn, userTurn string) (string, bool) {
+		msgs = append(msgs,
+			ai.ChatMessage{Role: "assistant", Content: assistantTurn},
+			ai.ChatMessage{Role: "user", Content: userTurn},
+		)
+		if err := cb.Allow(); err != nil {
+			helpers.LogInfoWithContext(ctx, "AI agent loop: stopping at iteration %d (circuit: %v)", iter+1, err)
+			return "", false
+		}
+		if err := svc.Resiliency.CheckRateLimit(ctx, userInfo.UserDgraphInfo.Uuid); err != nil {
+			helpers.LogInfoWithContext(ctx, "AI agent loop: stopping at iteration %d (rate limit: %v)", iter+1, err)
+			return "", false
+		}
+		next, err := ai.ChatWithRescue(ctx, llm, msgs, opts)
+		if err != nil {
+			cb.RecordResult(err)
+			helpers.LogErrorWithContext(ctx, "AI agent loop: model call failed at iteration %d: %v", iter+1, err)
+			return "", false
+		}
+		cb.RecordSuccess()
+		return next, true
+	}
+	return runReadLoop(ctx, userInfo, question, initialText, initialActions, localization, ask)
+}
+
+// runReadLoop is RunAgentReadLoop's loop, with the model round passed in as
+// ask so a test can drive it on a fake model. It runs read tools, asks again
+// with their results, and collects every write for the caller to show as a
+// card; it never runs a write.
+//
+// It also holds the ask stream's one claim rule: an answer may not say it made
+// a change that nothing proposed. A turn that claims one with no write proposed
+// gets ONE corrective round per answer (ai.NoWriteCorrection), so a model that
+// narrated "I've scheduled ..." instead of calling calendar_create_event can
+// make the call, and the card shows. Whatever it answers, the reply that leaves
+// goes through HoldUnconfirmedWriteClaim.
+func runReadLoop(
+	ctx context.Context,
+	userInfo *userModels.UserInfo,
+	question string,
+	initialText string,
+	initialActions []ai.ProposedAction,
+	localization map[string]string,
+	ask func(iter int, assistantTurn, userTurn string) (string, bool),
+) (string, []ai.ProposedAction) {
+	text := initialText
+	actions := initialActions
+	var writes []ai.ProposedAction
+	// round asks the model once more and takes its answer as the new turn.
+	round := func(iter int, assistantTurn, userTurn string) bool {
+		next, ok := ask(iter, assistantTurn, userTurn)
+		if !ok {
+			return false
+		}
+		var cleanNext string
+		cleanNext, actions = ai.ParseToolCalls(next)
+		text = SanitizeResponse(cleanNext)
+		return true
+	}
+	corrected := false
 
 	maxIters := agentMaxIterations()
 	// Cache read results by action signature so a model that ignores the
@@ -1252,7 +1329,15 @@ func RunAgentReadLoop(
 		reads, roundWrites := ai.ClassifyActions(actions)
 		addWrites(roundWrites)
 		if len(reads) == 0 {
-			break // nothing left to resolve; remaining writes await confirmation
+			if corrected || !ClaimsUnproposedWrite(question, text, writes) {
+				break // nothing left to resolve; remaining writes await confirmation
+			}
+			corrected = true
+			helpers.LogInfoWithContext(ctx, "AI agent loop: the answer claimed a change with nothing proposed; asking the model once to make it or say it was not made")
+			if !round(iter, strings.TrimSpace(text), ai.NoWriteCorrection) {
+				break
+			}
+			continue
 		}
 		iterations++
 
@@ -1284,41 +1369,21 @@ func RunAgentReadLoop(
 		resultsText := loopLimits.TruncateForPrompt(ctx, toolResults.String(), loopLimits.ContextBudget())
 
 		// Feed the model its own prior turn + the tool results so it can
-		// continue toward the user's goal. assistant→user ordering preserves
-		// the strict role alternation some providers (e.g. Anthropic) require.
+		// continue toward the user's goal.
 		assistantTurn := strings.TrimSpace(text)
 		if assistantTurn == "" {
 			assistantTurn = "(calling tools)"
 		}
-		msgs = append(msgs,
-			ai.ChatMessage{Role: "assistant", Content: assistantTurn},
-			ai.ChatMessage{Role: "user", Content: ai.ToolResultsTurn(resultsText,
-				"Use these results to answer the user. If the user also asked you to send, post, create, or schedule something, emit the appropriate <tool_call> now using the real values from these results. Copy any UUID exactly as it appears, character for character - do not shorten, edit, or invent one. Do not call the same read-only tool again.")},
-		)
-
-		// Bound every extra model round by the same resiliency gate as the
-		// primary chat call — a loop must never bypass the breaker/limiter.
-		// Uses the per-model breaker so the picked model's health is isolated.
-		if err := cb.Allow(); err != nil {
-			helpers.LogInfoWithContext(ctx, "AI agent loop: stopping at iteration %d (circuit: %v)", iter+1, err)
+		if !round(iter, assistantTurn, ai.ToolResultsTurn(resultsText,
+			"Use these results to answer the user. If the user also asked you to send, post, create, or schedule something, emit the appropriate <tool_call> now using the real values from these results. Copy any UUID exactly as it appears, character for character - do not shorten, edit, or invent one. Do not call the same read-only tool again.")) {
 			break
 		}
-		if err := svc.Resiliency.CheckRateLimit(ctx, userInfo.UserDgraphInfo.Uuid); err != nil {
-			helpers.LogInfoWithContext(ctx, "AI agent loop: stopping at iteration %d (rate limit: %v)", iter+1, err)
-			break
-		}
-		next, err := ai.ChatWithRescue(ctx, llm, msgs, opts)
-		if err != nil {
-			cb.RecordResult(err)
-			helpers.LogErrorWithContext(ctx, "AI agent loop: model call failed at iteration %d: %v", iter+1, err)
-			break
-		}
-		cb.RecordSuccess()
-
-		var cleanNext string
-		cleanNext, actions = ai.ParseToolCalls(next)
-		text = SanitizeResponse(cleanNext)
 	}
+	// A round that ran on the last iteration was never classified above; its
+	// writes still go out as cards (a corrective round's create among them), and
+	// the signature dedupe keeps the writes already collected from repeating.
+	_, lastWrites := ai.ClassifyActions(actions)
+	addWrites(lastWrites)
 
 	// Repair any write action whose *_uuid param the model mis-transcribed
 	// from a read result, using the ground-truth UUIDs we actually surfaced.
@@ -1332,7 +1397,7 @@ func RunAgentReadLoop(
 			iterations, len(resultCache), len(writes), repaired)
 	}
 
-	return text, writes
+	return HoldUnconfirmedWriteClaim(question, text, writes), writes
 }
 
 // agentEntityRef is one entity (with its display name) that a read tool

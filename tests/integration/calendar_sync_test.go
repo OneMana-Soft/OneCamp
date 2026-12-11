@@ -47,11 +47,12 @@ func migrationSQL(t *testing.T, name, dir string) string {
 }
 
 func TestCalendarSyncMigrationUpDownUp(t *testing.T) {
-	// calendar_sync_refusals, a later migration, points at calendar_sync_links:
+	// calendar_sync_refusals and calendar_sync_conflicts, later migrations,
+	// point at calendar_sync_links:
 	// the down takes it first and the up puts it back after, as migrating down
 	// and up again would.
-	up := migrationSQL(t, "calendar_sync", "up") + migrationSQL(t, "calendar_sync_refusals", "up")
-	down := migrationSQL(t, "calendar_sync_refusals", "down") + migrationSQL(t, "calendar_sync", "down")
+	up := migrationSQL(t, "calendar_sync", "up") + migrationSQL(t, "calendar_sync_refusals", "up") + migrationSQL(t, "calendar_sync_conflicts", "up")
+	down := migrationSQL(t, "calendar_sync_conflicts", "down") + migrationSQL(t, "calendar_sync_refusals", "down") + migrationSQL(t, "calendar_sync", "down")
 	env := integration.SetupEnv(t)
 	for i, step := range []struct {
 		sql  string

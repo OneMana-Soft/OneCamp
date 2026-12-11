@@ -209,20 +209,25 @@ func List(ctx context.Context, webhookID uuid.UUID, state string, before int64, 
 	return scanRows(rows)
 }
 
-// Replay makes a webhook's delivery go again from its first try, with the same
-// body and event id: false when there is no such delivery, or one is going now.
-func Replay(ctx context.Context, webhookID uuid.UUID, id int64) (bool, error) {
+// Replay makes a webhook's failed delivery go again from its first try, with
+// the same body and event id, in one statement. Only a dead one goes: one sent
+// again already is pending, so a second Send again (a double press, a second
+// admin, a stale page) never sends it twice, and one that arrived is never
+// sent again. It answers the state the delivery was in ("" when the webhook
+// has no such delivery) and whether it goes; two at once both read dead, and
+// the row's lock lets one of them through.
+func Replay(ctx context.Context, webhookID uuid.UUID, id int64) (state string, replayed bool, err error) {
 	cctx, cancel := timeout(ctx)
 	defer cancel()
-	res, err := db().ExecContext(cctx, `
-		UPDATE webhook_deliveries SET state = 'pending', attempts = 0, next_at = NOW(), finished_at = NULL,
-			claimed_by = NULL, claimed_until = NULL
-		WHERE id = $1 AND webhook_id = $2 AND (claimed_until IS NULL OR claimed_until < NOW())`, id, webhookID)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n == 1, err
+	err = db().QueryRowContext(cctx, `
+		WITH was AS (SELECT state FROM webhook_deliveries WHERE id = $1 AND webhook_id = $2),
+		sent AS (
+			UPDATE webhook_deliveries SET state = 'pending', attempts = 0, next_at = NOW(), finished_at = NULL,
+				claimed_by = NULL, claimed_until = NULL
+			WHERE id = $1 AND webhook_id = $2 AND state = 'dead' AND (claimed_until IS NULL OR claimed_until < NOW())
+			RETURNING id)
+		SELECT COALESCE((SELECT state FROM was), ''), EXISTS (SELECT 1 FROM sent)`, id, webhookID).Scan(&state, &replayed)
+	return state, replayed, err
 }
 
 // ReplayDead sends a webhook's dead deliveries again from their first try, at

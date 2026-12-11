@@ -283,11 +283,6 @@ func SavePlan(ctx context.Context, jobId uuid.UUID, plan json.RawMessage, chunks
 	return jobs.SavePlan(ctx, jobId, plan, generic)
 }
 
-// UpdateOptions is called by Run if the operator tweaked knobs after planning.
-func UpdateOptions(ctx context.Context, jobId uuid.UUID, options json.RawMessage) error {
-	return jobs.UpdateOptions(ctx, jobId, options)
-}
-
 // UpdateProgress merges a progress JSONB patch into the existing column.
 // The patch is shallow-merged with jsonb || jsonb so workers can update
 // individual stage counters without reading-modifying-writing the whole

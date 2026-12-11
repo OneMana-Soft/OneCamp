@@ -383,6 +383,45 @@ func TestAnAgentSeesOnlyWhatItsAskerCan(t *testing.T) {
 		}
 	})
 
+	// An agent searching for someone other than its sponsor leaves out the
+	// sponsor's own mail and repositories, and says so; the sponsor's own
+	// search offers to connect them instead.
+	t.Run("someone else's search through the agent leaves out the sponsor's mail and repositories", func(t *testing.T) {
+		sponsorInfo, err := aiBusiness.BuildUserInfoByUserUUID(ctx, sponsor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		notes := func(ctx context.Context) map[string]string {
+			t.Helper()
+			resp, err := aiBusiness.UnifiedSearch(ctx, sponsorInfo, "plan")
+			if err != nil {
+				t.Fatalf("search: %v", err)
+			}
+			if !resp.Enabled {
+				t.Fatal("the search answered as switched off")
+			}
+			out := map[string]string{}
+			for _, g := range resp.Groups {
+				out[g.Source] = g.Note
+			}
+			return out
+		}
+		const notSearched = "belongs to the person who set up this agent, so it was not searched."
+		own := notes(ctx)
+		forOther := notes(ai.WithRunRequester(ctx, asker, sponsor))
+		for _, src := range []string{aiBusiness.UnifiedSourceGmail, aiBusiness.UnifiedSourceGitHub} {
+			if _, ok := own[src]; !ok {
+				t.Fatalf("the sponsor's own search has no %s group", src)
+			}
+			if strings.Contains(own[src], notSearched) {
+				t.Errorf("the sponsor's own search says their %s was not searched: %q", src, own[src])
+			}
+			if !strings.Contains(forOther[src], notSearched) {
+				t.Errorf("a search for someone else must leave out the sponsor's %s and say so; its note: %q", src, forOther[src])
+			}
+		}
+	})
+
 	t.Run("someone else, mentioning it in a group chat, reaches only what both of them can", func(t *testing.T) {
 		obs := brain.run(t, func() {
 			agentBusiness.RunAgentGroupReply(ctx, agent, asker, askerGroup, "@Scout find the plan", "")
@@ -1144,7 +1183,7 @@ func TestAnAgentSeesOnlyWhatItsAskerCan(t *testing.T) {
 			t.Fatal(err)
 		}
 		fakeGitHub(t, map[string]string{"/repos/acme/playbook/issues": string(issues)})
-		githubBusiness.StartGitHubImportWorker(ctx)
+		startImportWorker(t)
 		// The sponsor imports the repository's issues into the project, and the
 		// task made from the issue is created, which the agent is bound to.
 		obs := brain.run(t, func() {
@@ -1623,6 +1662,26 @@ func fakeGitHub(t *testing.T, bodies map[string]string) {
 	real := http.DefaultTransport
 	http.DefaultTransport = githubStandIn{real: real, bodies: bodies}
 	t.Cleanup(func() { http.DefaultTransport = real })
+}
+
+// startImportWorker runs the GitHub import worker until the test ends, then
+// stops it and waits for its loops to end (V-1744): one left running ticks
+// every 30 s for the rest of the process, and a later test's store-tap
+// window counts its Postgres calls as that test's.
+func startImportWorker(t *testing.T) {
+	t.Helper()
+	ctx, stop := context.WithCancel(context.Background())
+	wait := githubBusiness.StartGitHubImportWorker(ctx)
+	t.Cleanup(func() {
+		stop()
+		ended := make(chan struct{})
+		go func() { wait(); close(ended) }()
+		select {
+		case <-ended:
+		case <-time.After(10 * time.Second):
+			t.Errorf("the GitHub import worker's loops still ran 10 s after it was stopped")
+		}
+	})
 }
 
 type githubStandIn struct {

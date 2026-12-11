@@ -36,25 +36,13 @@ import (
 
 const randomRows = 10000
 
-// statementsGetAMinute gives each statement a minute until the test ends,
-// where production gives it 3 s (ConnectPostgres's dbTimeout). The tests here
-// check what Row Query's SQL means and how much it reads, never how fast it
-// runs, and on a loaded machine a window ran past the 3 s in runs that pass
-// alone: the evaluator test in batches 12 and 13, the window budget in 14.
-func statementsGetAMinute(t *testing.T) {
-	t.Helper()
-	saved := postgresInit.DBConn.DBTimeout
-	postgresInit.DBConn.DBTimeout = time.Minute
-	t.Cleanup(func() { postgresInit.DBConn.DBTimeout = saved })
-}
-
 func TestRowQueryMeansWhatItsEvaluatorMeans(t *testing.T) {
 	env := integration.SetupEnv(t)
 	ctx := context.Background()
 	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	statementsGetAMinute(t)
+	integration.StatementsGetAMinute(t)
 	// A write reads its row back with the people cells named, from Dgraph.
 	integration.SetupDgraph(t)
 	user := func(name string) uuid.UUID {

@@ -156,7 +156,13 @@ func SetDocLook(w http.ResponseWriter, r *http.Request) {
 	}
 	if file, ok := in.Look.CoverFile(); ok {
 		a, err := attachmentBusiness.GetAttachmentByObjUUID(ctx, file, postgresStruct.ATTACHMENT_SRC_DOC)
-		if err != nil || a == nil || !strings.EqualFold(a.SrcValue, in.DocUUID) || !a.DeletedAt.IsZero() {
+		if err != nil && !errors.Is(err, helpers.ErrNotFound) {
+			// The files couldn't be read: the server's, to try again, not
+			// the person's image to upload again.
+			helpers.WriteReadFailure(w, r, err, "file", "controllers/SetDocLook")
+			return
+		}
+		if a == nil || !strings.EqualFold(a.SrcValue, in.DocUUID) || !a.DeletedAt.IsZero() {
 			badRequest(w, "That image isn't one of this doc's files. Upload it again.")
 			return
 		}

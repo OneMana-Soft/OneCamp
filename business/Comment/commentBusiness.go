@@ -18,6 +18,7 @@ import (
 	"github.com/akashc777/OneCamp/initializers/firebaseInit"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	openSearchStruct "github.com/akashc777/OneCamp/models/openSearch"
+	followModels "github.com/akashc777/OneCamp/models/postgres/Follow"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/akashc777/OneCamp/models/taskread"
 	ai "github.com/akashc777/OneCamp/services/AI"
@@ -65,6 +66,21 @@ func CreateCommentInTask(ctx context.Context, dgraphTask *dgraphStruct.DgraphTas
 		helpers.GoSafeNamed("sendNewTaskCommentNotification", func() {
 			sendNewTaskCommentNotification(notificationTitle, notificationBody, commentUUID.String(), mentionList, rawDgraphTaskInfo, &userInfo.UserDgraphInfo)
 		})
+		// Commenting follows the task, being mentioned in it too (linear-33),
+		// for whoever may read it now; an unfollow is kept.
+		modes := map[string]string{}
+		for _, m := range mentionList {
+			if m != nil && m.Uuid != "" {
+				modes[m.Uuid] = followModels.ModeMentions
+			}
+		}
+		modes[userInfo.UserDgraphInfo.Uuid] = followModels.ModeAll
+		followCtx := context.WithoutCancel(ctx)
+		if follow := taskFollower; follow != nil {
+			helpers.GoSafeNamed("business/Comment autoFollowTask", func() {
+				follow(followCtx, rawDgraphTaskInfo.Uuid, modes)
+			})
+		}
 	}
 
 	return

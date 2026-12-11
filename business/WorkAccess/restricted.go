@@ -16,6 +16,7 @@ import (
 
 	taskDomain "github.com/akashc777/OneCamp/domain/Task"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
+	"github.com/akashc777/OneCamp/models/pgexec"
 	restrictionModel "github.com/akashc777/OneCamp/models/postgres/TaskRestriction"
 	"github.com/akashc777/OneCamp/models/taskread"
 	taskReadGeneration "github.com/akashc777/OneCamp/models/taskread/generation"
@@ -24,14 +25,24 @@ import (
 
 func init() {
 	taskread.Decide = hiddenFor
+	taskread.Plan = planCandidates
 }
 
 // Seams for tests: the rows and the graph the decision reads, and who may be
 // granted.
 var (
 	restrictionCandidates = func(ctx context.Context, reader uuid.UUID) ([]restrictionModel.Candidate, error) {
-		return keptCandidates.Get(ctx, reader.String(), func(ctx context.Context) ([]restrictionModel.Candidate, error) {
-			return restrictionModel.Candidates(ctx, reader)
+		// Once per reading request (the filter's decision, then the page's
+		// task facts: FactsForMany), and across requests for their generation;
+		// the request's planned read (planCandidates) serves it while no change
+		// has been committed since it was planned.
+		return taskread.Keep(ctx, "restriction-candidates:"+reader.String(), func() ([]restrictionModel.Candidate, error) {
+			if a, ok := taskread.Ahead(ctx).(*candidatesAhead); ok && a.read && a.reader == reader && a.at == taskReadGeneration.Bumps() {
+				return a.rows, a.err
+			}
+			return keptCandidates.Get(ctx, reader.String(), func(ctx context.Context) ([]restrictionModel.Candidate, error) {
+				return restrictionModel.Candidates(ctx, reader)
+			})
 		})
 	}
 	readStanding = taskDomain.GetTasksStandingFor
@@ -47,6 +58,51 @@ var (
 // decision's rows (models/taskread/generation).
 var keptCandidates = taskReadGeneration.NewCache[[]restrictionModel.Candidate]()
 
+// candidatesAhead is the restriction rows planCandidates read ahead for
+// reader, once its round trip has run (read), planned at generation at.
+type candidatesAhead struct {
+	reader uuid.UUID
+	at     int64
+	rows   []restrictionModel.Candidate
+	err    error
+	read   bool
+}
+
+// planCandidates is taskread.Plan: the decision's restriction rows for
+// reader, planned for the request's round trip, unless kept ones serve it
+// (keptCandidates). restrictionCandidates takes what it read (taskread.Ahead)
+// and it is kept as the decision's own read would be, at the count of
+// committed changes taken when it was planned. The decision's other
+// reads wait on the graph's (readStanding).
+func planCandidates(ctx context.Context, reader string) (any, pgexec.Planned) {
+	me := readerID(reader)
+	if _, ok := keptCandidates.Kept(ctx, me.String()); ok {
+		return nil, pgexec.Planned{}
+	}
+	a := &candidatesAhead{reader: me, at: taskReadGeneration.Bumps()}
+	read := restrictionModel.CandidatesRead(me, &a.rows)
+	if read == nil {
+		return nil, pgexec.Planned{}
+	}
+	return a, pgexec.Planned{Reads: []*pgexec.Read{read}, Then: func() {
+		a.err, a.read = read.Err, true
+		if a.err == nil {
+			// Kept at the count taken when the read was planned: a change
+			// committed while it ran may not be in the rows.
+			keptCandidates.KeepAt(ctx, me.String(), a.at, a.rows)
+		}
+	}}
+}
+
+// readerID is reader's uuid: uuid.Nil (nobody) for "" or one that isn't.
+func readerID(reader string) uuid.UUID {
+	me, err := uuid.Parse(strings.TrimSpace(reader))
+	if err != nil {
+		return uuid.Nil
+	}
+	return me
+}
+
 // hiddenFor is every restricted task, by lower-case uuid, true for those
 // reader (a user uuid) may not see and false for those they may, which carry
 // the lock (WA2b; models/taskread.Decide). Hidden are those its rows don't
@@ -61,10 +117,7 @@ func hiddenFor(ctx context.Context, reader string) (map[string]bool, error) {
 
 // hidden is hiddenFor, with the reader's assignments counted or not.
 func hidden(ctx context.Context, reader string, assignments bool) (map[string]bool, error) {
-	me, err := uuid.Parse(strings.TrimSpace(reader))
-	if err != nil {
-		me = uuid.Nil
-	}
+	me := readerID(reader)
 	rows, err := restrictionCandidates(ctx, me)
 	if err != nil || len(rows) == 0 {
 		return nil, err

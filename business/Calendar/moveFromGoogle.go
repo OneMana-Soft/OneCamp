@@ -119,6 +119,14 @@ type syncLedger interface {
 	// with their counts, and an admin's break of one (nil: no such link).
 	ledgerPage(ctx context.Context, f models.SyncLedgerFilter) ([]models.SyncLedgerRow, error)
 	breakByAdmin(ctx context.Context, id uuid.UUID, why string) (*models.SyncLink, bool, error)
+	// Sync conflicts (syncConflicts.go): keepConflicts keeps owners' losing
+	// versions, one per event, superseding those events' open ones; conflictsOf is a page of an
+	// owner's open ones, openConflict one of them (nil: not theirs, or not
+	// open), and resolveConflict resolves one of theirs (false: none).
+	keepConflicts(ctx context.Context, cs []models.SyncConflict) error
+	conflictsOf(ctx context.Context, owner uuid.UUID, limit, offset int) ([]models.SyncConflict, error)
+	openConflict(ctx context.Context, id, owner uuid.UUID) (*models.SyncConflict, error)
+	resolveConflict(ctx context.Context, id, owner uuid.UUID, how string) (bool, error)
 	calendarsOf(ctx context.Context, link uuid.UUID) ([]models.SyncCalendar, error)
 	// calendarsInto are the links' calendars that come into any of
 	// calendars, with their links' providers (origin.go).

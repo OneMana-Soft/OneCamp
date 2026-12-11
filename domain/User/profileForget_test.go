@@ -90,6 +90,48 @@ func TestASecondForgetThatPanicsDoesNotEndTheServer(t *testing.T) {
 	}
 }
 
+// The second forget is background work a shutdown, a one-shot and a test
+// wait for (helpers.SettleBackground): until it has run, a settle says the
+// profiles' second forgets are still due, and once it has, nothing is.
+func TestASettleWaitsForTheSecondForget(t *testing.T) {
+	hook := &countDeletes{}
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+	client.AddHook(hook)
+	savedClient, savedSettle := redisInit.RedisClient, profileSettle
+	redisInit.RedisClient, profileSettle = client, 300*time.Millisecond
+	t.Cleanup(func() {
+		redisInit.RedisClient, profileSettle = savedClient, savedSettle
+		_ = client.Close()
+	})
+
+	forgetProfile(context.Background(), "a-person")
+	if forgetsDue.Settle(0) {
+		t.Fatal("right after a change, a settle says no second forget is due")
+	}
+	if busy := helpers.SettleBackground(10 * time.Second); len(busy) > 0 {
+		t.Fatalf("still busy after the settle: %v", busy)
+	}
+	if got := hook.deletes.Load(); got != 4 {
+		t.Errorf("%d deletes were asked for by the time the settle returned; want 4 (two at once, two after profileSettle)", got)
+	}
+}
+
+// countDeletes answers every delete without a server and counts them.
+type countDeletes struct{ deletes atomic.Int64 }
+
+func (h *countDeletes) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *countDeletes) ProcessHook(redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "del" || cmd.Name() == "unlink" {
+			h.deletes.Add(1)
+		}
+		return nil
+	}
+}
+func (h *countDeletes) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
 // A person's cached profile is forgotten in one place. forgetProfile is the
 // invalidation that also outlasts a read in flight during the change; a Delete
 // of either key anywhere else is a second, weaker one, and a change that used it

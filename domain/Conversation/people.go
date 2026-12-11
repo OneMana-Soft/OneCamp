@@ -9,9 +9,11 @@ import (
 	"strings"
 
 	"github.com/akashc777/OneCamp/helpers"
+	"github.com/akashc777/OneCamp/helpers/dgraphquery"
 	"github.com/akashc777/OneCamp/initializers/dgraphInit"
 	"github.com/akashc777/OneCamp/models/dgexec"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
+	"github.com/google/uuid"
 )
 
 // ErrNoConversation is a DM, group or channel the graph doesn't have.
@@ -126,6 +128,35 @@ func ChannelPeople(ctx context.Context, channelUUID string) ([]*dgraphStruct.Dgr
 		} }`, map[string]string{"$ch": channelUUID}, "c")
 	if errors.Is(err, dgexec.ErrNotFound) {
 		return nil, ErrNoConversation
+	}
+	if err != nil {
+		return nil, err
+	}
+	return c.People, nil
+}
+
+// ChannelPeopleAmong is, of the people ids, those who are members of the
+// channel channelUUID, as the graph has them (uid, uuid, names, picture,
+// flags), in one read bounded by ids: whom a channel call's invite may ring
+// (V-1436). A deactivated member is not among them, so an invite never
+// rings them. Nobody for no ids, or a channel the graph doesn't have.
+func ChannelPeopleAmong(ctx context.Context, channelUUID string, ids []uuid.UUID) ([]*dgraphStruct.DgraphUser, error) {
+	list := dgraphquery.UUIDListOf(ids)
+	if list == "" {
+		return nil, nil
+	}
+	c, err := dgexec.First[struct {
+		People []*dgraphStruct.DgraphUser `json:"ch_members"`
+	}](ctx, `query ChannelPeopleAmong($ch: string) {
+		c(func: eq(ch_uuid, $ch)) {
+			ch_uuid
+			ch_members @filter(eq(user_uuid, [`+list+`]) AND `+dgraphquery.Live("user_deleted_at")+`) {
+				uid user_uuid user_name user_full_name user_email_id user_profile_object_key
+				is_bot is_external user_deleted_at
+			}
+		} }`, map[string]string{"$ch": channelUUID}, "c")
+	if errors.Is(err, dgexec.ErrNotFound) {
+		return nil, nil
 	}
 	if err != nil {
 		return nil, err

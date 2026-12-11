@@ -103,6 +103,36 @@ func TestAMeetingsNodeIsItsPeopleItsCalendarAndItsLinks(t *testing.T) {
 	}
 }
 
+// A meeting is with a guest whose decline was for a time it no longer has
+// (the one rule, standingAnswer), and not with one who declined since it
+// moved (CR-554 N2).
+func TestAMeetingIsWithAGuestWhoseDeclineWasForAnOlderTime(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	sam, maya, jonas := h.member("Sam"), h.member("Maya"), h.member("Jonas")
+	cal, err := h.s.projectCalendar(ctx, roadmapP, "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := h.clock.Add(-time.Hour)
+	before, after := set.Add(-time.Minute), set.Add(time.Minute)
+	e := h.meeting(sam, cal, func(e *models.Event) { e.TimesSetAt = &set }, sam)
+	stale, fresh := personOf(maya), personOf(jonas)
+	h.store.mu.Lock()
+	h.store.guests[e.ID] = append(h.store.guests[e.ID],
+		models.Attendee{EventID: e.ID, UserID: &stale, Response: string(Declined), RespondedAt: &before},
+		models.Attendee{EventID: e.ID, UserID: &fresh, Response: string(Declined), RespondedAt: &after})
+	h.store.mu.Unlock()
+	p, ok := h.nodes(e.ID)[e.ID.String()]
+	if !ok {
+		t.Fatal("a meeting has no node")
+	}
+	want := []workGraph.Ref{{Kind: workGraph.KindPerson, UUID: stale.String()}}
+	if got := p.Edges["cal_event_with"]; !slices.Equal(got, want) {
+		t.Errorf("with %v, want only the guest whose decline was for the old time %v", got, want)
+	}
+}
+
 // TestOnlyAMeetingHasANode: an event connects something beyond its
 // organiser or has no node; an instance changed on its own, an event read
 // from an address, and focus, away and working-location time have none
@@ -165,7 +195,7 @@ func TestAnAllHandsNodeIsWithItsFirst200(t *testing.T) {
 	for range maxWith + 50 {
 		guests = append(guests, uuid.New())
 	}
-	p, ok := meetingNode(e, guests, nil, nil)
+	p, ok := meetingNode(e, guests, nil, false)
 	if !ok || len(p.Edges["cal_event_with"]) != maxWith || p.Edges["cal_event_with"][0].UUID != guests[1].String() {
 		t.Fatalf("an all-hands: %d with, node %v", len(p.Edges["cal_event_with"]), ok)
 	}

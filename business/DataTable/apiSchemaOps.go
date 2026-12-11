@@ -157,18 +157,16 @@ func schemaOps() []v1api.Op {
 	}}
 }
 
-// schemaErr is a fields or views op's refusal in the API's one error body:
-// apiErr's, a table the member can open but not change said as forbidden
-// (one they can't open is one that isn't there), and the app's own refusal of
-// what was sent (a plain error: a name too long, a kind it hasn't got) the
-// caller's to fix in the app's words, as its controller answers it (400).
-func schemaErr(ctx context.Context, table uuid.UUID, actor Actor, err error) error {
-	if errors.Is(err, errForbidden) {
-		if open, _ := ViewableBy(ctx, actor, table); open {
-			return apiErr(err)
-		}
+// schemaErr is a fields or views op's error in the API's one error body:
+// apiErr's, a refusal as it is (the op's one pass, refusing, says it by what
+// the member may know of the table), and the app's own refusal of what was
+// sent (a plain error: a name too long, a kind it hasn't got) the caller's to
+// fix in the app's words, as its controller answers it (400).
+func schemaErr(err error) error {
+	if isRefusal(err) {
+		return err
 	}
-	err = apiErr(unseen(err))
+	err = apiErr(err)
 	if errors.As(err, new(*v1api.Error)) {
 		return err
 	}
@@ -189,7 +187,7 @@ func serveFieldsList(ctx context.Context, call v1api.Call) (any, error) {
 	}
 	fields, err := ListTableFields(ctx, table, actor)
 	if err != nil {
-		return nil, schemaErr(ctx, table, actor, err)
+		return nil, schemaErr(err)
 	}
 	return v1api.Page[*model.Field]{Items: fields}, nil
 }
@@ -204,13 +202,13 @@ func serveOne(ctx context.Context, call v1api.Call, op string, step func(Actor, 
 	}
 	s, err := step(actor, table)
 	if err != nil {
-		return nil, schemaErr(ctx, table, actor, err)
+		return nil, schemaErr(err)
 	}
 	v, err := applyItem(ctx, s, func(ctx context.Context, s batchStep, done itemDone, action string) error {
 		return auditItem(ctx, actor, op, "", table, s, done, action)
 	})
 	if err != nil {
-		return nil, schemaErr(ctx, table, actor, err)
+		return nil, schemaErr(err)
 	}
 	return v, nil
 }
@@ -240,11 +238,11 @@ func serveViewsList(ctx context.Context, call v1api.Call) (any, error) {
 		return nil, err
 	}
 	if err := CanView(ctx, table, actor); err != nil {
-		return nil, schemaErr(ctx, table, actor, err)
+		return nil, schemaErr(err)
 	}
 	views, err := model.ListViews(ctx, table, actor.UserID)
 	if err != nil {
-		return nil, schemaErr(ctx, table, actor, errViewsUnavailable)
+		return nil, schemaErr(errViewsUnavailable)
 	}
 	return v1api.Page[*model.View]{Items: views}, nil
 }

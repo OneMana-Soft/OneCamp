@@ -5,8 +5,9 @@ package business
 // tables (dataTableBusiness.ImportBaseAs): their fields of OneCamp's kinds,
 // the links between them made once from both sides, rollups and formulas,
 // every row through the Row Ledger, each row's links, and views. A base's
-// tables arrive private to the admin importing, as a tree of pages does;
-// they share them from the table's own menu.
+// tables arrive private to the admin importing, as a tree of pages does, in
+// a base of its own when it brings two tables or more; they share them from
+// the base's or the table's own menu.
 //
 // A base is one chunk, and is tried again whole: the importer takes away
 // what it made when it stops part way, and a base's tables are recorded in
@@ -20,6 +21,7 @@ import (
 	"fmt"
 	"sync/atomic"
 
+	baseBusiness "github.com/akashc777/OneCamp/business/Base"
 	dataTableBusiness "github.com/akashc777/OneCamp/business/DataTable"
 	fieldTypes "github.com/akashc777/OneCamp/business/FieldTypes"
 	importProvider "github.com/akashc777/OneCamp/business/Import/provider"
@@ -35,8 +37,10 @@ import (
 // is per base, so two bases go side by side.
 var tableWorkers = envIntDefault("IMPORT_TABLE_WORKERS", 2)
 
-// importBase is the importer, a seam for tests.
-var importBase = dataTableBusiness.ImportBaseAs
+// importBase is the importer, a seam for tests: a source of two tables or
+// more is made in a base of its own, named as the source calls itself, the
+// importing person's and private (baseBusiness.ImportAsBase).
+var importBase = baseBusiness.ImportAsBase
 
 // importActor is the person an import is for, as its tables' actor, their
 // admin flag with them (dataTableBusiness.ImportActor). A seam for tests.

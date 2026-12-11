@@ -68,8 +68,12 @@ var (
 	// request whose token owner is not an active user, and deactivating users is
 	// what SCIM is for, so a directory would lose access the moment it offboarded
 	// whoever configured it.
-	subRouterAuth = regexp.MustCompile(`^\s*(\w+)\.Use\((?:customMiddleware\.)?(VerifyAuth\w*|VerifyAdminAuth\w*|VerifyApiToken|VerifyScimToken|VerifyInternalServiceRequest)`)
-	authTokens    = []string{"VerifyAuth", "VerifyAdminAuth", "VerifyApiToken", "VerifyScimToken"}
+	//
+	// VerifyCalDAVToken is /caldav (gcal-8 H5a): VerifyApiToken's own check,
+	// answering a calendar app with a Basic challenge. Its public lines (its
+	// OPTIONS and /.well-known/caldav) are in testdata/route-access.tsv.
+	subRouterAuth = regexp.MustCompile(`^\s*(\w+)\.Use\((?:customMiddleware\.)?(VerifyAuth\w*|VerifyAdminAuth\w*|VerifyApiToken|VerifyCalDAVToken|VerifyScimToken|VerifyInternalServiceRequest)`)
+	authTokens    = []string{"VerifyAuth", "VerifyAdminAuth", "VerifyApiToken", "VerifyCalDAVToken", "VerifyScimToken"}
 )
 
 // routeFile is one file of this package that declares routes.

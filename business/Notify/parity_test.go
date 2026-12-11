@@ -165,14 +165,88 @@ func TestParityReaction(t *testing.T) {
 	}
 }
 
-// A call (business/Channel and business/Chat: a huddle started): everyone on
-// "all" there but the caller, as today. No difference.
+// A call (business/Channel and business/Chat: a huddle started). In a DM or
+// a group: everyone on "all" there but the caller, as today. Named
+// difference (V-1419): in a channel, only those it names (Mentions) who are
+// in it now, at "all" or "mention" there, never "block", as Slack's channel
+// huddle rings nobody it doesn't name: zed, named and on "all" by the
+// levels read but not in the channel, isn't rung, and naming nobody rings
+// nobody without reading who is there.
 func TestParityCall(t *testing.T) {
-	for _, p := range []Place{channel, {Kind: PlaceDM, ID: "g"}} {
+	for _, p := range []Place{{Kind: PlaceDM, ID: "g"}, {Kind: PlaceGroup, ID: "g"}} {
 		in := &fakeInputs{levels: place(), members: onAll}
-		ds := planOf(t, in, Event{ID: "call:" + p.ID, Cause: CauseCall, Actor: "me", Place: p})
+		ds := planOf(t, in, Event{ID: "call:" + p.ID, Cause: CauseCall, Actor: "me", Place: p, Mentions: []string{"bo"}})
 		if got, want := sorted(By(ds, ToPush)), today(place(), "me", nil, false); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s: pushed %v, today %v", p.Kind, got, want)
+		}
+	}
+	there := []string{"me", "ann", "hal", "bo", "cy", "eve", "gus", "dee"}
+	for _, c := range []struct {
+		named, want []string
+	}{
+		{nil, nil},
+		{[]string{"ann"}, []string{"ann"}},
+		{[]string{"bo"}, []string{"bo"}},
+		{[]string{"dee"}, nil},
+		{[]string{"zed"}, nil},
+		{[]string{"me"}, nil},
+		{[]string{"ann", "bo", "dee", "zed", "me"}, []string{"ann", "bo"}},
+	} {
+		levels := place()
+		levels["zed"] = "all"
+		in := &fakeInputs{levels: levels, members: there}
+		ds := planOf(t, in, Event{ID: "call:" + channel.ID, Cause: CauseCall, Actor: "me", Place: channel, Mentions: c.named})
+		if got := sorted(Told(ds)); !slices.Equal(got, c.want) {
+			t.Errorf("a channel call naming %v rang %v, want %v", c.named, got, c.want)
+		}
+		if got := sorted(By(ds, ToPush)); !slices.Equal(got, c.want) {
+			t.Errorf("a channel call naming %v pushed %v, want %v", c.named, got, c.want)
+		}
+		if len(c.named) == 0 && in.reads["members"] != 0 {
+			t.Errorf("a channel call naming nobody read who is there %d times", in.reads["members"])
+		}
+	}
+	// Only people named one by one ring: a group's mention (Broadcast:
+	// @channel, @here, @everyone; Teams: a user group) names nobody and rings
+	// nobody, with no read of whom it reaches, as Slack rings only whom a
+	// huddle invites.
+	for _, c := range []struct {
+		named, want []string
+	}{
+		{nil, nil},
+		{[]string{"bo"}, []string{"bo"}},
+	} {
+		in := &fakeInputs{levels: place(), members: there, broadcast: there, teams: there}
+		ds := planOf(t, in, Event{ID: "call:" + channel.ID, Cause: CauseCall, Actor: "me", Place: channel, Broadcast: "channel", Teams: []string{"t"}, Mentions: c.named})
+		if got := sorted(Told(ds)); !slices.Equal(got, c.want) {
+			t.Errorf("a channel call with @channel and a team, naming %v, rang %v, want %v", c.named, got, c.want)
+		}
+		if in.reads["reached"] != 0 || (len(c.named) == 0 && in.reads["members"] != 0) {
+			t.Errorf("a channel call with @channel and a team, naming %v, read whom they reach %d times and who is there %d times; want neither read (who is there only for a name)", c.named, in.reads["reached"], in.reads["members"])
+		}
+	}
+	// A missed call in a channel is heard as its ring was, as a mention is: bo,
+	// on "mention", rung and never came, is told; dee (muted) and zed (not
+	// there) aren't. In a DM or a group it stays for those who hear everything.
+	for _, c := range []struct {
+		within, want []string
+	}{
+		{[]string{"bo"}, []string{"bo"}},
+		{[]string{"dee"}, nil},
+		{[]string{"zed"}, nil},
+	} {
+		levels := place()
+		levels["zed"] = "all"
+		in := &fakeInputs{levels: levels, members: there}
+		ds := planOf(t, in, Event{ID: "missed_call:s", Cause: CauseCallMissed, Actor: "me", Place: channel, Within: c.within})
+		if got := sorted(Told(ds)); !slices.Equal(got, c.want) {
+			t.Errorf("a channel's missed call within %v told %v, want %v", c.within, got, c.want)
+		}
+	}
+	for _, p := range []Place{{Kind: PlaceDM, ID: "g"}, {Kind: PlaceGroup, ID: "g"}} {
+		in := &fakeInputs{levels: place(), members: there}
+		if got := Told(planOf(t, in, Event{ID: "missed_call:s", Cause: CauseCallMissed, Actor: "me", Place: p, Within: []string{"bo"}})); len(got) != 0 {
+			t.Errorf("%s: a missed call within [bo] told %v, want nobody: bo hears only mentions there", p.Kind, got)
 		}
 	}
 }

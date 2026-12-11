@@ -29,6 +29,7 @@ import (
 	appBusiness "github.com/akashc777/OneCamp/business/App"
 	globalSearchBusiness "github.com/akashc777/OneCamp/business/GlobalSearch"
 	projectBusiness "github.com/akashc777/OneCamp/business/Project"
+	v1api "github.com/akashc777/OneCamp/business/PublicAPI"
 	sendBusiness "github.com/akashc777/OneCamp/business/Send"
 	taskBusiness "github.com/akashc777/OneCamp/business/Task"
 	taskKeys "github.com/akashc777/OneCamp/business/TaskKeys"
@@ -67,10 +68,15 @@ func refuse(w http.ResponseWriter, status int, msg string) {
 	helpers.WriteJSON(w, status, helpers.Envolope{"msg": msg})
 }
 
-// refuseSend answers a send the rules refused as the app would, and anything
-// else as a fault.
+// refuseSend answers a send the rules refused: a refusal about the channel
+// or person as the API's one refusal (Rejection.APIRefusal), the rest as the
+// app would, and anything else as a fault.
 func refuseSend(w http.ResponseWriter, err error) {
 	if rj, ok := sendBusiness.AsRejection(err); ok {
+		if e := rj.APIRefusal(); e != nil {
+			v1api.WriteRefusal(w, e, nil)
+			return
+		}
 		refuse(w, rj.Status, rj.Msg)
 		return
 	}
@@ -258,11 +264,11 @@ func CreateTaskV1(w http.ResponseWriter, r *http.Request) {
 	}
 	project, err := projectBusiness.GetBasicDgraphProjectInfo(ctx, projectID.String(), user.UserDgraphInfo.Uid)
 	if err != nil || project == nil || project.Uuid == "" {
-		refuse(w, http.StatusNotFound, "project not found or you don't have access")
+		v1api.WriteRefusal(w, v1api.Refuse(v1api.Unseen, ""), nil)
 		return
 	}
 	if !project.ReaderIsIn() {
-		refuse(w, http.StatusNotFound, "project not found or you don't have access")
+		v1api.WriteRefusal(w, v1api.Refuse(v1api.Unseen, ""), nil)
 		return
 	}
 	// As in the app: members and admins make tasks, by the project's "Who
@@ -273,7 +279,7 @@ func CreateTaskV1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := standing.Check(workAccess.NeedCreateTask); err != nil {
-		refuse(w, http.StatusForbidden, err.Error())
+		v1api.WriteRefusal(w, v1api.Refuse(v1api.Seen, err.Error()), nil)
 		return
 	}
 	// None given is none, as in the app.
@@ -353,7 +359,7 @@ func UpdateTaskStatusV1(w http.ResponseWriter, r *http.Request) {
 	// The task's id, or its key ("Q4-12").
 	taskID, err := taskKeys.Ref(ctx, chi.URLParam(r, "id"))
 	if errors.Is(err, taskKeys.ErrNoTask) {
-		refuse(w, http.StatusNotFound, "task not found or you don't have access")
+		v1api.WriteRefusal(w, v1api.Refuse(v1api.Unseen, ""), nil)
 		return
 	}
 	if err != nil {
@@ -362,11 +368,11 @@ func UpdateTaskStatusV1(w http.ResponseWriter, r *http.Request) {
 	}
 	task, err := taskBusiness.GetDgraphBasicTaskInfo(ctx, taskID.String(), user.UserDgraphInfo.Uid)
 	if err != nil || task == nil || task.Uuid == "" {
-		refuse(w, http.StatusNotFound, "task not found or you don't have access")
+		v1api.WriteRefusal(w, v1api.Refuse(v1api.Unseen, ""), nil)
 		return
 	}
 	if !taskBusiness.CanViewTask(task, user.UserDgraphInfo.Uid) {
-		refuse(w, http.StatusNotFound, "task not found or you don't have access")
+		v1api.WriteRefusal(w, v1api.Refuse(v1api.Unseen, ""), nil)
 		return
 	}
 	standing, facts, err := workAccess.OfTask(ctx, user.UserDgraphInfo.Uuid, user.UserDgraphInfo.Uid, task)
@@ -374,8 +380,8 @@ func UpdateTaskStatusV1(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusServiceUnavailable, "couldn't check what you can do with that task; try again")
 		return
 	}
-	if err := standing.CheckTask(workAccess.NeedEditTask, facts); err != nil {
-		refuse(w, http.StatusForbidden, err.Error())
+	if err := standing.CheckTaskOn(ctx, workAccess.NeedSetStatus, facts, task.Uuid); err != nil {
+		v1api.WriteRefusal(w, v1api.Refuse(v1api.Seen, err.Error()), nil)
 		return
 	}
 	err = taskBusiness.UpdateTaskStatusByTaskUUID(ctx, taskID, status, task, &user.UserDgraphInfo)
@@ -385,7 +391,7 @@ func UpdateTaskStatusV1(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case errors.Is(err, taskBusiness.ErrTaskDeleted):
-		refuse(w, http.StatusNotFound, "that task was deleted")
+		v1api.WriteRefusal(w, v1api.Refuse(v1api.Unseen, ""), nil)
 		return
 	case errors.Is(err, taskStatusBusiness.ErrUnknownStatus):
 		refuse(w, http.StatusBadRequest, fmt.Sprintf("invalid status %q (use one of: %s)", status, taskStatusBusiness.Describe(ctx, task.Project.Uuid)))
@@ -588,15 +594,19 @@ func SearchV1(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusBadRequest, "query is required")
 		return
 	}
-	page, err := globalSearchBusiness.GetUnifiedGlobalSearch(ctx, accessBusiness.SubjectFor(ctx, &user), user.UserPostgresInfo.EmailID,
+	page, err := searchWorkspace(ctx, accessBusiness.SubjectFor(ctx, &user), user.UserPostgresInfo.EmailID,
 		user.UserDgraphInfo.Channels, user.UserDgraphInfo.Projects, user.UserDgraphInfo.Teams, query)
 	if err != nil {
 		refuse(w, http.StatusInternalServerError, "couldn't search")
 		return
 	}
-	page.Page, _ = narrowed(r, page.Page, hitPlaces)
+	page = narrowedSearch(r, page)
 	answer(w, http.StatusOK, fmt.Sprintf("%d results for %q.", len(page.Page), query), map[string]string{structuredKey: asJSON(page)})
 }
+
+// searchWorkspace is the search box's search: a seam for tests, which have no
+// search index.
+var searchWorkspace = globalSearchBusiness.GetUnifiedGlobalSearch
 
 // hitPlaces are the places a search hit sits in, for an app: a message, a
 // comment or a file in its channel or project (or a comment on its doc), a

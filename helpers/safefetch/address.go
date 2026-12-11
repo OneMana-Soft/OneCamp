@@ -54,11 +54,34 @@ var (
 	// address: saying "inside the network" would let anyone who can ask for a
 	// preview learn which names the server's own DNS knows.
 	ErrResolvesInside = fmt.Errorf("%w (the name points there)", ErrBlocked)
+	// ErrSpecial marks a refusal of an address no policy reaches, whoever
+	// added the endpoint: link-local, a cloud's metadata service, multicast
+	// and the other special ranges. It is never returned alone: it labels the
+	// refusal the address already gets (ErrBlocked, ErrResolvesInside or
+	// ErrHost, which errors.Is still finds), in that refusal's words.
+	ErrSpecial = errors.New("safefetch: no client reaches that address")
 	// ErrNoAddress is a name with no address.
 	ErrNoAddress = errors.New("safefetch: the host has no address")
 	// ErrRedirects is a chain of redirects longer than allowed.
 	ErrRedirects = errors.New("safefetch: too many redirects")
 )
+
+// noOnes is a refusal labelled ErrSpecial: errors.Is finds both, and it reads
+// in the refusal's own words.
+type noOnes struct{ error }
+
+func (e noOnes) Unwrap() []error { return []error{e.error, ErrSpecial} }
+
+// refusal is refused, labelled ErrSpecial when any of addrs is one no policy
+// reaches: neither public nor on this server's own network. Pure.
+func refusal(refused error, addrs ...netip.Addr) error {
+	for _, a := range addrs {
+		if !PublicAddr(a) && !PrivateNetworkAddr(a) {
+			return noOnes{refused}
+		}
+	}
+	return refused
+}
 
 // allowedPorts are the ports a fetch may use: the web's, and the two common
 // alternatives. A link to any other port (22, 25, 6379...) is refused before

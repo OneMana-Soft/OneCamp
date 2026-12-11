@@ -11,6 +11,7 @@ import (
 	"time"
 
 	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
+	notifylevel "github.com/akashc777/OneCamp/business/NotifyLevel"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	taskBusiness "github.com/akashc777/OneCamp/business/Task"
 	workSweep "github.com/akashc777/OneCamp/business/WorkSweep"
@@ -209,6 +210,12 @@ func TestAtRiskTellsTheAssigneeOnce(t *testing.T) {
 		n.DedupKey != NoticeAtRisk+"|"+task.Uuid+"|"+due.Format(time.RFC3339Nano) || n.Email != notificationBusiness.EventTaskSLA ||
 		n.Path != "/app/task/"+task.Uuid || n.Body != "Spring launch" || n.Push == nil || n.Push.ID != task.Uuid {
 		t.Errorf("told %+v as %+v", to, n)
+	}
+	// Its email is asked again at the send (business/Notification
+	// recheck.go), as the task, by the assignee it is for: taken off it, or
+	// off its project, before the send, they aren't emailed its name.
+	if want := (&notificationBusiness.About{Kind: notificationBusiness.AboutTask, Item: task.Uuid, Heard: notifylevel.Named}); !reflect.DeepEqual(n.About, want) {
+		t.Errorf("the alert is asked again at the send as %+v, want %+v", n.About, want)
 	}
 	if len(w.events) != 1 || w.events[0].Kind != resourceEventBusiness.SLAAtRisk || w.events[0].ResourceUUID != task.Uuid ||
 		!w.events[0].Actor.System || w.events[0].Data["project_uuid"] != w.project.String() {

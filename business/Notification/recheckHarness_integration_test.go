@@ -60,6 +60,24 @@ func NewRecheck(t *testing.T) *Recheck {
 	return h
 }
 
+// LeaveChannel is the app's own removal from a channel (business/Channel
+// DeleteChannelMemberEdge). business/Channel imports this package, so only a
+// test outside it can hand the removal over: leaveChannel_integration_test.go
+// does, before any test runs.
+var LeaveChannel func(ctx context.Context, channelDgraphUID, userDgraphUID, memberUUID, channelUUID string) error
+
+// Leave takes p out of the channel channelUUID (its node channelUID in the
+// graph) the way the app does, failing t when the removal refuses.
+func (h *Recheck) Leave(t *testing.T, channelUUID, channelUID string, p Person) {
+	t.Helper()
+	if LeaveChannel == nil {
+		t.Fatal("no channel removal was handed over (leaveChannel_integration_test.go's init)")
+	}
+	if err := LeaveChannel(h.Ctx, channelUID, p.UID, p.ID.String(), channelUUID); err != nil {
+		t.Fatalf("taking %s out of channel %s: %v", p.Email, channelUUID, err)
+	}
+}
+
 // Exec runs q, failing t when it can't.
 func (h *Recheck) Exec(t *testing.T, q string, args ...any) {
 	t.Helper()
@@ -130,8 +148,8 @@ func (h *Recheck) RowSays(t *testing.T, p Person) (status, why string) {
 	return status, why
 }
 
-// NotTold checks p was sent nothing, no email quotes text, and p's row says
-// it was suppressed as no longer told.
+// NotTold checks p was sent nothing, no email quotes text, and p's row and
+// its log line say it was suppressed as no longer told.
 func (h *Recheck) NotTold(t *testing.T, got map[string][]emailService.SendOptions, p Person, text string) {
 	t.Helper()
 	if len(got[p.Email]) != 0 {
@@ -146,5 +164,10 @@ func (h *Recheck) NotTold(t *testing.T, got map[string][]emailService.SendOption
 	}
 	if status, why := h.RowSays(t, p); status != "suppressed" || !strings.Contains(why, "no longer told") {
 		t.Errorf("%s's row is %s (%q), want suppressed, no longer told", p.Email, status, why)
+	}
+	var logged int
+	if err := h.Env.PG.QueryRow(`SELECT count(*) FROM notification_email_log l JOIN notification_email_queue q ON q.id = l.queue_id
+		WHERE q.user_id = $1 AND l.status = 'suppressed' AND l.error_message LIKE '%no longer told%'`, p.ID).Scan(&logged); err != nil || logged == 0 {
+		t.Errorf("%s's log has no line saying it was suppressed as no longer told: %d lines, err %v", p.Email, logged, err)
 	}
 }

@@ -125,6 +125,7 @@ Return ONLY a JSON object (no prose, no markdown fences) of this shape:
     "title": "<short imperative task title>",
     "assignee": "<person name if a specific owner is stated, else empty>",
     "due": "<YYYY-MM-DD if a deadline is stated, else empty>",
+    "due_phrase": "<the words the deadline is stated in, as written ('tomorrow', 'by Friday', '3 Dec'), else empty>",
     "priority": "urgent" | "high" | "medium" | "low" | "" (empty unless the text says how urgent it is),
     "details": "<one short line of context, optional>",
     "block": <the number of the line the action item comes from>
@@ -133,7 +134,7 @@ Return ONLY a JSON object (no prose, no markdown fences) of this shape:
 
 Rules:
 - Extract only CONCRETE things someone should DO: commitments, follow-ups, requests and open to-dos. Ignore decisions, background, finished work and questions that only ask for information.
-- "Priya to send the deck by Friday" is an action item: title "Send the deck", assignee "Priya", due that Friday.
+- "Priya to send the deck by Friday" is an action item: title "Send the deck", assignee "Priya", due that Friday, due_phrase "by Friday".
 - Use ONLY what the document says. Never invent owners, dates or work.
 - Title is a short imperative ("Draft the pricing doc"), not the line copied word for word.
 - Resolve relative dates with the calendar given; otherwise leave "due" empty.

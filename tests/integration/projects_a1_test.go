@@ -121,7 +121,7 @@ func TestA1WorkAccessThroughTheHandlers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return rows[w.people[who]]
+		return rows[w.people[who]].Role
 	}
 	comment := func(who, task string) (int, string) {
 		t.Helper()

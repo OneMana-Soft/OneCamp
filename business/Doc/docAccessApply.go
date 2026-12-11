@@ -13,6 +13,7 @@ import (
 
 	"github.com/akashc777/OneCamp/business/Access/level"
 	mqttBusiness "github.com/akashc777/OneCamp/business/Mqtt"
+	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	domain "github.com/akashc777/OneCamp/domain/Doc"
 	"github.com/akashc777/OneCamp/helpers"
@@ -21,6 +22,22 @@ import (
 
 // ErrNoSuchPrincipal is a person or a team a change names that isn't there.
 var ErrNoSuchPrincipal = domain.ErrNoSuchPrincipal
+
+// MembersOnly is the doc share guard (principalBusiness.OnlyMembers, as a
+// board's sharing asks it): nil when everyone given access is a live member of
+// the workspace, else ErrNoSuchPrincipal, the words for someone who isn't
+// there, for everyone it refuses. Ask it of the people a change gives access
+// to (SharingChange.Given), never of those it takes access from.
+func MembersOnly(ctx context.Context, given []string) error {
+	ok, err := principalBusiness.OnlyMembers(ctx, given)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrNoSuchPrincipal
+	}
+	return nil
+}
 
 // writeOf is a change as the graph writes it.
 func writeOf(c SharingChange) domain.AccessWrite {

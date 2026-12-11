@@ -39,6 +39,8 @@ var QueryCopies = map[string]map[string]string{
 	"docs":        {"updated_date": dateCopy},
 	"boards":      {"updated_date": dateCopy},
 	"events":      {"updated_date": dateCopy},
+	"tables":      {"updated_date": dateCopy},
+	"table_rows":  {"updated_date": dateCopy},
 	"tasks":       {"updated_date": dateCopy},
 	"projects":    {"updated_date": dateCopy},
 	"channels":    {"updated_date": dateCopy},

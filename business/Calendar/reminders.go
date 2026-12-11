@@ -616,9 +616,11 @@ func (s *service) remindersView(ctx context.Context, e *models.Event, guests []m
 	if err != nil {
 		return Reminders{}, err
 	}
+	// Their answer as it stands for the event's time (V-816), as the
+	// planner reads it: a yes for an old time sets no default reminders.
 	response := ""
 	if a := answerOf(guests, models.GuestKey{UserID: &person}); a != nil {
-		response = a.Response
+		response = standingAnswer(e, *a).Response
 	}
 	mine, set := own[person]
 	minutes, email := remindersShown(mine, emails[person], set, prefs[person], e, person == e.CreatedBy, response)

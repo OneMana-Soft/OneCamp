@@ -193,8 +193,12 @@ create_dgraph_containers:
 stop_dgraph_containers:
 	docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml stop zero alpha ratel
 
+# scripts/pull-pinned.sh runs a compose command so that an image pinned by digest
+# alone (minio, whisper, tinyproxy) falls back to its floating tag, saying so in
+# one line, when its publisher prunes the pin. Every target that starts one goes
+# through it, go-service's too: compose starts (and recreates) minio for it.
 create_minio_containers:
-	docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml up -d minio
+	bash scripts/pull-pinned.sh final-compose.yml MINIO_IMAGE docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml up -d minio
 
 stop_minio_containers:
 	docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml stop minio
@@ -212,7 +216,7 @@ stop_livekit_containers:
 	docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml stop livekit egress agent
 
 create_service:
-	docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml up -d go-service
+	bash scripts/pull-pinned.sh final-compose.yml MINIO_IMAGE docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml up -d go-service
 
 stop_service:
 	docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml stop go-service
@@ -361,6 +365,31 @@ migrate_server_up: export DATABASE_URL = postgres://$(DB_USER):$(DB_PASSWORD)@po
 migrate_server_up:
 	$(require_onecamp_net)
 	docker run --rm -e DATABASE_URL -v "$(CURDIR)/migrations":/app/migrations:ro -w /app --network $(ONECAMP_NET) rust:1.99.1-alpine3.24 sh -c "cargo install sqlx-cli --version =0.9.0 --locked --no-default-features --features postgres && sqlx migrate run"
+	@$(MAKE) --no-print-directory migrate_server_check_indexes
+
+# migrate_server_check_indexes stops the deploy on an INVALID index: a CREATE INDEX
+# CONCURRENTLY that stopped half way, which IF NOT EXISTS then skips and sqlx records
+# as applied (V-1359). It names the index, the migration that builds it and the
+# repair (a `make migrate_server_psql ... SQL='...'` line, run as printed); run it
+# again after the repair. migrate_server_up ends in it. Makefile-distribute's
+# check_indexes and psql are the customer copies, through the same script.
+migrate_server_check_indexes:
+	@PSQL="$(call server_psql,-T)" \
+		REPAIR_IN="make migrate_server_psql ONECAMP_PROJECT=$(ONECAMP_PROJECT)" \
+		RECHECK="make migrate_server_check_indexes ONECAMP_PROJECT=$(ONECAMP_PROJECT)" \
+		sh other-services/postgres/invalid_indexes.sh migrations
+
+# server_psql is psql in a server's postgres container as the app's database user,
+# as migrate_server_status's is: no URL, no password, nothing mounted, never echoed.
+# $(1) is exec's terminal flag (-T for none).
+server_psql = docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml exec $(1) postgres psql -U ${DB_USER} -d ${DB_NAME}
+
+# migrate_server_psql opens psql on a server's app database (\q leaves); with SQL
+# set it runs that one statement, as the repair line the check prints:
+#   make migrate_server_psql ONECAMP_PROJECT=onecamp-acme SQL='REINDEX INDEX CONCURRENTLY public.<index>;'
+migrate_server_psql:
+	@if [ -n "$$SQL" ]; then $(call server_psql,-T) -X -v ON_ERROR_STOP=1 -c "$$SQL"; \
+	else $(call server_psql,$$([ -t 0 ] || echo -T)); fi
 
 migrate_server_down: export DATABASE_URL = postgres://$(DB_USER):$(DB_PASSWORD)@postgres:5432/$(DB_NAME)?sslmode=disable
 migrate_server_down:
@@ -436,7 +465,7 @@ code_runner_status:
 # without them `up --build` rebuilds and recreates every service in both files,
 # the API and databases included, to start a runner.
 code_runner_coding_up:
-	docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml -f code-runner-coding-compose.yml --profile coding up -d --build egress-proxy code-runner-coding
+	bash scripts/pull-pinned.sh code-runner-coding-compose.yml TINYPROXY_IMAGE docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml -f code-runner-coding-compose.yml --profile coding up -d --build egress-proxy code-runner-coding
 
 code_runner_coding_down:
 	docker compose --project-name $(ONECAMP_PROJECT) -f final-compose.yml -f code-runner-coding-compose.yml --profile coding down
@@ -470,7 +499,7 @@ build_image:
 
 
 create_all_service:
-	docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml up -d
+	bash scripts/pull-pinned.sh final-compose.yml MINIO_IMAGE docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml up -d
 
 stop_all_service:
 	docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml down
@@ -490,7 +519,7 @@ stop_all_service:
 # build_image pulls a fresh base image and reuses the dependency layer. A cached layer cannot ship
 # the previous commit: COPY is content-addressed, so changed source invalidates it and everything after.
 rebuild_go: build_image
-	docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml up -d --force-recreate go-service
+	bash scripts/pull-pinned.sh final-compose.yml MINIO_IMAGE docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml up -d --force-recreate go-service
 	@$(MAKE) --no-print-directory docker_tidy
 	@echo "▶ deployed. Follow the boot with: make go_logs"
 
@@ -517,7 +546,7 @@ go_logs:
 # and press Test. The first request after a cold start is slow: the model is
 # being fetched.
 stt_up:
-	docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml --profile transcription up -d whisper
+	bash scripts/pull-pinned.sh final-compose.yml WHISPER_IMAGE docker compose --env-file .env --project-name $(ONECAMP_PROJECT) -f final-compose.yml --profile transcription up -d whisper
 	@echo "▶ transcription server starting. It downloads its model on first use; watch with: make stt_logs"
 
 stt_down:

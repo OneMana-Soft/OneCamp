@@ -136,12 +136,7 @@ func GetGroupDMParticipants(w http.ResponseWriter, r *http.Request) {
 		dgraphDm.NotificationType = notificationType
 	}
 
-	dgraphDm.CallActive, err = business.GetChatCallStatus(ctx, grpIDString)
-
-	if err != nil {
-		helpers.WriteReadFailure(w, r, err, "conversation", where)
-		return
-	}
+	dgraphDm.CallActive = liveKitBusiness.IsCallActive(ctx, grpIDString)
 
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Got Dm successfully!", "data": dgraphDm})
 

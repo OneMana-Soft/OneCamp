@@ -173,23 +173,23 @@ func fnOr(e *env, a []Value) Value {
 // them (SUM({Link}.{Spend}) adds the linked rows'), leaving out blanks. bad
 // is the error when one isn't a number.
 func numbersOf(name string, a []Value) (nums []float64, bad Value, ok bool) {
-	var flat []Value
+	// A list's items are read where they are: copying thousands of values
+	// into one list first took ten times the reading (claude-sheets-03).
 	for _, v := range a {
+		items := []Value{v}
 		if v.list != nil {
-			flat = append(flat, *v.list...)
-		} else {
-			flat = append(flat, v)
+			items = *v.list
 		}
-	}
-	for _, v := range flat {
-		if v.Kind == KindBlank {
-			continue
+		for _, it := range items {
+			if it.Kind == KindBlank {
+				continue
+			}
+			f, isNum := it.number()
+			if !isNum {
+				return nil, Error(fmt.Sprintf("%s needs numbers, and %q isn't one", name, clip(it.Text()))), false
+			}
+			nums = append(nums, f)
 		}
-		f, isNum := v.number()
-		if !isNum {
-			return nil, Error(fmt.Sprintf("%s needs numbers, and %q isn't one", name, clip(v.Text()))), false
-		}
-		nums = append(nums, f)
 	}
 	return nums, Value{}, true
 }

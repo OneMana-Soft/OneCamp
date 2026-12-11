@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	bookingDomain "github.com/akashc777/OneCamp/domain/Booking"
@@ -59,6 +60,9 @@ type Booking struct {
 	StartsAt    time.Time  `json:"starts_at"`
 	EndsAt      time.Time  `json:"ends_at"`
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
+	// HostId is a round-robin booking's host, who organises its meeting;
+	// nil when that is the page's owner, and on every other page's booking.
+	HostId *uuid.UUID `json:"-"`
 	// CancelledBy is who cancelled it: CancelledByGuest or CancelledByHost
 	// (nil for cancellations before migration 212).
 	CancelledBy *string   `json:"cancelled_by,omitempty"`
@@ -75,6 +79,62 @@ type Booking struct {
 	Answers Answers `json:"answers"`
 }
 
+// Turn is a round-robin page's person with a live booking on it (theirs: its
+// host_id, or the page's owner when that is NULL): when their newest was made,
+// and whether one overlaps the slot asked about.
+type Turn struct {
+	UserId uuid.UUID
+	Newest time.Time
+	Clash  bool
+}
+
+// Pool is a round-robin page's people at a slot: its owner (whose bookings
+// carry no host_id), who of its pool is free then, in turn order, and how the
+// one it goes to is picked from their turns (false: nobody, ErrSlotTaken).
+type Pool struct {
+	Owner uuid.UUID
+	Free  []uuid.UUID
+	Pick  func(free []uuid.UUID, turns []Turn) (uuid.UUID, bool)
+}
+
+// taken is whether start..end is taken on page, under owner's lock (the
+// page's owner's) and its own: with no pool, by any live booking but except
+// of the page, or of owner's on any page of theirs (HostClash); with a pool,
+// for every free person of it, and then whose the slot is (nil: the owner's,
+// or no pool). A free owner booked then on another page of theirs
+// (OwnerClash) is not free: Turns reads this page only.
+func taken(ctx context.Context, page, owner uuid.UUID, start, end time.Time, except uuid.NullUUID, pool *Pool) (*uuid.UUID, bool, error) {
+	if pool == nil {
+		clash, err := pgexec.Scalar[bool](ctx, bookingDomain.HostClash, page, start, end, except, owner)
+		return nil, clash, err
+	}
+	turns, err := pgexec.Query(ctx, bookingDomain.Turns, func(r pgexec.Row) (Turn, error) {
+		var t Turn
+		return t, r.Scan(&t.UserId, &t.Newest, &t.Clash)
+	}, page, pq.Array(pool.Free), start, end, pool.Owner, except)
+	if err != nil {
+		return nil, false, err
+	}
+	free := pool.Free
+	if slices.Contains(free, pool.Owner) {
+		busy, err := pgexec.Scalar[bool](ctx, bookingDomain.OwnerClash, pool.Owner, start, end, except)
+		if err != nil {
+			return nil, false, err
+		}
+		if busy {
+			free = slices.DeleteFunc(slices.Clone(free), func(id uuid.UUID) bool { return id == pool.Owner })
+		}
+	}
+	who, ok := pool.Pick(free, turns)
+	if !ok {
+		return nil, true, nil
+	}
+	if who == pool.Owner {
+		return nil, false, nil
+	}
+	return &who, false, nil
+}
+
 // Who cancelled a booking: its guest, through their link, or its host, by
 // deleting the meeting.
 const (
@@ -84,6 +144,18 @@ const (
 
 // ErrSlotTaken is a slot someone else booked first.
 var ErrSlotTaken = errors.New("slot taken")
+
+// ErrBookedTooOften is a guest address past its page's Cap.
+var ErrBookedTooOften = errors.New("booked too often")
+
+// Cap is how many bookings one guest address may make on a page since Since:
+// the spam brake beside the per-IP rate limit. Reserve counts the address's
+// under its locks, so bookings at once each see the others. The zero Cap
+// counts nothing.
+type Cap struct {
+	Max   int
+	Since time.Time
+}
 
 // ErrSlugTaken is a page address another page already uses.
 var ErrSlugTaken = errors.New("slug taken")
@@ -205,6 +277,22 @@ func SavePage(p Page) (*Page, error) {
 	return saved, err
 }
 
+// Holder is who holds a page address, as SlugHolder reads it.
+type Holder struct {
+	Owner   uuid.UUID
+	Title   string
+	Deleted bool
+}
+
+// SlugHolder is the page at slug, deleted or not; found is false when there
+// is none.
+func SlugHolder(ctx context.Context, slug string) (h Holder, found bool, err error) {
+	return pgexec.QueryOne(ctx, bookingDomain.SlugHolder, func(r pgexec.Row) (Holder, error) {
+		var h Holder
+		return h, r.Scan(&h.Owner, &h.Title, &h.Deleted)
+	}, slug)
+}
+
 // DeletePage deletes one of the person's pages, and says how many of its
 // bookings are still to come: they stay, with their links. False when it
 // wasn't theirs, or is deleted already. Its hosts leave in the same statement.
@@ -223,9 +311,15 @@ func DeletePage(userID, id uuid.UUID) (bool, int, error) {
 	return err == nil, upcoming, err
 }
 
-// Reserve records a booking unless it overlaps an active one on the page,
-// holding a per-page lock so two guests can't take overlapping slots at once.
-func Reserve(b Booking) (*Booking, error) {
+// Reserve records a booking unless it overlaps an active one on the page, or,
+// on a page with no round-robin pool, one of owner's (the page's owner) on
+// any page of theirs. On a round-robin page, owner, when in the pool's Free,
+// is not given a time they are already booked at on any page of theirs (taken).
+// It holds owner's lock, which every page of theirs takes first, then the
+// page's (the ones a move holds too, HoldPage): two guests can't take
+// overlapping slots of one person at once, on one page or two. Under them it
+// counts the guest's address against limit (ErrBookedTooOften).
+func Reserve(b Booking, owner uuid.UUID, pool *Pool, limit Cap) (*Booking, error) {
 	ctx, cancel := withTimeout()
 	defer cancel()
 	tx, err := postgresInit.DBConn.SqlDB.BeginTx(ctx, nil)
@@ -233,36 +327,55 @@ func Reserve(b Booking) (*Booking, error) {
 		return nil, err
 	}
 	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
-	if err := pgexec.LockXact(pgexec.WithTx(ctx, tx), bookingDomain.PageLockKey(b.PageId)); err != nil {
+	tctx := pgexec.WithTx(ctx, tx)
+	if err := pgexec.LockXact(tctx, bookingDomain.HostLockKey(owner)); err != nil {
 		return nil, err
 	}
-	var clash bool
-	if err := tx.QueryRowContext(ctx, bookingDomain.Clash, b.PageId, b.StartsAt, b.EndsAt, uuid.NullUUID{}).Scan(&clash); err != nil {
+	if err := pgexec.LockXact(tctx, bookingDomain.PageLockKey(b.PageId)); err != nil {
+		return nil, err
+	}
+	if limit.Max > 0 {
+		n, err := pgexec.Scalar[int](tctx, bookingDomain.RecentByEmail, b.PageId, b.GuestEmail, limit.Since)
+		if err != nil {
+			return nil, err
+		}
+		if n >= limit.Max {
+			return nil, ErrBookedTooOften
+		}
+	}
+	host, clash, err := taken(tctx, b.PageId, owner, b.StartsAt, b.EndsAt, uuid.NullUUID{}, pool)
+	if err != nil {
 		return nil, err
 	}
 	if clash {
 		return nil, ErrSlotTaken
 	}
+	b.HostId = host
 	if err := tx.QueryRowContext(ctx, `
-		INSERT INTO bookings (page_id, guest_name, guest_email, note, starts_at, ends_at, cancel_token_hash, cancel_token_sealed, guest_tz, answers)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
-		b.PageId, b.GuestName, b.GuestEmail, b.Note, b.StartsAt, b.EndsAt, b.CancelHash, b.CancelSealed, b.GuestTZ, b.Answers).Scan(&b.Id); err != nil {
+		INSERT INTO bookings (page_id, guest_name, guest_email, note, starts_at, ends_at, cancel_token_hash, cancel_token_sealed, guest_tz, answers, host_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id, created_at`,
+		b.PageId, b.GuestName, b.GuestEmail, b.Note, b.StartsAt, b.EndsAt, b.CancelHash, b.CancelSealed, b.GuestTZ, b.Answers, b.HostId).Scan(&b.Id, &b.CreatedAt); err != nil {
 		return nil, err
 	}
 	return &b, tx.Commit()
 }
 
-// HoldPage runs move holding the page's lock, the one Reserve takes, once no
-// active booking of the page but except overlaps start..end (ErrSlotTaken
-// otherwise): a booking's move checks its new time and moves there with no
-// booking taken meanwhile. move gets no transaction: what it writes is its
-// own, and the lock is let go when it returns.
-func HoldPage(ctx context.Context, page, except uuid.UUID, start, end time.Time, move func() error) error {
+// HoldPage runs move holding owner's lock (the page's owner's) and then the
+// page's, the ones Reserve takes, once start..end is not taken (ErrSlotTaken
+// otherwise) as Reserve checks it, except's own booking aside: a booking's
+// move checks its new time and moves there with no booking taken meanwhile,
+// on this page or another of owner's (on a round-robin page, only while owner
+// is in the pool's Free: taken). move gets no transaction: what it writes is
+// its own, and the locks are let go when it returns.
+func HoldPage(ctx context.Context, page, owner, except uuid.UUID, start, end time.Time, pool *Pool, move func() error) error {
 	return pgexec.InTx(context.WithoutCancel(ctx), func(tctx context.Context) error {
+		if err := pgexec.LockXact(tctx, bookingDomain.HostLockKey(owner)); err != nil {
+			return err
+		}
 		if err := pgexec.LockXact(tctx, bookingDomain.PageLockKey(page)); err != nil {
 			return err
 		}
-		clash, err := pgexec.Scalar[bool](tctx, bookingDomain.Clash, page, start, end, except)
+		_, clash, err := taken(tctx, page, owner, start, end, uuid.NullUUID{UUID: except, Valid: true}, pool)
 		if err != nil {
 			return err
 		}
@@ -290,12 +403,12 @@ func Forget(id uuid.UUID) error {
 }
 
 const bookingColumns = `id, page_id, event_uuid, guest_name, guest_email, note, starts_at, ends_at, cancelled_at,
-	cancelled_by, created_at, guest_tz, cancel_token_hash, cancel_token_sealed, answers`
+	cancelled_by, created_at, guest_tz, cancel_token_hash, cancel_token_sealed, answers, host_id`
 
 func scanBooking(row interface{ Scan(...any) error }) (*Booking, error) {
 	var b Booking
 	err := row.Scan(&b.Id, &b.PageId, &b.EventUUID, &b.GuestName, &b.GuestEmail, &b.Note, &b.StartsAt, &b.EndsAt,
-		&b.CancelledAt, &b.CancelledBy, &b.CreatedAt, &b.GuestTZ, &b.CancelHash, &b.CancelSealed, &b.Answers)
+		&b.CancelledAt, &b.CancelledBy, &b.CreatedAt, &b.GuestTZ, &b.CancelHash, &b.CancelSealed, &b.Answers, &b.HostId)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -332,10 +445,10 @@ func MoveByEvent(eventUUID uuid.UUID, start, end time.Time) (*Booking, time.Time
 		UPDATE bookings b SET starts_at = $2, ends_at = $3 FROM was WHERE b.id = was.id
 		RETURNING b.id, b.page_id, b.event_uuid, b.guest_name, b.guest_email, b.note, b.starts_at, b.ends_at,
 		          b.cancelled_at, b.cancelled_by, b.created_at, b.guest_tz, b.cancel_token_hash, b.cancel_token_sealed,
-		          b.answers, was.starts_at, was.ends_at`,
+		          b.answers, b.host_id, was.starts_at, was.ends_at`,
 		eventUUID, start, end).Scan(&b.Id, &b.PageId, &b.EventUUID, &b.GuestName, &b.GuestEmail, &b.Note, &b.StartsAt, &b.EndsAt,
 		&b.CancelledAt, &b.CancelledBy, &b.CreatedAt, &b.GuestTZ, &b.CancelHash, &b.CancelSealed,
-		&b.Answers, &wasStart, &wasEnd)
+		&b.Answers, &b.HostId, &wasStart, &wasEnd)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, time.Time{}, time.Time{}, nil
 	}
@@ -352,28 +465,17 @@ type BookedEvent struct {
 	PageTitle string
 }
 
-// UpcomingBookedEvents are the events booked through the owner's pages whose
-// bookings are active and haven't ended by now.
-func UpcomingBookedEvents(owner uuid.UUID, now time.Time) ([]BookedEvent, error) {
+// UpcomingBookedEvents are the events of the active bookings organiser
+// organises (a booking's host, else its page's owner) that haven't ended by
+// now.
+func UpcomingBookedEvents(organiser uuid.UUID, now time.Time) ([]BookedEvent, error) {
 	ctx, cancel := withTimeout()
 	defer cancel()
-	rows, err := postgresInit.DBConn.SqlDB.QueryContext(ctx, `
-		SELECT b.event_uuid, b.guest_name, p.title
-		  FROM bookings b JOIN booking_pages p ON p.id = b.page_id
-		 WHERE p.user_id = $1 AND b.cancelled_at IS NULL AND b.event_uuid IS NOT NULL AND b.ends_at > $2`, owner, now)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []BookedEvent
-	for rows.Next() {
+	return pgexec.Query(ctx, bookingDomain.UpcomingBookedEvents, func(r pgexec.Row) (BookedEvent, error) {
 		var e BookedEvent
-		if err := rows.Scan(&e.EventUUID, &e.GuestName, &e.PageTitle); err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
+		err := r.Scan(&e.EventUUID, &e.GuestName, &e.PageTitle)
+		return e, err
+	}, organiser, now)
 }
 
 // BookingByLink is the booking a cancel link points at, found by its
@@ -403,18 +505,6 @@ func Cancel(id uuid.UUID) (bool, error) {
 	}
 	n, _ := res.RowsAffected()
 	return n > 0, nil
-}
-
-// CountRecentByEmail is how many bookings an address made on a page lately:
-// the spam brake beside the per-IP rate limit.
-func CountRecentByEmail(pageID uuid.UUID, email string, since time.Time) (int, error) {
-	ctx, cancel := withTimeout()
-	defer cancel()
-	var n int
-	err := postgresInit.DBConn.SqlDB.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM bookings WHERE page_id = $1 AND lower(guest_email) = lower($2) AND created_at > $3`,
-		pageID, email, since).Scan(&n)
-	return n, err
 }
 
 // pageRead is told of each PageById: nil but in the integration build's

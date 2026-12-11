@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	cycleDomain "github.com/akashc777/OneCamp/domain/Cycle"
 	"time"
 
 	"github.com/akashc777/OneCamp/helpers"
@@ -498,4 +499,14 @@ func MembersOfMany(ctx context.Context, cycles []uuid.UUID) (map[uuid.UUID][]str
 		out[p.cycle] = append(out[p.cycle], p.task.String())
 	}
 	return out, nil
+}
+
+// CurrentAmong is a Read (for pgexec.Batch or Together) of which of the tasks
+// are in a current cycle at now, into *out (lower-case task uuids).
+func CurrentAmong(ids []string, now time.Time, out *[]string) *pgexec.Read {
+	return pgexec.Rows(out, func(r pgexec.Row) (string, error) {
+		var id uuid.UUID
+		err := r.Scan(&id)
+		return id.String(), err
+	}, cycleDomain.CurrentAmong, pgexec.Array(ids), now)
 }

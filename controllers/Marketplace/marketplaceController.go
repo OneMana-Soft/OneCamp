@@ -40,14 +40,13 @@ func mapErr(w http.ResponseWriter, err error) {
 	helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": err.Error()})
 }
 
-// answered writes a refusal (its status and words), a template they may not
+// answered writes a refusal (the install's own or its kind's create's: its
+// status, code and words, helpers.WriteRefusal), a template they may not
 // install or change here (403) and one that isn't there (404), and says
 // whether it did.
 func answered(w http.ResponseWriter, err error) bool {
-	refusal, refused := business.AsRefusal(err)
 	switch {
-	case refused:
-		helpers.WriteJSON(w, refusal.Status, helpers.Envolope{"msg": refusal.Msg})
+	case helpers.WriteRefusal(w, err):
 	case business.IsForbidden(err):
 		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": "you don't have permission to install this here"})
 	case business.IsNotFound(err):
@@ -59,7 +58,7 @@ func answered(w http.ResponseWriter, err error) bool {
 }
 
 // installFailed answers a failed install. A refusal (the install's own, or
-// what the kind's create refused: business.AsRefusal), a forbidden and a
+// what the kind's create refused: one helpers.Refusal), a forbidden and a
 // missing template keep their status and words (answered); anything else failed on our
 // side (a store's error, which the around wraps: "couldn't make the project:
 // <driver text>"), so it is logged and answered 500 in words, never with the

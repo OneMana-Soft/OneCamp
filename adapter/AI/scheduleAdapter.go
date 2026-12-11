@@ -90,7 +90,7 @@ type ScheduleRescheduleResponse struct {
 	CurrentEnd    string                `json:"current_end"`
 	DurationMins  int                   `json:"duration_mins"`
 	Participants  []ScheduleParticipant `json:"participants"`
-	ConflictCount int                   `json:"conflict_count"` // invitees busy at the CURRENT time
+	ConflictCount int                   `json:"conflict_count"` // invitees who can't make the CURRENT time: busy, or outside their own hours (availability At)
 	Conflicts     []string              `json:"conflicts"`      // their names
 	Candidates    []ScheduleCandidate   `json:"candidates"`     // proposed alternatives
 	Note          string                `json:"note,omitempty"`

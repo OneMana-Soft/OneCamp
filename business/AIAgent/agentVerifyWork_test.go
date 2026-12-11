@@ -64,6 +64,12 @@ func TestVerifyWorkHappened(t *testing.T) {
 			wantFlag: true,
 		},
 		{
+			name:     "a booking no tool made",
+			draft:    "I've booked the review with Maya for Friday.",
+			writes:   nil,
+			wantFlag: true,
+		},
+		{
 			name:     "empty draft",
 			draft:    "   ",
 			writes:   nil,

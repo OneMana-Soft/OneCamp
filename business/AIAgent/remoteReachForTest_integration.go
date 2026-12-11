@@ -28,6 +28,6 @@ import (
 // package can reach it only through here.
 func LetRemotesReachThisNetworkForTest() (restore func()) {
 	old := creatorIsAdmin
-	creatorIsAdmin = func(context.Context, *uuid.UUID) bool { return true }
+	creatorIsAdmin = func(context.Context, *uuid.UUID) (bool, error) { return true, nil }
 	return func() { creatorIsAdmin = old }
 }

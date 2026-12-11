@@ -88,6 +88,7 @@ func ResourceForToolCall(tool string, params map[string]string) (ref ResourceRef
 	if b.Behaviour.ReadOnly {
 		ref.Access = AccessRead
 	}
+	ref.Need = TaskNeedOf(tool)
 	return ref, true, nil
 }
 

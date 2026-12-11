@@ -409,6 +409,47 @@ func TestSLAStateRidesOnlyOnTasksTheReaderMayRead(t *testing.T) {
 	}
 }
 
+// The triage queue's timers (forms06, jira-06) are read as the lists lay
+// them: a member reads the state, when it is due and when it is at risk from,
+// the very shape a list lays on the task, so the queue's chip draws the
+// lists' band. Someone outside the project, a guest with a member's place and
+// a project with SLAs off read none (the guest no error: the queue is theirs
+// to read), and a timer kept under another project is left out.
+func TestTheTriageQueueReadsTimersAsTheListsLayThem(t *testing.T) {
+	member := uuid.NewString()
+	task := layWorld(t, member, map[string]bool{member: true}, true)
+	ids := []uuid.UUID{uuid.MustParse(task.Uuid)}
+	got, err := StatesOf(context.Background(), project, ids)
+	laySLA(context.Background(), []*dgraphStruct.DgraphTask{task})
+	if err != nil || len(got) != 1 || got[task.Uuid] == nil || got[task.Uuid].RiskAt == nil || task.SLA == nil {
+		t.Fatalf("a member reads %+v, %v", got, err)
+	}
+	if a, b := *got[task.Uuid], *task.SLA; a.State != b.State || !a.DueAt.Equal(*b.DueAt) || !a.RiskAt.Equal(*b.RiskAt) {
+		t.Errorf("the queue reads %+v where the list lays %+v", a, b)
+	}
+	if got, err := StatesOf(context.Background(), uuid.New(), ids); err != nil || len(got) != 0 {
+		t.Errorf("a timer kept under another project: %+v, %v", got, err)
+	}
+	outsider := uuid.NewString()
+	task = layWorld(t, outsider, map[string]bool{}, true)
+	if got, err := StatesOf(context.Background(), project, []uuid.UUID{uuid.MustParse(task.Uuid)}); err != nil || len(got) != 0 {
+		t.Errorf("someone outside the project reads %+v, %v", got, err)
+	}
+	task = layWorld(t, member, map[string]bool{member: true}, false)
+	if got, err := StatesOf(context.Background(), project, []uuid.UUID{uuid.MustParse(task.Uuid)}); err != nil || len(got) != 0 {
+		t.Errorf("SLAs off, a member reads %+v, %v", got, err)
+	}
+	guest := uuid.NewString()
+	task = layWorld(t, guest, map[string]bool{guest: true}, true)
+	swap(t, &isGuest, func(_ context.Context, who string) bool { return who == guest })
+	if got, err := StatesOf(context.Background(), project, []uuid.UUID{uuid.MustParse(task.Uuid)}); err != nil || len(got) != 0 {
+		t.Errorf("a guest reads %+v, %v", got, err)
+	}
+	if got, err := StatesOf(context.Background(), project, nil); err != nil || got != nil {
+		t.Errorf("no tasks: %+v, %v", got, err)
+	}
+}
+
 // A failed read of the projects' SLA switches lays no SLA state: the read
 // fails closed, whatever the answer holds beside its error (a fallback to
 // the workspace's value says SLAs are on here).

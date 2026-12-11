@@ -86,7 +86,7 @@ func TestTheModelsItemsBecomeProposedTasks(t *testing.T) {
 		t.Fatalf("got %+v", res)
 	}
 	want := []ProposedTask{
-		{Title: "Draft the pricing doc", Description: "for the launch", AssigneeName: "Priya Nair", AssigneeUUID: "u-priya", Due: "2026-07-03T17:00:00Z", Priority: dgraphStruct.TASK_PRIORITY_HIGH},
+		{Title: "Draft the pricing doc", Description: "for the launch", AssigneeName: "Priya Nair", AssigneeUUID: "u-priya", Due: "2026-07-03T12:00:00Z", Priority: dgraphStruct.TASK_PRIORITY_HIGH},
 		{Title: "Follow up on vendor contract", AssigneeName: "Alice"},
 	}
 	for i := range want {
@@ -181,19 +181,20 @@ func TestADocIsReadAsADocWhereverItIsAskedFor(t *testing.T) {
 }
 
 func TestNormalizeDueDate(t *testing.T) {
-	if got := normalizeDueDate(""); got != "" {
+	ctx := context.Background()
+	if got := normalizeDueDate(ctx, ""); got != "" {
 		t.Fatalf("empty should stay empty, got %q", got)
 	}
-	if got := normalizeDueDate("nonsense"); got != "" {
+	if got := normalizeDueDate(ctx, "nonsense"); got != "" {
 		t.Fatalf("unparseable should be empty, got %q", got)
 	}
-	got := normalizeDueDate("2026-07-03")
-	want := time.Date(2026, 7, 3, 17, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	got := normalizeDueDate(ctx, "2026-07-03")
+	want := time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
 	if got != want {
-		t.Fatalf("date-only should map to 17:00 UTC, got %q want %q", got, want)
+		t.Fatalf("a day with no zone known should be noon UTC, got %q want %q", got, want)
 	}
 	// RFC3339 passes through (normalized to UTC).
-	if got := normalizeDueDate("2026-07-03T09:30:00Z"); got != "2026-07-03T09:30:00Z" {
+	if got := normalizeDueDate(ctx, "2026-07-03T09:30:00Z"); got != "2026-07-03T09:30:00Z" {
 		t.Fatalf("RFC3339 should pass through, got %q", got)
 	}
 }
@@ -323,5 +324,130 @@ func TestAskAIPromptCarriesTheCalendarWithTools(t *testing.T) {
 	}
 	if strings.Contains(AskAISystemPrompt(false), "The coming days:") {
 		t.Error("a prompt without tools needs no calendar")
+	}
+}
+
+// relativeNotes are notes whose deadlines are said relative to today.
+const relativeNotes = "Priya sends the deck tomorrow, and Sam books the room by Friday for the offsite."
+
+// extractAt is "turn discussion into tasks" on relativeNotes for a reader in
+// zone ("" when their app said none) at now, the model answering answer; it
+// returns the proposed tasks and the calendar the model was given.
+func extractAt(t *testing.T, zone string, now time.Time, answer string) (tasks []ProposedTask, calendar string) {
+	t.Helper()
+	fakeExtraction(t, answer, func(_, user string) { calendar = user })
+	extractionNow = func() time.Time { return now }
+	res, err := ExtractActionItems(WithReaderZone(context.Background(), zone), member(), "text", "", relativeNotes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.Tasks, calendar
+}
+
+// A relative due date is the asker's day, not UTC's (V-1688). The model reads
+// the calendar where the asker is, and the day a phrase names ("tomorrow",
+// "by Friday") is counted by code from that today, whatever date the model
+// wrote: at 00:47 IST on 1 Dec "tomorrow" became 1 Dec (UTC's calendar), and
+// a "Friday" came back as 2 Dec, a Wednesday. 1 Dec 2026 is a Tuesday. A day
+// is kept at its midnight where the reader is, or noon UTC with no zone.
+func TestARelativeDueDateIsTheAskersDayNotUTCs(t *testing.T) {
+	for _, c := range []struct {
+		name, zone, now, today string
+		// the dates the model wrote for "tomorrow" and "by Friday": a model
+		// counting from UTC's day, or guessing
+		tomorrowSaid, fridaySaid string
+		// the due instants the two tasks keep
+		tomorrow, friday string
+	}{
+		{"IST just after midnight, UTC still on the day before", "Asia/Kolkata", "2026-11-30T19:17:00Z", "Today is Tuesday 2026-12-01 (Asia/Kolkata).",
+			"2026-12-01", "2026-12-04", "2026-12-02T00:00:00+05:30", "2026-12-04T00:00:00+05:30"},
+		{"IST late evening, the same day in UTC: nothing moves a day on", "Asia/Kolkata", "2026-12-01T18:00:00Z", "Today is Tuesday 2026-12-01 (Asia/Kolkata).",
+			"", "2026-12-02", "2026-12-02T00:00:00+05:30", "2026-12-04T00:00:00+05:30"},
+		{"Los Angeles late evening, UTC already on the next day", "America/Los_Angeles", "2026-12-02T07:30:00Z", "Today is Tuesday 2026-12-01 (America/Los_Angeles).",
+			"2026-12-03", "2026-12-02", "2026-12-02T00:00:00-08:00", "2026-12-04T00:00:00-08:00"},
+		{"Pago Pago (UTC-11) late evening, UTC well into the next day", "Pacific/Pago_Pago", "2026-12-02T10:30:00Z", "Today is Tuesday 2026-12-01 (Pacific/Pago_Pago).",
+			"2026-12-03", "2026-12-02", "2026-12-02T00:00:00-11:00", "2026-12-04T00:00:00-11:00"},
+		{"a name that isn't a zone is UTC", "Mars/Olympus_Mons", "2026-11-30T19:17:00Z", "Today is Monday 2026-11-30 (UTC).",
+			"", "2026-12-02", "2026-12-01T12:00:00Z", "2026-12-04T12:00:00Z"},
+		{"no zone is UTC", "", "2026-11-30T19:17:00Z", "Today is Monday 2026-11-30 (UTC).",
+			"2026-12-02", "", "2026-12-01T12:00:00Z", "2026-12-04T12:00:00Z"},
+		{"UTC+14 has its own day", "Pacific/Kiritimati", "2026-12-01T18:00:00Z", "Today is Wednesday 2026-12-02 (Pacific/Kiritimati).",
+			"2026-12-02", "2026-12-02", "2026-12-03T00:00:00+14:00", "2026-12-04T00:00:00+14:00"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			now, err := time.Parse(time.RFC3339, c.now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			answer := `{"tasks": [` +
+				`{"title": "Send the deck", "due": "` + c.tomorrowSaid + `", "due_phrase": "tomorrow"},` +
+				`{"title": "Book the room", "due": "` + c.fridaySaid + `", "due_phrase": "by Friday"}]}`
+			tasks, calendar := extractAt(t, c.zone, now, answer)
+			if !strings.Contains(calendar, c.today) {
+				t.Errorf("the model's calendar should say %q: %q", c.today, calendar)
+			}
+			if len(tasks) != 2 {
+				t.Fatalf("got %+v", tasks)
+			}
+			if tasks[0].Due != c.tomorrow || tasks[1].Due != c.friday {
+				t.Errorf("tomorrow is due %q (want %q), by Friday %q (want %q)", tasks[0].Due, c.tomorrow, tasks[1].Due, c.friday)
+			}
+		})
+	}
+}
+
+// Only a phrase code can count is counted: the walker's bare "Friday" that
+// came back as Wednesday 2 Dec is Friday 4 Dec, while a stated date ("3 Dec"),
+// a phrase code doesn't count ("the Friday after next") and a date with no
+// phrase stay as the model gave them. 23:30 IST on Tuesday 1 Dec.
+func TestOnlyARelativePhraseIsCountedByCode(t *testing.T) {
+	answer := `{"tasks": [` +
+		`{"title": "Send the deck", "due": "2026-12-02", "due_phrase": "Friday"},` +
+		`{"title": "Book the room", "due": "2026-12-03", "due_phrase": "3 Dec"},` +
+		`{"title": "Plan the offsite", "due": "2026-12-11", "due_phrase": "the Friday after next"},` +
+		`{"title": "Send the minutes", "due": "2026-12-02"}]}`
+	tasks, _ := extractAt(t, "Asia/Kolkata", time.Date(2026, 12, 1, 18, 0, 0, 0, time.UTC), answer)
+	want := []string{"2026-12-04T00:00:00+05:30", "2026-12-03T00:00:00+05:30", "2026-12-11T00:00:00+05:30", "2026-12-02T00:00:00+05:30"}
+	if len(tasks) != len(want) {
+		t.Fatalf("got %+v", tasks)
+	}
+	for i, w := range want {
+		if tasks[i].Due != w {
+			t.Errorf("%s: due %q, want %q", tasks[i].Title, tasks[i].Due, w)
+		}
+	}
+}
+
+// "next Friday" is counted by code from the asker's today, whatever date the
+// model wrote: the whiteboard's drafts of "Maya to cut the launch video next
+// Friday" came back as Wednesday 9 or 16 Dec and Tuesday 15 Dec. It is the
+// first Friday after today, as "by Friday" is: the next day when asked on a
+// Thursday, a week on when asked on a Friday.
+func TestNextWeekdayIsCountedByCodeNotTheModel(t *testing.T) {
+	for _, c := range []struct{ zone, now, said, want string }{
+		{"Asia/Kolkata", "2026-12-03T15:27:04Z", "2026-12-09", "2026-12-04T00:00:00+05:30"},       // Thursday 20:57
+		{"Pacific/Pago_Pago", "2026-12-05T09:13:32Z", "2026-12-09", "2026-12-11T00:00:00-11:00"},  // Friday 22:13, Saturday in UTC
+		{"Asia/Kolkata", "2026-12-05T09:34:09Z", "2026-12-16", "2026-12-11T00:00:00+05:30"},       // Saturday 15:04
+		{"Pacific/Kiritimati", "2026-12-05T10:01:30Z", "2026-12-15", "2026-12-11T00:00:00+14:00"}, // Sunday 00:01, Saturday in UTC
+	} {
+		now, err := time.Parse(time.RFC3339, c.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		answer := `{"tasks": [{"title": "Cut the launch video", "due": "` + c.said + `", "due_phrase": "next Friday"}]}`
+		tasks, _ := extractAt(t, c.zone, now, answer)
+		if len(tasks) != 1 || tasks[0].Due != c.want {
+			t.Errorf("%s at %s, the model saying %s: got %+v, want due %s", c.zone, c.now, c.said, tasks, c.want)
+		}
+	}
+}
+
+// Every source asks the model for the words a deadline was said in, so code,
+// not the model, counts the day they name.
+func TestEveryTaskPromptAsksForTheDeadlinesWords(t *testing.T) {
+	for name, prompt := range map[string]string{"text": taskExtractionPrompt, "board": boardTaskPrompt, "doc": docTaskExtractionPrompt} {
+		if !strings.Contains(prompt, `"due_phrase"`) {
+			t.Errorf("the %s prompt doesn't ask for due_phrase", name)
+		}
 	}
 }

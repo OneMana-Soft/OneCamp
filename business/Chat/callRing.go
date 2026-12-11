@@ -15,6 +15,9 @@ package business
 // (muted there, or paused) is rung quietly: their devices show the call
 // without a tone.
 //
+// A channel's call rings nobody by itself: only whom its door names
+// (V-1436, RingAgain with Invited), by the ring again's rule.
+//
 // Nothing is stored: the end stops whoever whoRings answers then, the
 // starter too (a ring again may have rung them once they left), so someone
 // who joined the conversation during the call hears a stop that matches no
@@ -28,6 +31,7 @@ import (
 	"sync"
 	"time"
 
+	channelBusiness "github.com/akashc777/OneCamp/business/Channel"
 	mqttBusiness "github.com/akashc777/OneCamp/business/Mqtt"
 	notifyBusiness "github.com/akashc777/OneCamp/business/Notify"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
@@ -48,6 +52,9 @@ const (
 	// RingAgainMax is how many times someone in a call may ring its people
 	// again (POST /calls/{session_id}/ring).
 	RingAgainMax = 3
+	// InviteMax is how many people one invite to a channel's call names:
+	// with its asker, a group whoRings still rings (RingGroupMax).
+	InviteMax = RingGroupMax - 1
 )
 
 var (
@@ -68,9 +75,24 @@ type ringState struct {
 // a ring again: its session, conversation, start, and the people in it now.
 type RingingCall struct {
 	Session, Kind, Resource string
-	StartedAt               time.Time
-	InCall                  []string
+	// StartedBy is who started the call: a channel call's invite by them
+	// says they started it, anyone else's that they invite (CR-586 NOTE 1).
+	StartedBy string
+	StartedAt time.Time
+	InCall    []string
+	// Invited is whom a channel's call rings (V-1436): its door names them,
+	// as a channel rings nobody by itself. A DM's or group's rings its people.
+	Invited []string
 }
+
+// invite is what a channel call's ring reads and tells through: of whom it
+// names, the channel's members (among), the router's notice (tell: who of
+// them its push reaches now), and the ring (ring). Seams for its tests.
+var invite = struct {
+	among func(ctx context.Context, channel string, ids []uuid.UUID) ([]*dgraphStruct.DgraphUser, error)
+	tell  func(ctx context.Context, ring, channel string, from *dgraphStruct.DgraphUser, named, first []string, started bool) []string
+	ring  func(from *dgraphStruct.DgraphUser, session string, where mqttStruct.CallRingResource, whom []rung, until time.Time, teller string)
+}{among: conversationDomain.ChannelPeopleAmong, tell: channelBusiness.TellCallInvite, ring: ringPeople}
 
 // rings is each ringing call's ringState, and whom its rings again rang
 // since they last declined, in memory, as the sinks hold theirs. A restart
@@ -84,6 +106,8 @@ var rings = struct {
 type ringMemo struct {
 	ringState
 	rungAgain map[string]bool
+	// rang is whom a channel's call rang at all: its end stops them.
+	rang map[string]bool
 }
 
 // forgetRingsAfter is how long past its last ring a call's memo is kept
@@ -139,8 +163,18 @@ func DeclinesRingAgain(session, user string) bool {
 // answers how many it rang: none, uncounted, when everyone is in already;
 // ErrStillRinging while the last ring rings, and ErrRingLimit after
 // RingAgainMax.
+//
+// A channel's call rings by the same rule only whom c.Invited names
+// (V-1436): of them, the channel's members (one read), as whoRings keeps
+// them. Its first invite is its first ring; each after is a ring again. The
+// router tells them (TellCallInvite, cause chat.call with them as Mentions,
+// so its preference step decides who hears) and the ring is loud for whom
+// its plan pushes to now, each invite (TellLoud), as a DM's ring again is
+// (loudNow). A group's mention or a team is no one's uuid, nor a
+// member: it names nobody.
 func RingAgain(ctx context.Context, c RingingCall, asker string, now time.Time) (int, error) {
-	people, err := conversationDomain.PeopleOf(ctx, c.Resource)
+	channel := c.Kind == "channel"
+	people, err := ringable(ctx, c, asker)
 	if err != nil {
 		return 0, err
 	}
@@ -148,12 +182,16 @@ func RingAgain(ctx context.Context, c RingingCall, asker string, now time.Time) 
 	if from == nil {
 		return 0, nil
 	}
+	var loud []string
+	if !channel {
+		loud = loudNow(ctx, c.Resource, asker)
+	}
 	in := make(map[string]bool, len(c.InCall))
 	for _, id := range c.InCall {
 		in[strings.ToLower(id)] = true
 	}
 	var out []rung
-	for _, r := range whoRings(people, asker, loudNow(ctx, c.Resource, asker)) {
+	for _, r := range whoRings(people, asker, loud) {
 		if !in[strings.ToLower(r.UUID)] {
 			out = append(out, r)
 		}
@@ -164,17 +202,89 @@ func RingAgain(ctx context.Context, c RingingCall, asker string, now time.Time) 
 	until := now.Add(RingFor)
 	rings.Lock()
 	st := ringState{Until: c.StartedAt.Add(RingFor)}
-	if memo := rings.m[c.Session]; memo != nil {
+	memo := rings.m[c.Session]
+	if memo != nil {
 		st = memo.ringState
+	} else if channel {
+		st = ringState{} // its start rang nobody
 	}
 	if err := mayRingAgain(st, now); err != nil {
 		rings.Unlock()
 		return 0, err
 	}
-	remember(c.Session, ringState{Until: until, Again: st.Again + 1}, out, now)
+	next, again := ringState{Until: until, Again: st.Again + 1}, out
+	var first []string // a channel's: whom no ring of its call rang yet
+	if channel {
+		if memo == nil {
+			next, again = ringState{Until: until}, nil // its first ring
+		}
+		first = rangFirst(c.Session, out)
+	}
+	remember(c.Session, next, again, now)
 	rings.Unlock()
-	ringPeople(from, c.Session, mqttStruct.CallRingResource{Kind: c.Kind, UUID: c.Resource}, out, until, asker)
+	if channel {
+		ids := make([]string, len(out))
+		for i, r := range out {
+			ids[i] = r.UUID
+		}
+		pushed := invite.tell(ctx, resourceEventBusiness.CallRingID(c.Kind, c.Resource, c.Session), c.Resource, from, ids, first,
+			strings.EqualFold(asker, c.StartedBy))
+		for i := range out {
+			out[i].Quiet = !slices.ContainsFunc(pushed, func(p string) bool { return strings.EqualFold(p, out[i].UUID) })
+		}
+	}
+	invite.ring(from, c.Session, mqttStruct.CallRingResource{Kind: c.Kind, UUID: c.Resource}, out, until, asker)
 	return len(out), nil
+}
+
+// ringable is whom the call c may ring, the asker among them: a DM's or
+// group's people, or of whom a channel's call invites (uuids only, deduped),
+// those the channel has as members.
+func ringable(ctx context.Context, c RingingCall, asker string) ([]*dgraphStruct.DgraphUser, error) {
+	if c.Kind != "channel" {
+		return conversationDomain.PeopleOf(ctx, c.Resource)
+	}
+	var ids []uuid.UUID
+	for _, s := range append([]string{asker}, c.Invited...) {
+		if id, err := uuid.Parse(s); err == nil && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return invite.among(ctx, c.Resource, ids)
+}
+
+// rangFirst notes that a channel's call session rings out, and answers whom
+// of them no ring of it rang before (its end stops them all, and each is
+// emailed once). The caller holds rings' lock.
+func rangFirst(session string, out []rung) []string {
+	memo := rings.m[session]
+	if memo == nil {
+		memo = &ringMemo{rungAgain: map[string]bool{}}
+		rings.m[session] = memo
+	}
+	if memo.rang == nil {
+		memo.rang = map[string]bool{}
+	}
+	var first []string
+	for _, r := range out {
+		if key := strings.ToLower(r.UUID); !memo.rang[key] {
+			memo.rang[key] = true
+			first = append(first, r.UUID)
+		}
+	}
+	return first
+}
+
+// RangInChannel is whether a ring of the channel call session rang user, so
+// they may decline it (CR-586 F2): a channel rings nobody by itself, only
+// whom its invites name. Its memo, in memory: a restart forgets it, but by
+// then the ring has stopped (its ring_until), so a late decline has nothing
+// to answer.
+func RangInChannel(session, user string) bool {
+	rings.Lock()
+	defer rings.Unlock()
+	memo := rings.m[session]
+	return memo != nil && memo.rang[strings.ToLower(user)]
 }
 
 // mayRingAgain is whether a call whose rings have been st may ring again at
@@ -241,11 +351,11 @@ func whoRings(people []*dgraphStruct.DgraphUser, caller string, loud []string) [
 	return out
 }
 
-// chatCallRingStops is what stops a DM's or a group's call ringing: someone
-// joining it, or its end. Pure.
+// chatCallRingStops is what stops a DM's, a group's or a channel's call
+// ringing: someone joining it, or its end. Pure.
 func chatCallRingStops(e resourceEventBusiness.Event) bool {
 	return (e.Kind == resourceEventBusiness.CallJoined || e.Kind == resourceEventBusiness.CallEnded) &&
-		(e.ResourceKind == "dm" || e.ResourceKind == "group")
+		(e.ResourceKind == "dm" || e.ResourceKind == "group" || e.ResourceKind == "channel")
 }
 
 // ringChatPeople rings the people of a DM's or group's call that just
@@ -336,23 +446,24 @@ func loudNow(ctx context.Context, grp, caller string) []string {
 		helpers.LogErrorWithContext(ctx, "business/Chat could not plan who in %s hears its calls now, so it rings quietly: %+v", grp, err)
 		return nil
 	}
-	var loud []string
-	for _, d := range ds {
-		if slices.Contains(d.To, notifyBusiness.ToPush) {
-			loud = append(loud, d.UserID)
-		}
-	}
-	return loud
+	return notifyBusiness.Pushed(ds)
 }
 
 // stopChatRing stops a DM's or group's call ringing: whoever joined it, on
 // every device, but for its starter's first join, which started it (nothing
 // had rung them; a ring again may ring them once they left, so their join
 // back stops it), or, at its end, everyone it may have rung, its starter too.
+//
+// A channel's call stops only whom its invites rang (rangFirst's memo, so a
+// call nobody invited to reads nothing); after a restart, at ring_until.
 func stopChatRing(ctx context.Context, e resourceEventBusiness.Event) {
 	session := e.Data["session"]
 	id, err := uuid.Parse(session)
 	if err != nil {
+		return
+	}
+	if e.ResourceKind == "channel" {
+		stopInvited(e, session)
 		return
 	}
 	s, err := callStateModel.SessionByID(ctx, id)
@@ -381,6 +492,31 @@ func stopChatRing(ctx context.Context, e resourceEventBusiness.Event) {
 	var topics []string
 	for _, r := range whoRings(people, "", nil) {
 		topics = append(topics, helpers.GetMqttTopicForUserActivity(r.UUID))
+	}
+	if len(topics) > 0 {
+		mqttBusiness.PublishToTopics(topics, mqttStruct.MESSAGE_CALL_RING, mqttStruct.MqttCallRing{State: mqttStruct.CallRingStop, Session: session})
+	}
+}
+
+// stopInvited stops a channel's call ringing: whoever joined it, of those
+// its invites rang, or at its end all of them; the memo goes with the end.
+func stopInvited(e resourceEventBusiness.Event, session string) {
+	rings.Lock()
+	var whom []string
+	if memo := rings.m[session]; memo != nil {
+		for id := range memo.rang {
+			if e.Kind == resourceEventBusiness.CallEnded || strings.EqualFold(id, e.Actor.UserUUID) {
+				whom = append(whom, id)
+			}
+		}
+	}
+	if e.Kind == resourceEventBusiness.CallEnded {
+		delete(rings.m, session)
+	}
+	rings.Unlock()
+	topics := make([]string, 0, len(whom))
+	for _, id := range whom {
+		topics = append(topics, helpers.GetMqttTopicForUserActivity(id))
 	}
 	if len(topics) > 0 {
 		mqttBusiness.PublishToTopics(topics, mqttStruct.MESSAGE_CALL_RING, mqttStruct.MqttCallRing{State: mqttStruct.CallRingStop, Session: session})

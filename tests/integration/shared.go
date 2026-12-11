@@ -57,7 +57,9 @@ func (s *shared[T]) get(start func() (*T, func(), error)) (*T, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.srv == nil {
+		began := time.Now()
 		srv, stop, err := start()
+		oneTime.Add(int64(time.Since(began)))
 		if err != nil {
 			return nil, err
 		}

@@ -37,9 +37,10 @@ type UnreadSummary struct {
 // unreadTopLimit is how many places the summary names; the rest are counted.
 const unreadTopLimit = 8
 
-// GetUnreadSummary reads the sidebar's counts for userUUID.
+// GetUnreadSummary reads the sidebar's counts for userUUID: the counts alone,
+// over the sidebar's own places, with none of what the sidebar draws besides.
 func GetUnreadSummary(ctx context.Context, userUUID uuid.UUID) (*UnreadSummary, error) {
-	user, err := GetDgraphUserInfoByUUIDForSidebarNav(ctx, userUUID)
+	user, err := readSidebar(ctx, userUUID, wants{})
 	if err != nil {
 		return nil, err
 	}

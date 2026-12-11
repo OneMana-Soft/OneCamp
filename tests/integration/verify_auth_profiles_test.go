@@ -29,6 +29,7 @@ type redisCommands struct {
 	names []string
 	// mgets are the keys of each MGET, in order.
 	mgets [][]string
+	trips int // round trips: a command alone, or a pipeline
 }
 
 func (c *redisCommands) DialHook(next redis.DialHook) redis.DialHook { return next }
@@ -44,6 +45,9 @@ func (c *redisCommands) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 			}
 			c.mgets = append(c.mgets, keys)
 		}
+		if n := cmd.Name(); n != "hello" && n != "client" {
+			c.trips++
+		}
 		c.mu.Unlock()
 		return next(ctx, cmd)
 	}
@@ -54,6 +58,11 @@ func (c *redisCommands) ProcessPipelineHook(next redis.ProcessPipelineHook) redi
 		c.mu.Lock()
 		for _, cmd := range cmds {
 			c.names = append(c.names, cmd.Name())
+		}
+		// A new connection's handshake (HELLO, CLIENT SETINFO) goes as a
+		// pipeline of its own, which no request sends.
+		if len(cmds) > 0 && cmds[0].Name() != "hello" && cmds[0].Name() != "client" {
+			c.trips++
 		}
 		c.mu.Unlock()
 		return next(ctx, cmds)
@@ -75,14 +84,23 @@ func (c *redisCommands) take() []string {
 	return out
 }
 
-// countRedis swaps in a client to the same Redis that counts every command,
-// for the rest of the test.
+// countRedis swaps in a client to the same Redis that counts every command
+// the test's own work sends (integration.OwnRedisHook), for the rest of the
+// test. It first waits for the work handed off before it, as StoreTaps.Measure
+// does: a new member's profile is forgotten again two seconds after it was
+// made (domain/User forgetProfile), on a timer's goroutine the count can't
+// trace to anyone, and on the 2-core runner that forget's two deletes landed
+// in a cold VerifyAuth's count. A test that fills a cache settles before it
+// fills it (verifyAuthMember), or this wait may empty it.
 func countRedis(t *testing.T) *redisCommands {
 	t.Helper()
+	if busy := helpers.SettleBackground(10 * time.Second); len(busy) > 0 {
+		t.Logf("counting Redis with work still running: %v", busy)
+	}
 	saved := redisInit.RedisClient
 	client := redis.NewClient(saved.Options())
 	counter := &redisCommands{}
-	client.AddHook(counter)
+	client.AddHook(integration.OwnRedisHook(counter))
 	redisInit.RedisClient = client
 	t.Cleanup(func() {
 		redisInit.RedisClient = saved
@@ -108,6 +126,12 @@ func verifyAuthMember(t *testing.T, email string) (func() int, string) {
 	id, _, err := userBusiness.CreateUserWithMethod(ctx, email, "Verify Auth", nil, userModels.AuthMethodEmail, false)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// A new member's profile is forgotten again two seconds after it was made
+	// (domain/User forgetProfile). Until that forget has run, a profile the
+	// test caches may be dropped under it, and a warm request read cold.
+	if busy := helpers.SettleBackground(10 * time.Second); len(busy) > 0 {
+		t.Fatalf("the new member's setup is still running: %v", busy)
 	}
 	session, err := helpers.SignSessionToken(id.String(), helpers.TokenTypeAccess, time.Now().Add(10*time.Minute).Unix())
 	if err != nil {

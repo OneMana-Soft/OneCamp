@@ -86,7 +86,9 @@ func Allow(w http.ResponseWriter, r *http.Request, p *dgraphStruct.DgraphProject
 		return s, false
 	}
 	if err := s.Check(need); err != nil {
-		refuse(w, err, deniedMsg)
+		// Work Access's archived words when only its being archived refuses
+		// them, else the handler's words for what the need asks.
+		refuse(w, err, s.Told(need, deniedMsg))
 		return s, false
 	}
 	return s, true
@@ -121,10 +123,24 @@ func RequireTask(w http.ResponseWriter, r *http.Request, raw string, need workAc
 
 // AllowTask checks a task the handler has read for the caller (its project's
 // counts theirs, with its assignee and maker) and writes the refusal when
-// they may not do need with it.
-func AllowTask(w http.ResponseWriter, r *http.Request, t *dgraphStruct.DgraphTask, need workAccess.Need) bool {
-	_, ok := allowTask(w, r, t, need)
+// they may not do need with it, or any of more (a door whose change is more
+// than one need: each checked in order on one standing, the first refused
+// is the answer, as business/Task TaskForAll checks a batch).
+func AllowTask(w http.ResponseWriter, r *http.Request, t *dgraphStruct.DgraphTask, need workAccess.Need, more ...workAccess.Need) bool {
+	_, _, ok := allowTask(w, r, t, append([]workAccess.Need{need}, more...)...)
 	return ok
+}
+
+// AllowTaskHandOver is AllowTask for giving the task to someone
+// (NeedSetAssignee), and the request's ctx for the hand-over: marked, when
+// the caller's right is the assignee's own-task one, so the task goes only
+// to someone who may read it already (business/Task HandOverAs).
+func AllowTaskHandOver(w http.ResponseWriter, r *http.Request, t *dgraphStruct.DgraphTask) (context.Context, bool) {
+	s, f, ok := allowTask(w, r, t, workAccess.NeedSetAssignee)
+	if !ok {
+		return r.Context(), false
+	}
+	return taskBusiness.HandOverAs(r.Context(), s, *f), true
 }
 
 // AllowTaskOpen is AllowTask, and the request's ctx marked with the task as
@@ -133,36 +149,54 @@ func AllowTask(w http.ResponseWriter, r *http.Request, t *dgraphStruct.DgraphTas
 // the task doesn't read its restriction again. A view (NeedView) reads no
 // facts, so marks nothing.
 func AllowTaskOpen(w http.ResponseWriter, r *http.Request, t *dgraphStruct.DgraphTask, need workAccess.Need) (context.Context, bool) {
-	f, ok := allowTask(w, r, t, need)
-	ctx := r.Context()
-	if !ok || f == nil || f.Restricted {
-		return ctx, ok
+	_, f, ok := allowTask(w, r, t, need)
+	return markOpen(r.Context(), t, f), ok
+}
+
+// AllowTaskMove is AllowTaskOpen for a board drop that asks need, and whether
+// the caller may also set the task's place in the project's order: a place is
+// a change of the task (NeedEditTask), decided on the standing and facts the
+// check read, with no read of its own. One who may set only its status (QA)
+// moves a card into another column, and it keeps its place.
+func AllowTaskMove(w http.ResponseWriter, r *http.Request, t *dgraphStruct.DgraphTask, need workAccess.Need) (ctx context.Context, place, ok bool) {
+	s, f, ok := allowTask(w, r, t, need)
+	place = ok && (need == workAccess.NeedEditTask || (f != nil && s.CanOnTask(workAccess.NeedEditTask, *f)))
+	return markOpen(r.Context(), t, f), place, ok
+}
+
+// markOpen marks ctx with task t as restricted to no one when the facts f the
+// check read say so (helpers.WithOpenTasks); nil facts (a view, or a refusal)
+// mark nothing.
+func markOpen(ctx context.Context, t *dgraphStruct.DgraphTask, f *workAccess.TaskFacts) context.Context {
+	if f == nil || f.Restricted {
+		return ctx
 	}
 	if id, err := uuid.Parse(t.Uuid); err == nil {
 		ctx = helpers.WithOpenTasks(ctx, id)
 	}
-	return ctx, true
+	return ctx
 }
 
-// allowTask is AllowTask, with the facts it decided on (nil for a view).
-func allowTask(w http.ResponseWriter, r *http.Request, t *dgraphStruct.DgraphTask, need workAccess.Need) (*workAccess.TaskFacts, bool) {
+// allowTask is AllowTask, with the standing and facts it decided on (nil
+// facts for a view).
+func allowTask(w http.ResponseWriter, r *http.Request, t *dgraphStruct.DgraphTask, needs ...workAccess.Need) (workAccess.Standing, *workAccess.TaskFacts, bool) {
 	caller := callerOf(r)
 	if t == nil || t.Uuid == "" || !taskBusiness.CanViewTask(t, caller.UserDgraphInfo.Uid) {
 		WriteTaskRefusal(w, r, taskBusiness.ErrTaskNotVisible)
-		return nil, false
+		return workAccess.Standing{}, nil, false
 	}
-	if need == workAccess.NeedView {
-		return nil, true
+	if workAccess.OnlyViews(needs...) {
+		return workAccess.Standing{}, nil, true
 	}
 	s, f, err := workAccess.OfTask(r.Context(), caller.UserDgraphInfo.Uuid, caller.UserDgraphInfo.Uid, t)
 	if err == nil {
-		err = s.CheckTask(need, f)
+		err = s.CheckTaskOnAll(r.Context(), f, t.Uuid, needs...)
 	}
 	if err != nil {
 		WriteTaskRefusal(w, r, err)
-		return nil, false
+		return s, nil, false
 	}
-	return &f, true
+	return s, &f, true
 }
 
 // WriteTaskRefusal answers a task check that said no: a task they may not

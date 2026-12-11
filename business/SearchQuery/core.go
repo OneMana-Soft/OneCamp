@@ -39,6 +39,8 @@ var kindChoices = []Choice{
 	{Value: "event", Synonyms: []string{"events", "meeting", "meetings", "calendar"}, Label: "Events"},
 	{Value: "team", Synonyms: []string{"teams"}, Label: "Teams"},
 	{Value: "transcript", Synonyms: []string{"transcripts", "call", "calls"}, Label: "Transcripts"},
+	{Value: "table", Synonyms: []string{"tables", "database", "databases", "sheet", "sheets"}, Label: "Tables"},
+	{Value: "row", Synonyms: []string{"rows", "record", "records"}, Label: "Rows"},
 }
 
 func init() { registerCore(Fields) }
@@ -259,6 +261,35 @@ func resolvePlace(ctx context.Context, who Asker, _ querySpec.Scope, typed strin
 // TypeDMWith is a place value naming the person a DM is with: the reader's
 // DM with them.
 const TypeDMWith = "dm_with"
+
+// The core's lookups, for an area's own fields that name people or projects
+// (projects' assignee: and project:), so they find and read back names
+// exactly as from: and in: do: a person by @handle (the demo's visitor
+// only those it lists), a project only among the asker's own.
+var (
+	ResolvePerson Resolver = resolvePerson
+	LabelPerson   Labeler  = labelPerson
+)
+
+// ResolveProject is project:'s values: every project of the asker's called
+// typed, any case; none when they're in no project of that name, so a name
+// never says a project they aren't in exists.
+func ResolveProject(ctx context.Context, who Asker, _ querySpec.Scope, typed string) ([]querySpec.Value, error) {
+	projects, err := myProjects(ctx, who.Subject)
+	if err != nil {
+		return nil, err
+	}
+	return namedIn(projects, strings.TrimSpace(typed), "project"), nil
+}
+
+// LabelProject is a project as the asker reads it: its name, while they're
+// in it.
+func LabelProject(ctx context.Context, who Asker, scope querySpec.Scope, v querySpec.Value) (string, bool) {
+	if v.Type != "project" {
+		return "", false
+	}
+	return labelPlace(ctx, who, scope, v)
+}
 
 // The lookups Format makes, seams for tests.
 var (

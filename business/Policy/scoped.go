@@ -185,6 +185,54 @@ func (r *Registry) BoolsIn(ctx context.Context, p BoolPolicy, kind string, ids [
 	return out, nil
 }
 
+// ChoicesIn is ChoiceIn for several policies over many scopes of one kind,
+// by id as asked and then by policy key: each scope's own value, else the
+// workspace's, else the default, with one read of the scopes not already
+// kept (PrimeScopes) and one of the workspace's values, however many there
+// are. The scopes the batch didn't keep (its read failed, or their kept
+// values went before they were asked) are read again together, in one more
+// read, never one read each; one whose second read fails too answers the
+// workspace's value, as ChoiceIn does when its read fails.
+func (r *Registry) ChoicesIn(ctx context.Context, ps []ChoicePolicy, kind string, ids []string) map[string]map[string]string {
+	out := make(map[string]map[string]string, len(ids))
+	if len(ids) == 0 {
+		return out
+	}
+	r.PrimeScopes(ctx, kind, ids)
+	values := r.snapshot(ctx)
+	kept := make(map[string]map[string]string, len(ids))
+	var missed []string
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if v, ok := scopedCache.Get(Scope{Kind: kind, ID: id}.cacheKey()); ok {
+			kept[id] = v
+		} else {
+			missed = append(missed, id)
+		}
+	}
+	if len(missed) != 0 {
+		r.PrimeScopes(ctx, kind, missed)
+		for _, id := range missed {
+			kept[id], _ = scopedCache.Get(Scope{Kind: kind, ID: id}.cacheKey())
+		}
+	}
+	for _, id := range ids {
+		own := kept[id]
+		got := make(map[string]string, len(ps))
+		for _, p := range ps {
+			workspace, ok := values[p.Key]
+			got[p.Key] = choiceOf(workspace, ok, p)
+			if raw, ok := own[p.Key]; ok && p.Allows(raw) {
+				got[p.Key] = raw
+			}
+		}
+		out[id] = got
+	}
+	return out
+}
+
 func (r *Registry) BoolIn(ctx context.Context, p BoolPolicy, s Scope) bool {
 	if raw, ok := r.scopedValue(ctx, s, p.Key); ok {
 		if b, err := strconv.ParseBool(raw); err == nil {

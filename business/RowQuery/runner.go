@@ -16,12 +16,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
 	computedStore "github.com/akashc777/OneCamp/business/ComputedStore"
 	query "github.com/akashc777/OneCamp/business/QuerySpec"
 	sweepBusiness "github.com/akashc777/OneCamp/business/Sweep"
 	tableAccess "github.com/akashc777/OneCamp/business/TableAccess"
+	tableDomain "github.com/akashc777/OneCamp/domain/DataTable"
 	"github.com/akashc777/OneCamp/helpers"
 	model "github.com/akashc777/OneCamp/models/postgres/DataTable"
 	"github.com/akashc777/OneCamp/models/redis/store"
@@ -48,6 +50,21 @@ func WithCount(ctx context.Context) context.Context {
 func counting(ctx context.Context) bool {
 	b, _ := ctx.Value(countKey{}).(bool)
 	return b
+}
+
+type summariesKey struct{}
+
+// WithSummaries has a first window read its spec's summaries without
+// counting its set: a formula's column totals (business/DataTable), which
+// read the sums and a lookup's first row, never how many rows there are. A
+// counted first window (WithCount) reads them too.
+func WithSummaries(ctx context.Context) context.Context {
+	return context.WithValue(ctx, summariesKey{}, true)
+}
+
+func summarizing(ctx context.Context) bool {
+	b, _ := ctx.Value(summariesKey{}).(bool)
+	return b || counting(ctx)
 }
 
 type heldKey struct{}
@@ -277,10 +294,15 @@ func readsComputed(spec query.Spec, cols map[string]*column) bool {
 }
 
 // searchSQL is a list's own search: every word in some cell, ignoring case.
+// data_table_row_text (migration 639) is a row's cells as one lower-case
+// text, a cell a line: a word has no whitespace, so it is in that text
+// exactly when it is in some cell, and the find's trigram index (migration
+// 641) answers it (a word of three letters or more; shorter ones read the
+// rows, as every word did before it).
 func searchSQL(search string, a *sqlArgs) string {
 	var parts []string
 	for _, w := range strings.Fields(strings.ToLower(search)) {
-		parts = append(parts, `EXISTS (SELECT 1 FROM jsonb_each_text(r."values") kv WHERE strpos(lower(kv.value), `+a.add(w)+`::text) > 0)`)
+		parts = append(parts, tableDomain.RowFindSQL+a.add(likeAnywhere(w))+`::text`)
 	}
 	if len(parts) == 0 {
 		return "TRUE"
@@ -288,8 +310,28 @@ func searchSQL(search string, a *sqlArgs) string {
 	return strings.Join(parts, " AND ")
 }
 
+// indexedFind is whether a find has a word the trigram index answers: one
+// of three letters or more (pg_trgm reads a pattern's trigrams).
+func indexedFind(search string) bool {
+	for _, w := range strings.Fields(search) {
+		if utf8.RuneCountInString(w) >= 3 {
+			return true
+		}
+	}
+	return false
+}
+
+// likeAnywhere is a LIKE pattern that matches w anywhere in a text, w's own
+// %, _ and \ taken as themselves.
+func likeAnywhere(w string) string {
+	return "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(w) + "%"
+}
+
 // cursorOf writes a window's last row's keys as an opaque marker.
-func cursorOf(kind string, keys []interface{}) query.Cursor {
+func cursorOf(kind string, keys []interface{}) query.Cursor { return writeCursor(kind, keys, 0) }
+
+// writeCursor is cursorOf with outs (a walk's alone, walkCursorOf).
+func writeCursor(kind string, keys []interface{}, outs int) query.Cursor {
 	vals := make([]interface{}, len(keys))
 	for i, k := range keys {
 		if t, ok := k.(time.Time); ok {
@@ -298,8 +340,49 @@ func cursorOf(kind string, keys []interface{}) query.Cursor {
 			vals[i] = k
 		}
 	}
-	b, _ := json.Marshal(map[string]interface{}{"k": kind, "v": vals})
+	b, _ := json.Marshal(cursor{K: kind, V: vals, O: outs})
 	return query.Cursor(base64.RawURLEncoding.EncodeToString(b))
+}
+
+// cursor is a window's marker as written: the plan that made it (k), its
+// last row's keys (v) and, on a walk's alone, the windows of its listing
+// before it whose walk ran out of WalkBudget (o, 1 to maxOuts; none is
+// written as no "o", so a cursor is written as it was before V-1249).
+type cursor struct {
+	K string        `json:"k"`
+	V []interface{} `json:"v"`
+	O int           `json:"o,omitempty"`
+}
+
+// decodeCursor is a marker's cursor, as far as it reads.
+func decodeCursor(c query.Cursor) (cursor, error) {
+	var m cursor
+	b, err := base64.RawURLEncoding.DecodeString(string(c))
+	if err == nil {
+		err = json.Unmarshal(b, &m)
+	}
+	return m, err
+}
+
+// maxOuts is the most windows of a listing whose walk may run out of
+// WalkBudget before it stays on the one query (V-1249): a window walks at
+// most once, a walk out of time hands the next window a walk again, a walk
+// within budget hands on the count it was given, and the listing's second
+// (a filter few rows meet, runner.go's fallback, or a machine busy on and
+// off) leaves it on the one query. So a listing wastes at most two walks,
+// each within WalkBudget, and with Redis reads the sort's whole index at
+// most twice (the first time-out's one query, the second's list).
+const maxOuts = 1
+
+// walkCursorOf is a walk's cursor at keys after outs windows of its listing
+// whose walk ran out of time.
+func walkCursorOf(keys []interface{}, outs int) query.Cursor { return writeCursor("walk", keys, outs) }
+
+// cursorOuts is how many windows of its listing before it a walk's cursor
+// says ran out of time (readCursor has read it).
+func cursorOuts(c query.Cursor) int {
+	m, _ := decodeCursor(c)
+	return m.O
 }
 
 // WalkBudget is how long a window's walks may take before the window is the
@@ -329,27 +412,13 @@ var SummaryBudget = 2 * time.Second
 
 // cursorKind is the kind a cursor names ("walk", "sql"); "" for none it reads.
 func cursorKind(c query.Cursor) string {
-	b, err := base64.RawURLEncoding.DecodeString(string(c))
-	if err != nil {
-		return ""
-	}
-	var m struct {
-		K string `json:"k"`
-	}
-	_ = json.Unmarshal(b, &m)
+	m, _ := decodeCursor(c)
 	return m.K
 }
 
 func readCursor(c query.Cursor, kind string, n int) ([]interface{}, error) {
-	b, err := base64.RawURLEncoding.DecodeString(string(c))
-	if err != nil {
-		return nil, ErrBadCursor
-	}
-	var m struct {
-		K string        `json:"k"`
-		V []interface{} `json:"v"`
-	}
-	if json.Unmarshal(b, &m) != nil || m.K != kind || (n >= 0 && len(m.V) != n) {
+	m, err := decodeCursor(c)
+	if err != nil || m.K != kind || (n >= 0 && len(m.V) != n) || m.O < 0 || m.O > maxOuts || (m.O != 0 && m.K != "walk") {
 		return nil, ErrBadCursor
 	}
 	return m.V, nil
@@ -374,6 +443,9 @@ func runSQL(ctx context.Context, table uuid.UUID, fields []*model.Field, cols ma
 	if hide := collapsedSQL(spec.Groups, cols, who, a); hide != "" {
 		shown += " AND " + hide
 	}
+	// The view as its ladder lists it (ladder.go): the rows shown, with
+	// their own args, before a walk or a sort adds any.
+	view := listing{table: table, fields: fields, cols: cols, spec: spec, where: shown, a: a.copied(), who: who, unkeyed: unkeyed}
 	walks, unknown, err := walksOf(specOrder(spec), spec.Filter, cols)
 	if err != nil {
 		return query.Result{}, err
@@ -389,6 +461,12 @@ func runSQL(ctx context.Context, table uuid.UUID, fields []*model.Field, cols ma
 			walks = nil
 		}
 	}
+	// A find the rows' trigram index answers is read as its set (the one
+	// query, through the index), never walked: a walk would work out each
+	// row's text on its way to the few that hold its words.
+	if indexedFind(spec.Search) {
+		walks = nil
+	}
 	// The set's summaries and its groups, for a first window that counts,
 	// beside it as the count is (a reader asks for them in a request of its
 	// own, so its rows never wait on them): over every row the spec keeps,
@@ -397,7 +475,7 @@ func runSQL(ctx context.Context, table uuid.UUID, fields []*model.Field, cols ma
 	var groups []query.GroupCount
 	var summed chan error
 	first := after == "" && at == 0
-	if first && counting(ctx) && (len(spec.Summaries) > 0 || len(spec.Groups) > 0) {
+	if first && summarizing(ctx) && (len(spec.Summaries) > 0 || len(spec.Groups) > 0) {
 		if err := checkSummaries(spec.Summaries, cols, nil); err != nil {
 			return query.Result{}, err
 		}
@@ -430,10 +508,12 @@ func runSQL(ctx context.Context, table uuid.UUID, fields []*model.Field, cols ma
 	}
 	var ids []uuid.UUID
 	var next query.Cursor
-	// A listing that began as the one query goes on as it, or as its list
-	// (its cursor says so). A jump is the one query's, from its place: a walk
-	// or a list would read every row before it to get there.
-	if k := cursorKind(after); k == "sql" || k == "list" || at > 0 {
+	var rewalk []walk // the walks the next window takes again after this one's ran out of time
+	outs := 0
+	// A jump (a place, no cursor) whose view a walk answers is read like a
+	// first window: its filter, if it keeps few rows, is read as its set.
+	jumping := at > 0 && after == ""
+	if k := cursorKind(after); k == "sql" || k == "list" {
 		walks = nil
 	}
 	// A filter that keeps few rows is read as its set and sorted (the one
@@ -445,7 +525,7 @@ func runSQL(ctx context.Context, table uuid.UUID, fields []*model.Field, cols ma
 	// filter bounds itself reads only its rows already. The count is never
 	// shown, it only picks the read, and both come after Run settled the
 	// reader's access to the table. A listing goes on as its cursor says.
-	if walks != nil && !unkeyed && first && NarrowSet > 0 && spec.Filter != nil && !walkedOnly(spec.Filter, walks) {
+	if walks != nil && !unkeyed && (first || jumping) && NarrowSet > 0 && spec.Filter != nil && !walkedOnly(spec.Filter, walks) {
 		few, err := keepsFew(ctx, spec.Filter, cols, who, NarrowSet)
 		if err != nil {
 			return query.Result{}, err
@@ -454,6 +534,34 @@ func runSQL(ctx context.Context, table uuid.UUID, fields []*model.Field, cols ma
 			walks = nil
 		}
 	}
+	// A jump walks from the rung of the view's ladder before its place,
+	// skipping the rows up to it (ladder.go). With no fresh rung (or one a
+	// walk no longer holds) it is the one query's from the top, as before,
+	// and a missing ladder is made for the next jump.
+	skip, place := 0, at
+	if jumping && walks != nil && !unkeyed {
+		walksBefore := walks
+		walks = nil
+		row, s, r := view.rungBefore(ctx, at)
+		switch {
+		case r == noLadder:
+			view.makeLadderSoon(ctx)
+		case r == pastEnd:
+			return query.Result{IDs: []string{}, Total: total}, nil
+		case row == uuid.Nil:
+			walks, skip, at = walksBefore, s, 0
+		default:
+			c, cerr := walkCursorAt(ctx, table, walksBefore, row, 0)
+			if cerr != nil {
+				return query.Result{}, cerr
+			}
+			if c != "" {
+				walks, after, skip, at = walksBefore, c, s, 0
+			}
+		}
+	} else if at > 0 {
+		walks = nil
+	}
 	if walks != nil && !unkeyed {
 		// A window walks under a budget: a filter few rows meet makes a walk
 		// read most of its index for them, where the one query sorts the few.
@@ -461,36 +569,59 @@ func runSQL(ctx context.Context, table uuid.UUID, fields []*model.Field, cols ma
 		// last row on (the two orders are one: the evaluator's).
 		var found []walked
 		walkArgs := append([]interface{}{}, a.vals...)
-		found, err = runWalks(ctx, table, walks, shown, a, spec.Filter, who, after, size, WalkBudget)
-		if errors.Is(err, model.ErrWalkTooLong) {
+		found, err = runWalks(ctx, table, walks, shown, a, spec.Filter, who, after, size+skip, WalkBudget)
+		if errors.Is(err, model.ErrWalkTooLong) && jumping {
+			// A jump's walk out of time is the one query's from the top.
 			a.vals = walkArgs
+			walks, after, at, skip = nil, "", place, 0
+			found, err = nil, nil
+		} else if errors.Is(err, model.ErrWalkTooLong) {
+			a.vals = walkArgs
+			// One walk out of time (a busy machine, a cold cache) has this
+			// window the one query's and the next walk again from its last
+			// row (V-1249); the listing's second stays on the one query.
+			if outs = cursorOuts(after); outs < maxOuts {
+				rewalk = walks
+			}
 			walks = nil
 			found, err = nil, nil
 			if after != "" {
-				if after, err = oneQueryCursorAt(ctx, table, cols, spec, after, who); err != nil {
+				if after, err = oneQueryCursorAt(ctx, table, cols, spec, shown, a, after, who); err != nil {
 					return query.Result{}, err
 				}
 			}
 		}
+		found = found[min(skip, len(found)):]
 		for i, f := range found {
 			if i == size {
 				last := found[size-1]
-				next = cursorOf("walk", append([]interface{}{last.walk}, last.keys...))
+				next = walkCursorOf(append([]interface{}{last.walk}, last.keys...), cursorOuts(after))
 				break
 			}
 			ids = append(ids, f.id)
 		}
 	}
 	if walks == nil || unkeyed {
-		if after != "" && store.IsAvailable() {
+		if after != "" && store.IsAvailable() && rewalk == nil {
 			ids, next, err = runListed(ctx, listing{table: table, fields: fields, cols: cols, spec: spec, where: shown, a: a, who: who, unkeyed: unkeyed}, after, size)
 		} else if after, err = oneQueryAfter(after); err == nil {
 			ids, next, err = runOneQuery(ctx, table, cols, spec, shown, a, after, at, size, who, unkeyed)
+		}
+		if err == nil && rewalk != nil && next != "" && len(ids) > 0 {
+			var c query.Cursor
+			if c, err = walkCursorAt(ctx, table, rewalk, ids[len(ids)-1], outs+1); c != "" {
+				next = c
+			}
 		}
 	}
 	if counted != nil {
 		if cerr := <-counted; err == nil {
 			err = cerr
+		}
+		// A view long enough to jump in has its ladder made now, so the
+		// reader's first jump finds it.
+		if err == nil && total >= ladderMin && walks != nil && !unkeyed {
+			view.makeLadderSoon(ctx)
 		}
 	}
 	if summed != nil {
@@ -517,8 +648,10 @@ func runSQL(ctx context.Context, table uuid.UUID, fields []*model.Field, cols ma
 }
 
 // oneQueryCursorAt is a walk's cursor as the one query's: the one query's
-// keys of the row the walk stopped after (a walk's keys end with its id).
-func oneQueryCursorAt(ctx context.Context, table uuid.UUID, cols map[string]*column, spec query.Spec, walkCursor query.Cursor, who asker) (query.Cursor, error) {
+// keys of the row the walk stopped after (a walk's keys end with its id),
+// where a's args hold. The client wrote that id: a row the reader's where
+// leaves out is a row that isn't there (oneQueryCursorAfter).
+func oneQueryCursorAt(ctx context.Context, table uuid.UUID, cols map[string]*column, spec query.Spec, where string, a *sqlArgs, walkCursor query.Cursor, who asker) (query.Cursor, error) {
 	at, err := readCursor(walkCursor, "walk", -1)
 	if err != nil || len(at) == 0 {
 		return "", ErrBadCursor
@@ -528,7 +661,7 @@ func oneQueryCursorAt(ctx context.Context, table uuid.UUID, cols map[string]*col
 	if err != nil {
 		return "", ErrBadCursor
 	}
-	c, found, err := oneQueryCursorAfter(ctx, table, cols, spec, []uuid.UUID{row}, who)
+	c, found, err := oneQueryCursorAfter(ctx, table, cols, spec, where, a, []uuid.UUID{row}, who)
 	if err == nil && !found {
 		err = ErrBadCursor
 	}
@@ -537,8 +670,12 @@ func oneQueryCursorAt(ctx context.Context, table uuid.UUID, cols map[string]*col
 
 // oneQueryCursorAfter is the one query's cursor after the last of rows in
 // the spec's order: its keys there. found is false when every one is gone.
-func oneQueryCursorAfter(ctx context.Context, table uuid.UUID, cols map[string]*column, spec query.Spec, rows []uuid.UUID, who asker) (query.Cursor, bool, error) {
-	a := &sqlArgs{base: 1}
+// The rows are read under where (wa its args, left as they are), the one
+// query's own for this reader: a row it leaves out (the filter's, @me's,
+// the search's, a collapsed group's) is gone, as a row that never was, so
+// where it sorts never shapes a page.
+func oneQueryCursorAfter(ctx context.Context, table uuid.UUID, cols map[string]*column, spec query.Spec, where string, wa *sqlArgs, rows []uuid.UUID, who asker) (query.Cursor, bool, error) {
+	a := wa.copied()
 	keys, err := sortKeysOf(specOrder(spec), cols, who, a)
 	if err != nil {
 		return "", false, err
@@ -551,8 +688,8 @@ func oneQueryCursorAfter(ctx context.Context, table uuid.UUID, cols map[string]*
 	for i, r := range rows {
 		ids[i] = r.String()
 	}
-	where := "r.id = ANY(" + a.add(ids) + "::uuid[])"
-	found, err := model.QueryRowWindow(ctx, table, strings.Join(a.joins, " "), where, exprs, orderByLast(keys), a.vals, 0, 1)
+	at := "r.id = ANY(" + a.add(ids) + "::uuid[]) AND (" + where + ")"
+	found, err := model.QueryRowWindow(ctx, table, strings.Join(a.joins, " "), at, exprs, orderByLast(keys), a.vals, 0, 1)
 	if err != nil || len(found) == 0 {
 		return "", false, err
 	}
@@ -693,7 +830,10 @@ func runWorked(ctx context.Context, table uuid.UUID, fields []*model.Field, cols
 		read[i] = evalRowOf(r)
 	}
 	first := after == "" && at == 0
-	ev, err := evaluate(spec, cols, kindsOf(results), read, who, first && counting(ctx))
+	// The summaries as runSQL reads them: a counted first window's, or a
+	// first window's that asks for them alone (WithSummaries: a formula's
+	// column totals, whose columns often read a formula, so they come here).
+	ev, err := evaluate(spec, cols, kindsOf(results), read, who, first && summarizing(ctx))
 	if err != nil {
 		return query.Result{}, err
 	}
@@ -729,7 +869,8 @@ type evaluated struct {
 }
 
 // evaluate answers spec over rows by the evaluator, the summaries and the
-// groups too when aggregate asks (a first window that counts).
+// groups too when aggregate asks (a first window that counts, or that asks
+// for its summaries: summarizing).
 func evaluate(spec query.Spec, cols map[string]*column, kinds computedKinds, rows []*evalRow, who asker, aggregate bool) (evaluated, error) {
 	var ev evaluated
 	if err := checkGroups(spec.Groups, cols, kinds); err != nil {

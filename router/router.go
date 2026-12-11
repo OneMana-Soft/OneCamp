@@ -1,6 +1,7 @@
 package router
 
 import (
+	chatSectionController "github.com/akashc777/OneCamp/controllers/ChatSection"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -12,6 +13,7 @@ import (
 	_ "github.com/akashc777/OneCamp/business/Seats"
 	webhookBusiness "github.com/akashc777/OneCamp/business/Webhook"
 	"github.com/akashc777/OneCamp/helpers"
+	"github.com/akashc777/OneCamp/helpers/idempotency"
 
 	boardBusiness "github.com/akashc777/OneCamp/business/Board"
 	aiController "github.com/akashc777/OneCamp/controllers/AI"
@@ -49,6 +51,7 @@ import (
 	invoiceController "github.com/akashc777/OneCamp/controllers/Invoice"
 	livekitController "github.com/akashc777/OneCamp/controllers/LiveKit"
 	releaseController "github.com/akashc777/OneCamp/controllers/Release"
+	tableCommentsController "github.com/akashc777/OneCamp/controllers/TableComments"
 	// The MCP server registers its /v1 route itself (controllers/MCP/v1route.go).
 	appController "github.com/akashc777/OneCamp/controllers/App"
 	_ "github.com/akashc777/OneCamp/controllers/MCP"
@@ -81,7 +84,10 @@ import (
 	transcriptionController "github.com/akashc777/OneCamp/controllers/Transcription"
 	userController "github.com/akashc777/OneCamp/controllers/User"
 	// The public API's routes register themselves (controllers/V1/routes.go).
+	apiTokenBusiness "github.com/akashc777/OneCamp/business/ApiToken"
+	calendarAPIBusiness "github.com/akashc777/OneCamp/business/CalendarAPI"
 	v1api "github.com/akashc777/OneCamp/business/PublicAPI"
+	calDAVController "github.com/akashc777/OneCamp/controllers/CalDAV"
 	_ "github.com/akashc777/OneCamp/controllers/V1"
 	webhookController "github.com/akashc777/OneCamp/controllers/Webhook"
 	workflowController "github.com/akashc777/OneCamp/controllers/Workflow"
@@ -103,8 +109,10 @@ func corsFor(origins []string) func(http.Handler) http.Handler {
 		AllowedMethods: []string{"GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"},
 		// If-Match: an app's access is changed from the version it was read at
 		// (PUT /admin/apps/{id}/access). Idempotency-Key: the web app sends one
-		// with each import (docs W3).
-		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token", "X-Requested-With", "Origin", "If-Match", "Idempotency-Key"},
+		// with each import (docs W3). X-Read-Ahead: a read the web app makes
+		// ahead of an open, which leaves the last-seen marker alone
+		// (helpers.IsReadAhead).
+		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token", "X-Requested-With", "Origin", "If-Match", "Idempotency-Key", helpers.ReadAheadHeader},
 		// X-CSRF-Token: the web app takes its CSRF token from the answers (the
 		// cookie holding it is the API host's own and HttpOnly).
 		// Content-Disposition names a download; X-Total-Count and X-Export-Rows
@@ -600,6 +608,11 @@ func routes() *chi.Mux {
 		// The channels every new member is put in (#general until chosen).
 		r.Get("/default-channels", settingsController.GetDefaultChannels)
 		r.Post("/default-channels", settingsController.SetDefaultChannels)
+		// Quiet channels archived after N days (off until set), and the kept
+		// ones the admin can read; ?preview_days=N counts what N would
+		// archive: business/Channel idleArchive.go.
+		r.Get("/channel-idle-archive", channelController.GetIdleChannelRule)
+		r.Post("/channel-idle-archive", channelController.SetIdleChannelRule)
 		r.Get("/guest-grants", guestController.ListGuestGrants)
 		r.Post("/guest-grants/{id}/revoke", guestController.RevokeGuestGrant)
 
@@ -978,6 +991,8 @@ func routes() *chi.Mux {
 		// Who edits a table's rows, for its managers (V-170).
 		r.Get("/{id}/editing", dataTableController.GetTableEditing)
 		r.Post("/{id}/editing", dataTableController.SetTableEditing)
+		r.Get("/{id}/edit-rules", dataTableController.GetTableEditRules)
+		r.Put("/{id}/edit-rules", dataTableController.SetTableEditRules)
 		r.Get("/{id}/rows", dataTableController.ListRows)
 		r.Get("/{id}/rows/pick", dataTableController.PickRows)
 		r.Get("/{id}/fields", dataTableController.ListFields)
@@ -986,6 +1001,8 @@ func routes() *chi.Mux {
 		r.Post("/{id}/query", rowQueryController.QueryRows)
 		r.Post("/{id}/export", dataTableController.ExportTable)
 		r.Get("/{id}/files/{obj_uuid}", userController.GetTableFile)
+		// One list of a table's comments (gsheets-collab-02).
+		r.Get("/{id}/comments", tableCommentsController.ListTableComments)
 		r.Post("/{id}/query-plan", dataTableController.QueryPlan)
 		r.Post("/{id}/rows", dataTableController.CreateRow)
 		r.Post("/{id}/rows/{rowId}/update", dataTableController.UpdateRow)
@@ -1000,6 +1017,8 @@ func routes() *chi.Mux {
 		r.Post("/{id}/fields/{fieldId}/ai-fill/stop", dataTableController.StopAIFill)
 		r.Get("/{id}/ai-fills", dataTableController.ListAIFills)
 		r.Post("/{id}/formula/preview", dataTableController.PreviewFormula)
+		// The AI writes or fixes a formula in the editor, for a manager; never saved (claude-sheets-03).
+		r.Post("/{id}/formula/assist", dataTableController.AssistFormula)
 		r.Post("/{id}/views", dataTableController.CreateView)
 		r.Post("/{id}/views/{viewId}/update", dataTableController.UpdateView)
 		r.Post("/{id}/views/{viewId}/delete", dataTableController.DeleteView)
@@ -1085,6 +1104,45 @@ func routes() *chi.Mux {
 	// them. router/publicApiRegistry_test.go keeps this the only way in.
 	v1api.Mount(v1Router, v1api.Middleware{RequireScope: customMiddleware.RequireScope})
 	router.Mount("/v1", v1Router)
+
+	// CalDAV read (gcal-8 H5a): a calendar app signs in with any user name
+	// and an API token as the password (DropBasicAuth hands CalDAV the token
+	// alone) and reads what the token's member's calendar shows them, through
+	// /v1's token check, its limit per token and calendar:read; an app's token
+	// is refused as /v1's calendar reads refuse it. OPTIONS says what is
+	// served, to anyone; the well-known address points at /caldav/.
+	router.Get("/.well-known/caldav", calDAVController.WellKnown)
+	router.MethodFunc("PROPFIND", "/.well-known/caldav", calDAVController.WellKnown)
+	router.Route("/caldav", func(r chi.Router) {
+		r.Options("/", calDAVController.Options)
+		r.Options("/*", calDAVController.Options)
+		r.Group(func(r chi.Router) {
+			r.Use(customMiddleware.BodyLimit(64 << 10))
+			r.Use(customMiddleware.VerifyCalDAVToken)
+			r.Use(customMiddleware.ApiTokenRateLimit)
+			r.Use(customMiddleware.RequireScope(apiTokenBusiness.ScopeCalendarRead))
+			r.Use(v1api.RefusesApps(calendarAPIBusiness.NoApps))
+			for _, method := range []string{"PROPFIND", http.MethodGet, http.MethodHead} {
+				r.MethodFunc(method, "/", calDAVController.Serve)
+				r.MethodFunc(method, "/*", calDAVController.Serve)
+			}
+			// CalDAV reports (gcal-8 H5b): on a calendar alone (Serve
+			// answers 405 anywhere else).
+			r.MethodFunc("REPORT", "/*", calDAVController.Serve)
+		})
+		// CalDAV write (gcal-8 H6): an app adds, edits and deletes events
+		// with a token that may write the calendar, through the same token
+		// check; an event is at most 256 KB.
+		r.Group(func(r chi.Router) {
+			r.Use(customMiddleware.BodyLimit(256 << 10))
+			r.Use(customMiddleware.VerifyCalDAVToken)
+			r.Use(customMiddleware.ApiTokenRateLimit)
+			r.Use(customMiddleware.RequireScope(apiTokenBusiness.ScopeCalendarWrite))
+			r.Use(v1api.RefusesApps(calendarAPIBusiness.NoApps))
+			r.Put("/*", calDAVController.Write)
+			r.Delete("/*", calDAVController.Write)
+		})
+	})
 
 	// OAuth 2.1 for /v1/mcp, so Claude, Cowork, ChatGPT and Grok Bot can sign a
 	// person in by URL instead of asking for a pasted token. The metadata and
@@ -1387,6 +1445,12 @@ func routes() *chi.Mux {
 		r.Post("/notifyAnyway", notificationController.NotifyAnyway)
 		r.Post("/addFavChannel/{channel_id}", userController.AddChannelToUserFav)
 		r.Post("/removeFavChannel/{channel_id}", userController.RemoveChannelToUserFav)
+		// The person's own sidebar sections (slack-02 B1); they arrive on
+		// /sidebarNav. Only the owner changes one (business/ChatSection).
+		r.Post("/chatSections", chatSectionController.Create)
+		r.Post("/chatSections/move", chatSectionController.Move)
+		r.Patch("/chatSections/{section_uuid}", chatSectionController.Update)
+		r.Delete("/chatSections/{section_uuid}", chatSectionController.Delete)
 		r.Post("/searchUserAndChannelList", userController.FwdUserAndChannelList)
 		r.Post("/fwdMessage", userController.FwdUserMessage)
 		r.Post("/updateStatusEmojiStatus", userController.UpdateUserEmojiStatus)
@@ -1584,6 +1648,8 @@ func routes() *chi.Mux {
 		r.Post("/removeMember", channelController.RemoveChannelMember)
 		r.Post("/updateInfo", channelController.UpdateChannelInfo)
 		r.Post("/postPolicy", channelController.SetChannelPostPolicy)
+		// A workspace admin keeps a channel out of the idle archive.
+		r.Post("/{channelId}/idle-exempt", channelController.SetChannelIdleExempt)
 		r.Post("/addModerator", channelController.AddChannelModerators)
 		r.Post("/addMember", channelController.AddChannelMember)
 		r.Post("/joinChannel", channelController.JoinChannel)
@@ -1629,7 +1695,8 @@ func routes() *chi.Mux {
 	})
 
 	taskRouter.Group(func(r chi.Router) {
-		// A task, a sub-task and a comment are made once per Idempotency-Key (P7-1b).
+		// A task, a sub-task, a comment and time added by hand are made once per Idempotency-Key
+		// (P7-1b; time: BH1-C5W, V-1596).
 		TaskCreates(r)
 		r.Get("/info/{task_uuid}", taskController.GetTaskInfo)
 		r.Post("/updateTaskName", taskController.UpdateTaskName)
@@ -1656,11 +1723,10 @@ func routes() *chi.Mux {
 		r.Get("/cycle/{task_uuid}", cycleController.GetTaskCycle)
 		r.Get("/release/{task_uuid}", releaseController.GetTaskReleases)
 		r.Get("/clientReview/{task_uuid}", guestController.TaskClientReview)
-		// Time on tasks: a timer, time added by hand, and the person's own edits.
+		// Time on tasks: a timer and the person's own edits (time added by hand is in TaskCreates).
 		r.Get("/time/running", timeEntryController.RunningTimer)
 		r.Post("/time/stop", timeEntryController.StopTimer)
 		r.Get("/time/{task_uuid}", timeEntryController.GetTaskTime)
-		r.Post("/time/{task_uuid}", timeEntryController.AddTime)
 		r.Post("/time/{task_uuid}/start", timeEntryController.StartTimer)
 		r.Post("/time/entry/{entry_id}/update", timeEntryController.UpdateTime)
 		r.Post("/time/entry/{entry_id}/delete", timeEntryController.DeleteTime)
@@ -1672,6 +1738,8 @@ func routes() *chi.Mux {
 		r.Get("/views", taskController.GetTaskViews)
 		r.Post("/views", taskController.SaveTaskView)
 		r.Post("/views/delete", taskController.DeleteTaskView)
+		r.Post("/views/update", taskController.UpdateTaskView)
+		r.Post("/views/default", taskController.SetDefaultTaskView)
 		r.Post("/moveTask", taskController.MoveTask)
 		r.Post("/updateTaskPriority", taskController.UpdateTaskPriority)
 		r.Post("/updateTaskLabel", taskController.UpdateTaskLabel)
@@ -1785,7 +1853,10 @@ func routes() *chi.Mux {
 		r.Get("/getPrivateDoc", docController.GetPrivateDocList)
 		r.Get("/getPublicDoc", docController.GetPublicDocList)
 		r.Get("/getCommentList/{doc_uuid}", docController.GetAllCommentList)
-		r.Post("/createComment", docController.CreateDocComment)
+		// A doc comment made once per Idempotency-Key (BH1-C5W2 K2): a resend after a
+		// lost answer is answered from the first, as in TaskCreates (the caller's own
+		// key, a refusal answered again as it was, a 5xx lets the key go).
+		r.With(idempotency.Middleware("POST /doc/createComment", idempotency.InWords)).Post("/createComment", docController.CreateDocComment)
 		r.Post("/updateComment", docController.UpdateDocComment)
 		r.Get("/getFile/{doc_uuid}/{obj_uuid}", userController.GetDocFile)
 		r.Get("/getDocAttachment/{doc_uuid}/{obj_uuid}", userController.GetDocAttachment)
@@ -1822,16 +1893,27 @@ func routes() *chi.Mux {
 		r.Post("/aiPlan", boardController.PlanBoardDiagram)
 		r.Post("/aiRefineDiagram", boardController.RefineBoardDiagram)
 		r.Post("/aiCluster", boardController.ClusterBoard)
+		r.Post("/aiAsk", boardController.AskBoard)
+		r.With(customMiddleware.BodyLimit(1<<20)).Post("/aiWriteUp", aiController.WriteUpBoard)       // Write this up: the outline (AI edition only)
+		r.With(customMiddleware.BodyLimit(1<<20)).Post("/aiWriteUpDoc", aiController.WriteUpBoardDoc) // Write this up: the doc
 		r.Post("/aiGenerateUI", boardController.GenerateBoardUI)
 		r.Post("/aiRefineUI", boardController.RefineBoardUI)
 		r.Post("/updateBoardPermissions", boardController.UpdateBoardPermissions)
 		r.Get("/getBoardPermissions", boardController.GetBoardPermissions)
+		// A guest invited to the board by address (claude-boards-08 + miro-33):
+		// by whoever may share it, at most at their role, mailed the link.
+		r.Post("/inviteGuest", guestController.InviteBoardGuest)
+		// Its links' and invites' history, its owner's and co-owners' alone.
+		r.Get("/guestLinkHistory", guestController.BoardGuestLinkHistory)
 		r.Post("/searchUsers", boardController.SearchUsersForBoard)
 		// A comment written by the server (miro-32 Can comment): owners, co-owners, editors and commenters.
 		r.Post("/comment", boardController.CommentOnBoard)
 		r.Post("/commentMention", boardController.BoardCommentMention)
 		r.Post("/commentDelete", boardController.BoardCommentDelete)
 		r.Get("/getBoardSnapshots", boardController.GetBoardSnapshots)
+		// One version's drawing before a restore, and a version restored into a copy (miro-35): its editors only.
+		r.Get("/getBoardSnapshot", boardController.GetBoardSnapshot)
+		r.Post("/copyBoardSnapshot", boardController.CopyBoardSnapshot)
 		r.Post("/restoreBoardSnapshot", boardController.RestoreBoardSnapshot)
 		// Presenter notes (miro-28 2a): who may present the board reads them, its edit right writes them.
 		r.Get("/getFrameNotes/{board_uuid}", boardController.GetFrameNotes)
@@ -1897,7 +1979,11 @@ func routes() *chi.Mux {
 		// The inbox: the person's own Gmail inside OneCamp.
 		r.Get("/gmail/inbox", connectorController.GetInbox)
 		r.Get("/gmail/threads/{id}", connectorController.GetInboxThread)
-		r.Post("/gmail/threads/{id}/reply", connectorController.ReplyInboxThread)
+		// A reply mails someone outside: one Idempotency-Key per reply, so a resend
+		// after a lost answer is answered from the first and mails once (BH1-C5W2,
+		// V-1620). Permission model as in TaskCreates: the caller's own key, a
+		// refusal answered again as it was, a 5xx lets the key go.
+		r.With(idempotency.Middleware("POST /connectors/gmail/threads/{id}/reply", idempotency.InWords)).Post("/gmail/threads/{id}/reply", connectorController.ReplyInboxThread)
 		r.Post("/gmail/threads/{id}/summary", aiController.SummarizeInboxThread)
 	})
 
@@ -2038,6 +2124,10 @@ func routes() *chi.Mux {
 		r.Post("/schedule/prep", aiController.MeetingPrep)
 		r.Post("/search", aiController.UnifiedSearch)
 		r.Post("/search/answer", aiController.UnifiedSearchAnswer)
+		// "Filter with AI" on the search page: words become query text, read as
+		// the asker, shown as chips before anything runs (business/AI queryFromWords).
+		// One press a filter: 120 in a 15-minute window, beside the AI's own limit.
+		r.With(customMiddleware.BodyLimit(16<<10), customMiddleware.UserRateLimit("ai-query-words", 120, "You've turned a lot of words into filters just now. Wait a few minutes and try again.", nil)).Post("/query/from-words", aiController.QueryFromWords)
 		r.Post("/extract-tasks", aiController.ExtractTasks)
 		r.Post("/extract-tasks/create", aiController.CreateTasksFromExtraction)
 		r.Post("/memory/capture", aiController.CaptureMemory)

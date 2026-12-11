@@ -13,6 +13,7 @@ import (
 	"github.com/akashc777/OneCamp/business/Access/level"
 	auditBusiness "github.com/akashc777/OneCamp/business/AdminAudit"
 	docBusiness "github.com/akashc777/OneCamp/business/Doc"
+	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	"github.com/akashc777/OneCamp/helpers"
 	accessModels "github.com/akashc777/OneCamp/models/postgres/Access"
@@ -297,6 +298,19 @@ func apply(ctx context.Context, who Subject, c Change, o applyOpts) (Explanation
 	if err != nil {
 		return Explanation{}, err
 	}
+	// The doc share guard: everyone a change gives access to is a live member
+	// (docBusiness.MembersOnly), or it is refused in the words for someone who
+	// isn't there. A replace (a page taking its new parent's sharing,
+	// AdoptChange) names no one new: it carries grants given already.
+	if !c.Replace {
+		err := docBusiness.MembersOnly(ctx, sc.Given())
+		if errors.Is(err, docBusiness.ErrNoSuchPrincipal) {
+			return Explanation{}, ErrNoSuchPrincipal
+		}
+		if err != nil {
+			return Explanation{}, err
+		}
+	}
 	after, err := before.After(ctx, sc)
 	if errors.Is(err, docBusiness.ErrNoSuchPrincipal) {
 		return Explanation{}, ErrNoSuchPrincipal
@@ -507,6 +521,14 @@ func (r rules) Transfer(ctx context.Context, who Subject, res Resource, toUserUU
 		return ErrNotFound
 	case !d.Owner:
 		return ErrNotOwner
+	}
+	// A doc is handed only to a live member (principalBusiness.OnlyMembers).
+	member, err := principalBusiness.OnlyMembers(ctx, []string{strings.ToLower(toUserUUID)})
+	if err != nil {
+		return err
+	}
+	if !member {
+		return ErrNoSuchPrincipal
 	}
 	_, err = handOn(ctx, res, toUserUUID, who, resourceEventBusiness.DocTransferred, nil)
 	return err

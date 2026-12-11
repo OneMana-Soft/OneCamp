@@ -5,114 +5,110 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strings"
-	"unicode/utf8"
 
+	accessBusiness "github.com/akashc777/OneCamp/business/Access"
+	taskViewBusiness "github.com/akashc777/OneCamp/business/TaskView"
 	"github.com/akashc777/OneCamp/helpers"
-	taskViewModel "github.com/akashc777/OneCamp/models/postgres/TaskView"
-	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/google/uuid"
 )
 
-// Saved task views: a person's named filters, sort and columns for a
-// project's task list or for My Tasks. Private to them, so the scope needs no
-// membership check: it only says which list a view belongs to.
+// Saved task views (business/TaskView): a list's named filters, sort,
+// columns, grouping and layout, kept by a person for themselves, their
+// project or the workspace, and the view a project opens on. Who may do what
+// is the business's one rule; these handlers read requests and say answers.
 
-const (
-	maxViewsPerScope = 30
-	maxViewName      = 60
-	maxViewState     = 8 << 10
-)
-
-// checkTaskView validates a view to save and returns its tidied name. Pure.
-func checkTaskView(scope, name string, state json.RawMessage) (string, error) {
-	if scope != "mine" {
-		id, ok := strings.CutPrefix(scope, "project:")
-		if _, err := uuid.Parse(id); !ok || err != nil {
-			return "", errors.New("That isn't a task list.")
-		}
+// viewRefusal is the status and words for a refusal of the business, or
+// false when err is no refusal (the store failed).
+func viewRefusal(err error) (int, string, bool) {
+	switch {
+	case errors.Is(err, taskViewBusiness.ErrNotFound):
+		return http.StatusNotFound, err.Error(), true
+	case errors.Is(err, taskViewBusiness.ErrForbidden), errors.Is(err, taskViewBusiness.ErrVisibility):
+		return http.StatusForbidden, err.Error(), true
+	case errors.Is(err, taskViewBusiness.ErrNotAList), errors.Is(err, taskViewBusiness.ErrNoName),
+		errors.Is(err, taskViewBusiness.ErrLongName), errors.Is(err, taskViewBusiness.ErrBadState),
+		errors.Is(err, taskViewBusiness.ErrTooMany):
+		return http.StatusBadRequest, err.Error(), true
 	}
-	name = strings.Join(strings.Fields(name), " ")
-	if name == "" {
-		return "", errors.New("Give the view a name.")
-	}
-	if utf8.RuneCountInString(name) > maxViewName {
-		return "", errors.New("Keep the name under 60 characters.")
-	}
-	var obj map[string]json.RawMessage
-	if len(state) > maxViewState || json.Unmarshal(state, &obj) != nil {
-		return "", errors.New("That view can't be saved.")
-	}
-	return name, nil
+	return 0, "", false
 }
 
-// GetTaskViews lists the person's views for a list.
+// writeViewError says a refusal as it is, or that the store failed (logged).
+func writeViewError(w http.ResponseWriter, r *http.Request, where, failed string, err error) {
+	if status, msg, ok := viewRefusal(err); ok {
+		helpers.WriteJSON(w, status, helpers.Envolope{"msg": msg})
+		return
+	}
+	helpers.LogErrorWithContext(r.Context(), "controllers/%s err: %+v", where, err)
+	helpers.WriteJSON(w, http.StatusServiceUnavailable, helpers.Envolope{"msg": failed})
+}
+
+// GetTaskViews lists a list's views the person may read, with what they may
+// do with each, and what they may do in the list.
 // GET /task/views?scope=mine|project:<uuid>
 func GetTaskViews(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	userInfo := ctx.Value(helpers.UserInfoContextKey).(userModels.UserInfo)
-	scope := r.URL.Query().Get("scope")
-	if _, err := checkTaskView(scope, "x", json.RawMessage(`{}`)); err != nil {
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": err.Error()})
-		return
-	}
-	views, err := taskViewModel.List(userInfo.UserPostgresInfo.Id, scope)
+	_, who := accessBusiness.RequestSubject(r)
+	list, err := taskViewBusiness.ListFor(r.Context(), who, r.URL.Query().Get("scope"))
 	if err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/GetTaskViews err: %+v", err)
-		helpers.WriteJSON(w, http.StatusServiceUnavailable, helpers.Envolope{"msg": "Couldn't load your views. Try again."})
+		writeViewError(w, r, "GetTaskViews", "Couldn't load the views. Try again.", err)
 		return
 	}
-	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": views})
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": list.Views, "save": list.Save, "make_default": list.MakeDefault})
 }
 
 type taskViewInput struct {
-	Scope string          `json:"scope"`
-	Name  string          `json:"name"`
-	State json.RawMessage `json:"state"`
+	Scope      string          `json:"scope"`
+	Name       string          `json:"name"`
+	State      json.RawMessage `json:"state"`
+	Visibility string          `json:"visibility"`
 }
 
-// SaveTaskView saves a view; the same name in the same list replaces it.
-// POST /task/views {scope, name, state}
+// SaveTaskView saves a view; the same name in the same list replaces the
+// person's own. POST /task/views {scope, name, state, visibility?}
 func SaveTaskView(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	userInfo := ctx.Value(helpers.UserInfoContextKey).(userModels.UserInfo)
-	userID := userInfo.UserPostgresInfo.Id
+	_, who := accessBusiness.RequestSubject(r)
 	var in taskViewInput
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxViewState+1024)).Decode(&in); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, taskViewBusiness.MaxState+1024)).Decode(&in); err != nil {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Couldn't read that request."})
 		return
 	}
-	name, err := checkTaskView(in.Scope, in.Name, in.State)
+	view, err := taskViewBusiness.Save(r.Context(), who, in.Scope, in.Name, in.State, in.Visibility)
 	if err != nil {
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": err.Error()})
-		return
-	}
-	// Replacing a view never counts against the limit; a new one might.
-	exists, err := taskViewModel.Exists(userID, in.Scope, name)
-	if err == nil && !exists {
-		var n int
-		if n, err = taskViewModel.Count(userID, in.Scope); err == nil && n >= maxViewsPerScope {
-			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "You have 30 views here. Delete one to save another."})
-			return
-		}
-	}
-	var view *taskViewModel.TaskView
-	if err == nil {
-		view, err = taskViewModel.Save(userID, in.Scope, name, in.State)
-	}
-	if err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/SaveTaskView err: %+v", err)
-		helpers.WriteJSON(w, http.StatusServiceUnavailable, helpers.Envolope{"msg": "Couldn't save the view. Try again."})
+		writeViewError(w, r, "SaveTaskView", "Couldn't save the view. Try again.", err)
 		return
 	}
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": view})
 }
 
-// DeleteTaskView deletes one of the person's views.
+// UpdateTaskView changes a view the person may change: its name, state or
+// who sees it. POST /task/views/update {id, name?, state?, visibility?}
+func UpdateTaskView(w http.ResponseWriter, r *http.Request) {
+	_, who := accessBusiness.RequestSubject(r)
+	var in struct {
+		Id string `json:"id"`
+		taskViewBusiness.Change
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, taskViewBusiness.MaxState+1024)).Decode(&in); err != nil {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Couldn't read that request."})
+		return
+	}
+	id, err := uuid.Parse(in.Id)
+	if err != nil {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "That isn't a view."})
+		return
+	}
+	view, err := taskViewBusiness.Update(r.Context(), who, id, in.Change)
+	if err != nil {
+		writeViewError(w, r, "UpdateTaskView", "Couldn't change the view. Try again.", err)
+		return
+	}
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": view})
+}
+
+// DeleteTaskView deletes a view the person may delete.
 // POST /task/views/delete {id}
 func DeleteTaskView(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	userInfo := ctx.Value(helpers.UserInfoContextKey).(userModels.UserInfo)
+	_, who := accessBusiness.RequestSubject(r)
 	var in struct {
 		Id string `json:"id"`
 	}
@@ -125,15 +121,37 @@ func DeleteTaskView(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "That isn't a view."})
 		return
 	}
-	ok, err := taskViewModel.Delete(userInfo.UserPostgresInfo.Id, id)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/DeleteTaskView err: %+v", err)
-		helpers.WriteJSON(w, http.StatusServiceUnavailable, helpers.Envolope{"msg": "Couldn't delete the view. Try again."})
-		return
-	}
-	if !ok {
-		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "View not found"})
+	if err := taskViewBusiness.Delete(r.Context(), who, id); err != nil {
+		writeViewError(w, r, "DeleteTaskView", "Couldn't delete the view. Try again.", err)
 		return
 	}
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Deleted"})
+}
+
+// SetDefaultTaskView makes a project view the one the project's list opens
+// on, or none (id ""); for the project's admins.
+// POST /task/views/default {scope, id}
+func SetDefaultTaskView(w http.ResponseWriter, r *http.Request) {
+	_, who := accessBusiness.RequestSubject(r)
+	var in struct {
+		Scope string `json:"scope"`
+		Id    string `json:"id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&in); err != nil {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Couldn't read that request."})
+		return
+	}
+	id := uuid.Nil
+	if in.Id != "" {
+		var err error
+		if id, err = uuid.Parse(in.Id); err != nil {
+			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "That isn't a view."})
+			return
+		}
+	}
+	if err := taskViewBusiness.SetDefault(r.Context(), who, in.Scope, id); err != nil {
+		writeViewError(w, r, "SetDefaultTaskView", "Couldn't set the default view. Try again.", err)
+		return
+	}
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Saved"})
 }

@@ -63,6 +63,31 @@ func TestUnassignableSaysWhoAndWhy(t *testing.T) {
 	if err := Unassignable(&dgraphStruct.DgraphUser{Uid: "0x2", UserName: "Maya"}, Assigned); err != nil {
 		t.Errorf("a live member was refused: %v", err)
 	}
+	// Someone a member read (IsAMember, MembersOf) left out gets MayBeGiven's
+	// words from NotGiven, as a group's add answers them, and never a yes.
+	t.Run("someone a member read left out", func(t *testing.T) {
+		const id = "6f1c2a52-3b7e-4c1d-9a0e-2d5b8c4f7a10"
+		for _, c := range []struct {
+			name string
+			u    *dgraphStruct.DgraphUser
+			says string
+		}{
+			{"no one", nil, ErrNotAMember.Error()},
+			{"no id", &dgraphStruct.DgraphUser{Uid: "0x5"}, ErrNotAMember.Error()},
+			{"someone from outside", &dgraphStruct.DgraphUser{Uid: "0x6", Uuid: id, IsExternal: true}, ErrNotAMember.Error()},
+			{"an app's bot", &dgraphStruct.DgraphUser{Uid: "0x7", Uuid: id, IsBot: true}, ErrNotAMember.Error()},
+			{"deactivated in both stores", &dgraphStruct.DgraphUser{Uid: "0x1", Uuid: id, UserName: "Sam Rivera", DeletedAt: &gone}, "Sam Rivera can't be added: their account is deactivated."},
+			{"deactivated in Postgres alone", &dgraphStruct.DgraphUser{Uid: "0x2", Uuid: id, UserName: "Maya"}, "They can't be added: their account is deactivated."},
+		} {
+			err := NotGiven(c.u, Added)
+			if err == nil || err.Error() != c.says {
+				t.Errorf("%s: %v, want %q", c.name, err, c.says)
+			}
+			if c.says != ErrNotAMember.Error() && !errors.Is(err, helpers.ErrConflict) {
+				t.Errorf("%s: %v, want a conflict", c.name, err)
+			}
+		}
+	})
 }
 
 // Every path that gives someone work or a place asks the one rule. Before it,
@@ -80,12 +105,30 @@ func TestEveryAssignAndAddPathAsksTheOneRule(t *testing.T) {
 		{"../../business/TaskWriter/contract.go", "Apply", "a rule's assign would fail halfway through a batch, or say they aren't in the project"},
 		{"../../business/Form/form.go", "Submit", "a form whose assignee was deactivated would refuse every visitor"},
 		{"../../business/Send/send.go", "MayBeInGroup", "group conversations would keep their own copy of the rule"},
-		{"../../controllers/Channel/channelController.go", "AddChannelMember", "they could be added to a channel"},
-		{"../../controllers/Team/teamController.go", "AddMemberToTeam", "they could be added to a team"},
+		{"grant.go", "MayBeGiven", "they could be added to a channel (MayAdd, which the add button and /invite ask), or given a role: a channel's manager, a project's or a team's admin, a workspace admin"},
 		{"../../controllers/Project/memberRules.go", "memberChangeRefusal", "they could be added to a project"},
 	} {
 		if !asksTheRule(t, path.file, path.fn) {
 			t.Errorf("%s %s doesn't ask CanBeAssigned (or Unassignable): %s", path.file, path.fn, path.why)
+		}
+	}
+	// An entry point whose rule lives in one of the paths above still calls
+	// it: a channel's add (the button's route and /invite) takes the one add
+	// path, which asks the rule through MayAdd, and MayAdd through
+	// MayBeGiven; a team's or a project's add through its business entry.
+	for _, entry := range []struct{ file, fn, call string }{
+		{"business/Channel/buttons.go", "addMember", "MayAdd"},
+		{"business/Channel/buttons.go", "AddMember", "addMember"},
+		{"controllers/Channel/channelController.go", "AddChannelMember", "business.AddMember"},
+		{"business/Command/channelCommands.go", "handleInvite", "channelBusiness.AddMember"},
+		{"business/Channel/channelBusiness.go", "MayAdd", "principalBusiness.MayBeGiven"},
+		{"controllers/Team/teamController.go", "AddMemberToTeam", "business.AddLiveMemberToTeam"},
+		{"business/Team/teamBusiness.go", "AddLiveMemberToTeam", "principalBusiness.MayBeGiven"},
+		{"controllers/Project/projectController.go", "AddMemberToProject", "business.AddLiveMemberToProject"},
+		{"business/Project/projectBusiness.go", "AddLiveMemberToProject", "principalBusiness.MayBeGiven"},
+	} {
+		if sels, _ := declSelectors(t, entry.file, entry.fn); !sels[entry.call] {
+			t.Errorf("%s %s doesn't call %s: someone the rule refuses could be added", entry.file, entry.fn, entry.call)
 		}
 	}
 }
@@ -217,8 +260,9 @@ func asksTheRule(t *testing.T, file, fn string) bool {
 					found = x.Sel.Name == "CanBeAssigned" || x.Sel.Name == "Unassignable"
 				case *ast.CallExpr:
 					// A call to a function of this file, which may ask for it.
+					// In this package the rule is called by its bare name.
 					id, ok := x.Fun.(*ast.Ident)
-					found = ok && asks(id.Name)
+					found = ok && (id.Name == "CanBeAssigned" || id.Name == "Unassignable" || asks(id.Name))
 				}
 				return !found
 			})

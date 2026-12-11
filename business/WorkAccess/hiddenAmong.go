@@ -98,7 +98,7 @@ func HiddenUnassignedAmong(ctx context.Context, readers []string) (map[string]ma
 		if len(s.candidates) > 0 {
 			view := only(views[me.String()], s.read)
 			standings, _ := graphStandings(projectsOf(view))
-			lowerBy(standings, roles[me])
+			lowerBy(standings, rolesOnly(roles[me]))
 			if token {
 				for key, st := range standings {
 					standings[key] = st.asToken()

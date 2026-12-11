@@ -11,6 +11,7 @@ package safefetch
 // link-local, the clouds' metadata services or any other special range.
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -89,6 +90,15 @@ func PrivateNetworkAddr(a netip.Addr) bool {
 		return false
 	}
 	return a.IsLoopback() || a.IsPrivate() || sharedAddressSpace.Contains(a)
+}
+
+// PrivateNetworkLifts reports whether err is a refusal that a policy with
+// PrivateNetwork might not make: an address inside the network, or a name
+// only a network knows. A refusal labelled ErrSpecial is no policy's to lift,
+// and any other error (a port, a scheme, a timeout) isn't about the network
+// at all. Pure.
+func PrivateNetworkLifts(err error) bool {
+	return (errors.Is(err, ErrBlocked) || errors.Is(err, ErrHost)) && !errors.Is(err, ErrSpecial)
 }
 
 // CheckEndpoint is CheckURL under p: the rules that need no lookup.

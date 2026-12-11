@@ -23,8 +23,11 @@ package business
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/akashc777/OneCamp/helpers"
 	ai "github.com/akashc777/OneCamp/services/AI"
@@ -34,7 +37,6 @@ const (
 	boardClusterMinItems        = 3
 	boardClusterMaxItems        = 120
 	boardClusterMaxThemes       = 8
-	boardClusterItemTextLen     = 240
 	boardClusterMaxLeafPerTheme = 6
 )
 
@@ -67,44 +69,19 @@ type BoardClusterResult struct {
 // synthesis plus an insertable summary mind map. Resilient + gated; the caller
 // (controller) enforces board edit access.
 func ClusterBoardItems(ctx context.Context, userUUID string, items []BoardClusterInput) (*BoardClusterResult, error) {
-	svc := ai.GetService()
-	if svc == nil || !svc.IsEnabled() {
-		return nil, fmt.Errorf("AI is not enabled for this workspace")
+	if !boardAIOn() {
+		return nil, errBoardAIOff
 	}
-
-	// Sanitize + bound the input set, and build the id->text lookup the graph
-	// builder uses for leaf labels.
-	clean := make([]BoardClusterInput, 0, len(items))
-	textByID := make(map[string]string, len(items))
-	validIDs := make(map[string]bool, len(items))
-	for _, it := range items {
-		id := strings.TrimSpace(it.ID)
-		text := sanitizeLabel(it.Text) // collapses whitespace, strips control chars
-		if id == "" || text == "" || validIDs[id] {
-			continue
-		}
-		if len([]rune(text)) > boardClusterItemTextLen {
-			text = string([]rune(text)[:boardClusterItemTextLen])
-		}
-		validIDs[id] = true
-		textByID[id] = text
-		clean = append(clean, BoardClusterInput{ID: id, Text: text})
-		if len(clean) >= boardClusterMaxItems {
-			break
-		}
+	clean, textByID := cleanBoardItems(items, boardClusterMaxItems)
+	validIDs := make(map[string]bool, len(clean))
+	for _, it := range clean {
+		validIDs[it.ID] = true
 	}
 	if len(clean) < boardClusterMinItems {
 		return nil, fmt.Errorf("add a few more notes to the board first (at least %d)", boardClusterMinItems)
 	}
-
-	if err := svc.Resiliency.CheckRateLimit(ctx, userUUID); err != nil {
-		return nil, err
-	}
-	llm, cb := svc.ResolveUserModel(ctx, userUUID)
-	if llm == nil {
-		return nil, fmt.Errorf("AI is not enabled for this workspace")
-	}
-	if err := cb.Allow(); err != nil {
+	llm, cb, err := boardAIModel(ctx, userUUID)
+	if err != nil {
 		return nil, err
 	}
 
@@ -124,6 +101,69 @@ func ClusterBoardItems(ctx context.Context, userUUID string, items []BoardCluste
 	}
 	result.Graph = buildClusterGraph(result.Title, parsed.Clusters, textByID)
 	return result, nil
+}
+
+// errBoardAIOff is board AI's refusal while AI is off or the person has no model (Cluster's words, Ask's too).
+var errBoardAIOff = errors.New("AI is not enabled for this workspace")
+
+// boardAIOn is whether board AI can run at all: the workspace's AI service is there and switched on. Cluster asks
+// it before anything else, so AI off is always AI-off's refusal; boardAIModel opens with it. A seam for tests.
+var boardAIOn = func() bool {
+	svc := ai.GetService()
+	return svc != nil && svc.IsEnabled()
+}
+
+// boardAIModel is the person's model for a board AI request: AI on, within their rate limit, the model's circuit
+// closed. Its errors are the controller's to answer (429 for a rate limit or an open circuit). A seam for tests.
+var boardAIModel = func(ctx context.Context, userUUID string) (ai.LLMProvider, *ai.CircuitBreaker, error) {
+	svc := ai.GetService()
+	if svc == nil || !boardAIOn() {
+		return nil, nil, errBoardAIOff
+	}
+	if err := svc.Resiliency.CheckRateLimit(ctx, userUUID); err != nil {
+		return nil, nil, err
+	}
+	llm, cb := svc.ResolveUserModel(ctx, userUUID)
+	if llm == nil {
+		return nil, nil, errBoardAIOff
+	}
+	if err := cb.Allow(); err != nil {
+		return nil, nil, err
+	}
+	return llm, cb, nil
+}
+
+// boardItemIDLen caps a board item's id (an element's id is short: Excalidraw's are 21 characters).
+const boardItemIDLen = 64
+
+// boardItemIDOK is whether an item's id may go to the model: 1..boardItemIDLen runes, none of them whitespace or a
+// control character, since an id is one token in "[id] text" and in "from -> to".
+func boardItemIDOK(id string) bool {
+	if id == "" || utf8.RuneCountInString(id) > boardItemIDLen {
+		return false
+	}
+	return !strings.ContainsFunc(id, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })
+}
+
+// cleanBoardItems bounds the canvas items a board AI request reads: ids trimmed, unique and boardItemIDOK (an item
+// with another id is skipped), text cleaned (no control characters, whitespace collapsed) and cut at boardMaxLabelLen (sanitizeLabel), empty ones dropped, at most max kept. It
+// returns them in order with the id -> text lookup.
+func cleanBoardItems(items []BoardClusterInput, max int) ([]BoardClusterInput, map[string]string) {
+	clean := make([]BoardClusterInput, 0, min(len(items), max))
+	textByID := make(map[string]string, len(clean))
+	for _, it := range items {
+		id := strings.TrimSpace(it.ID)
+		text := sanitizeLabel(it.Text)
+		if !boardItemIDOK(id) || text == "" || textByID[id] != "" {
+			continue
+		}
+		textByID[id] = text
+		clean = append(clean, BoardClusterInput{ID: id, Text: text})
+		if len(clean) >= max {
+			break
+		}
+	}
+	return clean, textByID
 }
 
 // chatBoardClusters performs one model call (plus one corrective retry on a
@@ -280,6 +320,13 @@ func buildClusterGraph(title string, clusters []BoardClusterView, textByID map[s
 func formatClusterItemsForPrompt(items []BoardClusterInput) string {
 	var sb strings.Builder
 	sb.WriteString("Notes on the board (group these into themes by their ids):\n")
+	sb.WriteString(boardItemLines(items))
+	return sb.String()
+}
+
+// boardItemLines is the items a board AI prompt reads, one "[id] text" line each.
+func boardItemLines(items []BoardClusterInput) string {
+	var sb strings.Builder
 	for _, it := range items {
 		sb.WriteString(fmt.Sprintf("[%s] %s\n", it.ID, it.Text))
 	}

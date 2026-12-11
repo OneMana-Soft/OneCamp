@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -625,14 +626,14 @@ func TestFirstTimeTellsWithoutRedis(t *testing.T) {
 	}
 }
 
-// Told lets through those a sink hasn't told yet; nil, everyone.
+// Notices lets through those a sink hasn't told yet; nil, everyone.
 func TestToldLetsThroughOnlyThoseNotToldYet(t *testing.T) {
 	recipients := []string{"u-sam", "u-jonas", "u-maya"}
-	if got := strings.Join(Told(nil).Only("push", recipients), ","); got != "u-sam,u-jonas,u-maya" {
+	if got := strings.Join((*Notices)(nil).Only("push", recipients), ","); got != "u-sam,u-jonas,u-maya" {
 		t.Errorf("nil: %s", got)
 	}
-	toldBefore := map[string]bool{"push|u-jonas": true}
-	tell := Told(func(how, r string) bool { return !toldBefore[how+"|"+r] })
+	toldBefore := map[string]bool{"notify:push|u-jonas": true}
+	tell := NoticesOf(context.Background(), Event{EventID: "e1"}, "notify", func(_ context.Context, _ Event, sink, r string) bool { return !toldBefore[sink+"|"+r] }, nil)
 	if got := strings.Join(tell.Only("push", recipients), ","); got != "u-sam,u-maya" {
 		t.Errorf("push: %s", got)
 	}
@@ -879,4 +880,129 @@ func addOne(ctx context.Context, ex models.Execer, e Entry) (int64, error) {
 		return 0, err
 	}
 	return ids[0], nil
+}
+
+// claims is a FirstTime and GiveBack over a map, as Redis keeps them.
+type claims struct {
+	mu   sync.Mutex
+	held map[string]bool
+}
+
+func (c *claims) first(_ context.Context, ev Event, sink, r string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := ev.EventID + "|" + sink + "|" + r
+	if c.held[k] {
+		return false
+	}
+	c.held[k] = true
+	return true
+}
+
+func (c *claims) giveBack(_ context.Context, ev Event, sink, r string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.held, ev.EventID+"|"+sink+"|"+r)
+}
+
+// noticeRuns runs a sink that tells recipients of ev each one's Activity
+// item, as the outbox does: again while it returns an error, up to
+// MaxAttempts. failOnce's sends fail the first time. It says how many times
+// each was sent the item, and the error of each run.
+func noticeRuns(t *testing.T, recipients []string, failOnce map[string]bool) (sent map[string]int, errs []error) {
+	t.Helper()
+	c := &claims{held: map[string]bool{}}
+	ev := Event{EventID: uuid.NewString()}
+	sent = map[string]int{}
+	failed := map[string]bool{}
+	for try := 0; try < MaxAttempts; try++ {
+		tell := NoticesOf(context.Background(), ev, "chat.notify", c.first, c.giveBack)
+		for _, r := range tell.Only("activity", recipients) {
+			if failOnce[r] && !failed[r] {
+				failed[r] = true
+				tell.Failed("activity", r, errors.New("the broker didn't answer"))
+				continue
+			}
+			sent[r]++
+		}
+		err := tell.Err()
+		errs = append(errs, err)
+		if err == nil {
+			break
+		}
+	}
+	return sent, errs
+}
+
+// A notice whose send failed is given back and the run fails, so the
+// outbox's retry sends it: once.
+func TestANoticeThatFailedIsSentOnRetry(t *testing.T) {
+	sent, errs := noticeRuns(t, []string{"u-sam", "u-jonas"}, map[string]bool{"u-jonas": true})
+	if errs[0] == nil {
+		t.Errorf("the run whose send to u-jonas failed returned no error, so the outbox won't retry it")
+	}
+	if sent["u-jonas"] != 1 {
+		t.Errorf("u-jonas was sent the notice %d times, want once: a failed send's notice is sent on the retry", sent["u-jonas"])
+	}
+}
+
+// A retry, made by one failed send, sends only that one again: those told
+// the first time aren't told twice.
+func TestARetryTellsNobodyTwice(t *testing.T) {
+	sent, errs := noticeRuns(t, []string{"u-sam", "u-jonas", "u-maya"}, map[string]bool{"u-maya": true})
+	if !reflect.DeepEqual(sent, map[string]int{"u-sam": 1, "u-jonas": 1, "u-maya": 1}) {
+		t.Errorf("sent %v over %d runs: everyone once, the failed one on the retry and nobody twice", sent, len(errs))
+	}
+}
+
+// A send that ran out of the sink's time still gives its claim back: the
+// give-back doesn't run on the sink's context, which may be done by then (its
+// lease over), or the claim would stay for OnceTTL and no retry would send it.
+func TestAGiveBackOutlivesTheSinksContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var gaveBack []string
+	var ctxErr error
+	var left time.Duration
+	tell := NoticesOf(ctx, Event{EventID: "e1"}, "chat.notify",
+		func(context.Context, Event, string, string) bool { return true },
+		func(gctx context.Context, _ Event, sink, r string) {
+			gaveBack = append(gaveBack, sink+"|"+r)
+			ctxErr = gctx.Err()
+			if d, ok := gctx.Deadline(); ok {
+				left = time.Until(d)
+			}
+		})
+	tell.Only("activity", []string{"u-jonas"})
+	cancel()
+	tell.Failed("activity", "u-jonas", errors.New("the broker didn't answer"))
+	if !reflect.DeepEqual(gaveBack, []string{"chat.notify:activity|u-jonas"}) {
+		t.Fatalf("gave back %v, want u-jonas's activity claim", gaveBack)
+	}
+	if ctxErr != nil {
+		t.Errorf("the give-back ran on a context already done (%v): its DEL fails and the notice is lost", ctxErr)
+	}
+	if left <= 0 || left > 2*time.Second {
+		t.Errorf("the give-back's context has %s left, want a bound of its own of at most 2s", left)
+	}
+}
+
+// A Notices made without a give-back (a test's) only keeps the failure.
+func TestNoticesWithoutAGiveBackKeepTheFailure(t *testing.T) {
+	tell := NoticesOf(context.Background(), Event{EventID: "e1"}, "notify", func(context.Context, Event, string, string) bool { return true }, nil)
+	tell.Failed("activity", "u-jonas", errors.New("the broker didn't answer"))
+	if tell.Err() == nil {
+		t.Errorf("a failed send without a give-back left Err nil")
+	}
+}
+
+// A write's own fan-out (no telling) tells whom its write newly told; a
+// sink's telling tells whom the event's plan tells (CR-708 N5).
+func TestWhomTellsTheNewlyForAWriteAndThePlannedForASink(t *testing.T) {
+	n := NoticesOf(context.Background(), Event{EventID: "e1"}, "notify", nil, nil)
+	if got := Whom(nil, "newly", "planned"); got != "newly" {
+		t.Errorf("Whom(nil, newly, planned) = %q, want newly", got)
+	}
+	if got := Whom(n, "newly", "planned"); got != "planned" {
+		t.Errorf("Whom(n, newly, planned) = %q, want planned", got)
+	}
 }

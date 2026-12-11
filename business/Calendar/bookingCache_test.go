@@ -395,3 +395,61 @@ func TestAHostsChangeClearsTheTeamPagesAnswer(t *testing.T) {
 		t.Fatal("a read under way when Ana's 15:00 landed was kept")
 	}
 }
+
+// gcal-7 H4b: a round-robin page's answer is kept with every pool member's
+// busy time (H4a's host cache clear): once the last one free at a slot books
+// something then, the next look reads afresh and the slot is gone.
+func TestARoundRobinAnswerLosesASlotOnceThePoolIsBusy(t *testing.T) {
+	owner := uuid.New()
+	ana, dan, _, busyOf := rrHosts()
+	busy := busyOf(owner)
+	reads := withPage(t, owner, nil)
+	loadLive = func(context.Context, string) (*livePage, error) { return roundRobinPage(t, owner, ana, dan), nil }
+	var mu sync.Mutex
+	busyFor = func(_ context.Context, who string, _, _ time.Time) (Busy, error) {
+		reads.Add(1)
+		mu.Lock()
+		defer mu.Unlock()
+		return Busy{Intervals: append([]Interval(nil), busy[who]...)}, nil
+	}
+	now := time.Date(2026, 11, 18, 6, 0, 0, 0, time.UTC)
+	offered := func(h int) bool {
+		t.Helper()
+		p, err := GetPublicPage(context.Background(), "team-call", teamDay, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range p.Slots {
+			if s.Start.Equal(teamAt(h)) {
+				return true
+			}
+		}
+		return false
+	}
+	// 11:00: the owner is busy, Ana and Dan free.
+	for look := 0; look < 2; look++ {
+		if !offered(11) {
+			t.Fatal("11:00 not offered; Ana and Dan are free")
+		}
+	}
+	n := reads.Load()
+	if n != 3 {
+		t.Fatalf("two looks read %d calendars; want the pool's three once", n)
+	}
+	// Ana takes 11:00: Dan is still free, so it stays.
+	mu.Lock()
+	busy[ana.UserId.String()] = append(busy[ana.UserId.String()], Interval{Start: teamAt(11), End: teamAt(11).Add(30 * time.Minute)})
+	mu.Unlock()
+	pageCache.forgetBusy(ana.UserId.String())
+	if !offered(11) {
+		t.Fatal("11:00 gone with Dan free")
+	}
+	// Dan takes it too: nobody is free then, and it's gone at once.
+	mu.Lock()
+	busy[dan.UserId.String()] = append(busy[dan.UserId.String()], Interval{Start: teamAt(11), End: teamAt(11).Add(30 * time.Minute)})
+	mu.Unlock()
+	pageCache.forgetBusy(dan.UserId.String())
+	if offered(11) {
+		t.Fatal("11:00 still offered after every pool member became busy then")
+	}
+}

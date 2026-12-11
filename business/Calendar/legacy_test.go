@@ -10,6 +10,7 @@ import (
 
 	adapter "github.com/akashc777/OneCamp/adapter/Calendar"
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
+	models "github.com/akashc777/OneCamp/models/postgres/CalendarV2"
 	model "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/google/uuid"
 )
@@ -380,5 +381,58 @@ func TestTheStoreDecidesWhoMaySeeAnEvent(t *testing.T) {
 	}
 	if d := decide(jonas); d[e.ID].Level != accessBusiness.LevelNone {
 		t.Errorf("Jonas: %+v", d)
+	}
+}
+
+// An event's change or delete tells its guests; the same write inside a
+// guest's move or cancel by their booking's link tells its guests by email
+// alone (CR-518 F1), as the booking's own notice tells its members
+// (RescheduleBooking, CancelBooking), once.
+func TestAWriteTellsItsGuestsButABookingsOwnWriteTellsThemOnce(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	marked := context.WithValue(ctx, bookingTellsKey{}, true)
+	sam, maya := h.member("Sam"), h.member("Maya")
+	own := uuid.New()
+	withClient := func(e *models.Event) *models.Event {
+		h.store.mu.Lock()
+		defer h.store.mu.Unlock()
+		h.store.guests[e.ID] = append(h.store.guests[e.ID], models.Attendee{EventID: e.ID, Email: "client@example.com"})
+		return e
+	}
+	moved := withClient(h.meeting(sam, own, nil, maya))
+	later := "Weekly sync, later"
+	if _, err := h.s.Update(ctx, sam, moved.ID.String(), EventPatch{Sequence: &moved.Sequence, Title: &later}); err != nil {
+		t.Fatal(err)
+	}
+	if told := h.tells.of(toldChanged); len(told) != 1 || told[0].event.ID != moved.ID || told[0].outsidersOnly {
+		t.Fatalf("an ordinary change told %+v; want every guest told once", told)
+	}
+	again, seq := "Weekly sync, again", moved.Sequence+1
+	if _, err := h.s.Update(marked, sam, moved.ID.String(), EventPatch{Sequence: &seq, Title: &again}); err != nil {
+		t.Fatal(err)
+	}
+	if told := h.tells.of(toldChanged); len(told) != 2 || !told[1].outsidersOnly || len(told[1].guestsAfter) != 2 {
+		t.Fatalf("a booking move's change told %+v; want its email guest alone told, once", told)
+	}
+	plain := h.meeting(sam, own, nil, maya)
+	if err := h.s.legacyDelete(ctx, plain.ID, sam); err != nil {
+		t.Fatal(err)
+	}
+	told := h.tells.of(toldCancelled)
+	if len(told) != 1 || told[0].event.ID != plain.ID || len(membersOf(told[0].guestsBefore)) != 1 {
+		t.Fatalf("an ordinary delete told %+v; want its one guest told once", told)
+	}
+	booked := withClient(h.meeting(sam, own, nil, maya))
+	if err := h.s.legacyDelete(marked, booked.ID, sam); err != nil {
+		t.Fatal(err)
+	}
+	if told := h.tells.of(toldCancelled); len(told) != 2 || told[1].event.ID != booked.ID || !told[1].outsidersOnly {
+		t.Fatalf("a booking cancel's delete told %+v; want its email guest alone told, once", told)
+	}
+	h.store.mu.Lock()
+	defer h.store.mu.Unlock()
+	if h.store.events[booked.ID].DeletedAt == nil {
+		t.Fatal("the booking's event is still on the calendar")
 	}
 }

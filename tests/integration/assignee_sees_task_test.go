@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/uuid"
 
+	aiController "github.com/akashc777/OneCamp/controllers/AI"
 	taskController "github.com/akashc777/OneCamp/controllers/Task"
 	v1Controller "github.com/akashc777/OneCamp/controllers/V1"
 	userDomain "github.com/akashc777/OneCamp/domain/User"
@@ -159,6 +160,51 @@ func TestATaskGoesOnlyToSomeoneWhoMaySeeIt(t *testing.T) {
 		var tasks int
 		if err := env.PG.QueryRow(`SELECT COUNT(*) FROM tasks WHERE project_id = $1`, launch).Scan(&tasks); err != nil || tasks != 2 {
 			t.Errorf("tasks in the project after the refusals: %d %v, want the 2 it had", tasks, err)
+		}
+	})
+
+	t.Run("approving drafted tasks gives none to someone who can't see the project", func(t *testing.T) {
+		// The AI's approve-in-one-list (POST /ai/extract-tasks/create: a board's, a channel's, a call's drafts) makes
+		// each task through CreateTask, so a draft owned by Ben, outside the project, is refused and counted, never
+		// made his; the draft beside it is made as usual.
+		raw, _ := json.Marshal(map[string]any{"project_uuid": launch.String(), "tasks": []map[string]any{
+			{"title": "Book the venue", "assignee_uuid": people["ben"].String(), "assignee_name": "Ben Ade"},
+			{"title": "Print the badges", "assignee_uuid": people["maya"].String()},
+		}})
+		rec := httptest.NewRecorder()
+		aiController.CreateTasksFromExtraction(rec, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(raw)).WithContext(olu))
+		var got struct {
+			Data map[string]int `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil || got.Data["created"] != 1 || got.Data["failed"] != 1 {
+			t.Fatalf("approve: %d %s, want 200 with one made and one refused", rec.Code, rec.Body.String())
+		}
+		made := func(name string) (assignees []string) {
+			t.Helper()
+			var out struct {
+				T []struct {
+					A *struct {
+						ID string `json:"user_uuid"`
+					} `json:"task_assignee"`
+				} `json:"t"`
+			}
+			if err := json.Unmarshal(dg.Query(t, `{ t(func: regexp(task_name, /^`+name+`$/)) { task_assignee { user_uuid } } }`), &out); err != nil {
+				t.Fatalf("read the tasks named %s: %v", name, err)
+			}
+			for _, x := range out.T {
+				id := ""
+				if x.A != nil {
+					id = x.A.ID
+				}
+				assignees = append(assignees, id)
+			}
+			return assignees
+		}
+		if got := made("Book the venue"); len(got) != 0 {
+			t.Errorf("Ben's draft was made anyway, assigned to %q", got)
+		}
+		if got := made("Print the badges"); len(got) != 1 || got[0] != people["maya"].String() {
+			t.Errorf("Maya's draft made as %q, want one task of hers", got)
 		}
 	})
 

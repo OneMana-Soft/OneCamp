@@ -338,7 +338,7 @@ func (s *service) FeedICS(ctx context.Context, token string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	each, err := s.icsOf(ctx, f.PersonID, rows)
+	each, err := s.icsOf(ctx, icsForReader(f.PersonID), rows)
 	if err != nil {
 		return nil, err
 	}

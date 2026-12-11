@@ -2,7 +2,9 @@ package Calendar
 
 // A booked event keeps its booking in step (CAL-BUG-4).
 //
-// A booking is an ordinary event on its owner's calendar. When the owner
+// A booking is an ordinary event on its organiser's calendar: its page's
+// owner's, or a round-robin booking's host's, who is then told and asked as
+// an owner is. When the owner
 // deleted it (the panel says "It's removed from everyone's calendar") or moved
 // it, the guest heard nothing, the booking stayed active at the old time (the
 // guest's link still showed it, with "Cancel booking"), and the page kept
@@ -224,21 +226,23 @@ func bookingsOf(ctx context.Context, reader *model.UserInfo, events []*models.Ev
 	return bookingsFor(ctx, reader, mine)
 }
 
-// upcomingBookings is an owner's bookings still to come; a seam for tests.
+// upcomingBookings is the bookings still to come that someone organises (a
+// round-robin booking's host, any other's page owner); a seam for tests.
 var upcomingBookings = bookingModel.UpcomingBookedEvents
 
 // bookingsFor is the reader's upcoming booked events, by event id: one query,
-// and none when they have no events of their own in the answer (mine).
+// and none when they have no events of their own in the answer (mine). A
+// round-robin host's are theirs: the event is on their calendar alone.
 func bookingsFor(ctx context.Context, reader *model.UserInfo, mine int) map[string]*dgraphStruct.EventBooking {
 	out := map[string]*dgraphStruct.EventBooking{}
 	if reader == nil || mine == 0 {
 		return out
 	}
-	owner, err := uuid.Parse(reader.UserDgraphInfo.Uuid)
+	organiser, err := uuid.Parse(reader.UserDgraphInfo.Uuid)
 	if err != nil {
 		return out
 	}
-	booked, err := upcomingBookings(owner, time.Now())
+	booked, err := upcomingBookings(organiser, time.Now())
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/Calendar/markBookedEvents err: %+v", err)
 		return out

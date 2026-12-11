@@ -108,22 +108,20 @@ func TestActivityScope(t *testing.T) {
 	}
 }
 
-// The markers are read only for a page with an item in a conversation: a
-// page of reactions and notices costs no read.
-func TestInConversation(t *testing.T) {
-	quiet := []dgraphModels.UnifiedActivityItem{
-		{ActivityType: "REACTION", Priority: PriorityLow},
-		{ActivityType: "NOTICE", Priority: PriorityNormal},
-		{ActivityType: "MENTION", Priority: PriorityNormal, Mention: &dgraphStruct.DgraphMentions{Task: &dgraphStruct.DgraphTask{Uuid: "t-1"}}},
+// M9: a missed call is in its conversation, so reading the channel or the DM
+// after it clears it (M6's one rule, no second one); any other notice about
+// a channel or a conversation isn't read there.
+func TestAMissedCallsScopeIsItsConversation(t *testing.T) {
+	notice := func(kind, resourceKind, id string) *dgraphModels.UnifiedActivityItem {
+		return &dgraphModels.UnifiedActivityItem{ActivityType: "NOTICE", Notice: &dgraphModels.NoticeItem{Kind: kind, ResourceKind: resourceKind, ResourceUUID: id}}
 	}
-	if inConversation(quiet) {
-		t.Error("reactions, notices and a task's mention have no conversation to read")
+	if k, id := activityScope(notice("call.missed", "channel", "ch-9")); k != "channel" || id != "ch-9" {
+		t.Errorf("a channel's missed call: %s/%s, want channel/ch-9", k, id)
 	}
-	if inConversation(nil) {
-		t.Error("an empty page has no conversation")
+	if k, id := activityScope(notice("call.missed", "conversation", "grp-7")); k != "chat" || id != "grp-7" {
+		t.Errorf("a DM's missed call: %s/%s, want chat/grp-7", k, id)
 	}
-	withReply := append(quiet, dgraphModels.UnifiedActivityItem{ActivityType: "COMMENT", Comment: &dgraphStruct.DgraphComment{ChatGroupingId: "grp-1"}})
-	if !inConversation(withReply) {
-		t.Error("a reply in a conversation has its marker to read")
+	if k, id := activityScope(notice("agent.asked", "channel", "ch-9")); id != "" {
+		t.Errorf("another notice in a channel: %s/%s, want none", k, id)
 	}
 }

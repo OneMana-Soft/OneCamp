@@ -80,6 +80,35 @@ func clashes(in []calendarBusiness.Interval, i *int, s, e time.Time) bool {
 	return *i < len(in) && in[*i].Start.Before(e)
 }
 
+// unavailableOf is when p can't meet between from and to: busy, or outside
+// their own hours. Pure.
+func unavailableOf(p Person, from, to time.Time) unavailable {
+	return unavailable{busy: calendarBusiness.MergeBusy(p.Busy), outside: outsideHours(p.Hours, from, to)}
+}
+
+// at is whether [s, e) is busy, or outside their hours, for whoever u is,
+// moving *bi and *oi as clashes does. It is the one test of a time for a
+// person: Rank puts every time it walks to it, and At the time a meeting is at.
+func (u unavailable) at(bi, oi *int, s, e time.Time) (busy, outside bool) {
+	return clashes(u.busy, bi, s, e), clashes(u.outside, oi, s, e)
+}
+
+// At is who of people can meet over [s, e) and who can't, busy or outside
+// their own hours: Rank's test, for one time, without Rank's asker-first
+// rule (whoever can't is in Away, the asker too). Pure.
+func At(people []Person, s, e time.Time) Suggestion {
+	out := Suggestion{Start: s.UTC(), End: e.UTC()}
+	for _, p := range people {
+		var bi, oi int
+		if busy, outside := unavailableOf(p, s, e).at(&bi, &oi, s, e); busy || outside {
+			out.Away = append(out.Away, p.ID)
+			continue
+		}
+		out.Free = append(out.Free, p.ID)
+	}
+	return out
+}
+
 // Rank is the suggestions for people (the asker first, who is always free
 // and in hours in what is offered), everyone free first, earliest first;
 // then, to fill Limit, the times most can meet, the fewest away first. Pure.
@@ -101,7 +130,7 @@ func Rank(people []Person, ask Ask) []Suggestion {
 	}
 	un := make([]unavailable, len(people))
 	for k, p := range people {
-		un[k] = unavailable{busy: calendarBusiness.MergeBusy(p.Busy), outside: outsideHours(p.Hours, ask.From, ask.To)}
+		un[k] = unavailableOf(p, ask.From, ask.To)
 	}
 	rooms, ri := calendarBusiness.MergeBusy(ask.RoomsBusy), 0
 	start := ask.From
@@ -134,8 +163,7 @@ func Rank(people []Person, ask Ask) []Suggestion {
 		c := candidate{s: Suggestion{Start: s.UTC(), End: e.UTC()}, dayKey: s.In(zone).Format("2006-01-02")}
 		var busyNames, outsideNames []string
 		for k := range people {
-			busy := clashes(un[k].busy, &bi[k], s, e)
-			outside := clashes(un[k].outside, &oi[k], s, e)
+			busy, outside := un[k].at(&bi[k], &oi[k], s, e)
 			switch {
 			case !busy && !outside:
 				c.s.Free = append(c.s.Free, people[k].ID)

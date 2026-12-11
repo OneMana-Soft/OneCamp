@@ -126,7 +126,13 @@ func (m *sizeCappedModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func TestAnAskTooLargeForTheModelIsFittedAndNoAnswerCarriesTheProvidersText(t *testing.T) {
+// askOnFakeModel brings up what an ask needs (Postgres, Redis, the graph and
+// search) with the AI on and model standing in for the provider at OLLAMA_HOST,
+// and an asker, Maya, in Postgres and in the graph. teammates are more people
+// in both stores, by these names (seedCalendarPerson), so an action that names
+// them finds them. call runs a handler as Maya.
+func askOnFakeModel(t *testing.T, model http.Handler, teammates ...string) (userModels.UserInfo, func(t *testing.T, handler http.HandlerFunc, body any) (int, string)) {
+	t.Helper()
 	ctx := context.Background()
 	env := integration.SetupEnv(t)
 	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
@@ -139,9 +145,8 @@ func TestAnAskTooLargeForTheModelIsFittedAndNoAnswerCarriesTheProvidersText(t *t
 	if err := opensearchInit.ConnectOpenSearch(&opensearchInit.OpenSearchConfig{Host: search.URL}); err != nil {
 		t.Fatalf("create the indices: %v", err)
 	}
-	model := &sizeCappedModel{limit: 1 << 30}
 	srv := httptest.NewServer(model)
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	t.Setenv("OLLAMA_HOST", srv.URL)
 	// The demo's window: 32,768 tokens, far above what one request may hold at the provider.
 	if _, err := env.PG.Exec(`UPDATE ai_settings SET embedding_dimension = $1, rate_limit_per_min = 1000, context_window_tokens = 32768`, askFitDim); err != nil {
@@ -169,6 +174,27 @@ func TestAnAskTooLargeForTheModelIsFittedAndNoAnswerCarriesTheProvidersText(t *t
 		UserPostgresInfo: userModels.User{Id: id},
 		UserDgraphInfo:   dgraphStruct.DgraphUser{Uid: uids["maya"], Uuid: id.String(), UserName: "maya"},
 	}
+	for _, name := range teammates {
+		seedCalendarPerson(t, env.PG, dg, name)
+	}
+
+	call := func(t *testing.T, handler http.HandlerFunc, body any) (int, string) {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(raw))
+		req = req.WithContext(context.WithValue(req.Context(), helpers.UserInfoContextKey, asker))
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	return asker, call
+}
+
+func TestAnAskTooLargeForTheModelIsFittedAndNoAnswerCarriesTheProvidersText(t *testing.T) {
+	ctx := context.Background()
+	model := &sizeCappedModel{limit: 1 << 30}
+	asker, call := askOnFakeModel(t, model)
+	id := asker.UserPostgresInfo.Id
 
 	// A conversation long enough that, with the instructions, the first request is larger than the provider takes.
 	session, err := ai.CreateSession(ctx, id.String())
@@ -181,15 +207,6 @@ func TestAnAskTooLargeForTheModelIsFittedAndNoAnswerCarriesTheProvidersText(t *t
 		}
 	}
 
-	call := func(t *testing.T, handler http.HandlerFunc, body any) (int, string) {
-		t.Helper()
-		raw, _ := json.Marshal(body)
-		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(raw))
-		req = req.WithContext(context.WithValue(req.Context(), helpers.UserInfoContextKey, asker))
-		rec := httptest.NewRecorder()
-		handler(rec, req)
-		return rec.Code, rec.Body.String()
-	}
 	const question = "What does the Launch retro board say about rollback steps?"
 	ask := map[string]any{"question": question, "session_id": session}
 	ownWords := func(t *testing.T, what, body string) {

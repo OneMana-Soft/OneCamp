@@ -230,6 +230,16 @@ func InTxn(ctx context.Context, fn func(tx *Txn) error) error {
 	})
 }
 
+// InSnapshot runs fn in one read-only transaction, discarded after: every
+// ReadIn fn makes sees the graph as the first one did (dgraphInit.InSnapshot),
+// so a list read a page at a time neither skips nor repeats a row when a write
+// lands between two pages. fn must not Mutate.
+func InSnapshot(ctx context.Context, fn func(tx *Txn) error) error {
+	return dgraphInit.InSnapshot(ctx, func(txn *dgo.Txn) error {
+		return fn(&Txn{ctx: ctx, txn: txn})
+	})
+}
+
 // ReadIn is Read in tx: it sees tx's snapshot and the writes tx has made.
 func ReadIn[T any](tx *Txn, q string, vars map[string]string) (T, error) {
 	return readTxn[T](tx.ctx, tx.txn, q, vars)

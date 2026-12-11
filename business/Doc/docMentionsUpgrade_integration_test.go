@@ -3,9 +3,9 @@
 package businness
 
 // The first save after an upgrade, against a real Postgres with every
-// migration. resource_mentions (migration 210) starts empty, so a doc made
-// before it that already mentions three people must tell none of them on its
-// first save; a fourth person, added after, is told alone. A doc made since is
+// migration and a real Dgraph. A doc made before docs' mentions were kept has
+// no Mention node, so a doc that already mentions three people must tell none
+// of them on its first save; a fourth person, added after, is told alone. A doc made since is
 // told from its first save, and a save holding nobody's edit (the
 // collaboration service converting a doc as it loads it) tells nobody, while
 // what it found is kept.
@@ -32,6 +32,7 @@ func TestAnUpgradesFirstSaveTellsNobodyADocAlreadyMentioned(t *testing.T) {
 	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
 		t.Fatal(err)
 	}
+	dg := integration.SetupDgraph(t)
 	ev := withEmitted(t)
 	oldR, oldW := readDocLinks, writeDocLinks
 	t.Cleanup(func() { readDocLinks, writeDocLinks = oldR, oldW })
@@ -48,6 +49,12 @@ func TestAnUpgradesFirstSaveTellsNobodyADocAlreadyMentioned(t *testing.T) {
 		people = append(people, uuid.NewString())
 	}
 	editor := uuid.NewString()
+	// The people are in the graph: a doc's Mention node names them by uid.
+	var nodes []map[string]any
+	for _, id := range append(slices.Clone(people), editor) {
+		nodes = append(nodes, map[string]any{"uid": "_:" + id, "dgraph.type": "User", "user_uuid": id})
+	}
+	dg.Mutate(t, nodes)
 	save := func(doc, body string, by ...string) {
 		mentionsSaved(ctx, Change{DocUUID: doc, Body: body, Contributors: by, SavedAt: time.Now()})
 	}

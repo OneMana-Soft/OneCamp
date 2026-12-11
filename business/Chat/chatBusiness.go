@@ -11,6 +11,7 @@ import (
 	activityBusiness "github.com/akashc777/OneCamp/business/Activity"
 	commentBusiness "github.com/akashc777/OneCamp/business/Comment"
 	lastseenBusiness "github.com/akashc777/OneCamp/business/LastSeenChat"
+	linkPreviewBusiness "github.com/akashc777/OneCamp/business/LinkPreview"
 	LiveKitBusiness "github.com/akashc777/OneCamp/business/LiveKit"
 	mqttBusiness "github.com/akashc777/OneCamp/business/Mqtt"
 	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
@@ -24,6 +25,7 @@ import (
 	domain "github.com/akashc777/OneCamp/domain/Chat"
 	conversationDomain "github.com/akashc777/OneCamp/domain/Conversation"
 	globalSearchDomain "github.com/akashc777/OneCamp/domain/GlobalSearch"
+	messageDomain "github.com/akashc777/OneCamp/domain/Message"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/firebaseInit"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
@@ -626,6 +628,9 @@ var (
 	notifyChat        = notifyNewChat
 	createChatEntry   = domain.CreateChatWithAttachmentsInOpenSearch
 	dispatchChatEvent = webhookBusiness.DispatchEvent
+	// dispatchChatDurable is the events sink's way out: the outbox event's own
+	// id on every run, and an error when it isn't queued.
+	dispatchChatDurable = webhookBusiness.DispatchDurable
 )
 
 // fanOutCreatedChat is today's side effects of a new DM or group message,
@@ -692,10 +697,12 @@ func chatMentionNodeIDs(mentions []*dgraphStruct.DgraphUser) []string {
 // once): who hears of it is the router's (its people by their setting, the
 // mentioned, the replied-to author), and of those newly told, the live
 // Activity item goes to those it mentions or replies to, and the email to
-// each Plan emails. tell, when set, lets through only those not told yet (the
-// outbox's sink); nil tells everyone, as today's writers do.
-func notifyNewChat(ctx context.Context, title string, body string, userId string, grpId string, mentions []*dgraphStruct.DgraphUser, chatUUID string, username string, profileKey *string, replyToAuthorUUID string, tell outboxBusiness.Told) {
-	told := tellChat(ctx, notifyBusiness.Event{
+// each Plan emails. tell, when set (the outbox's sink), takes them from those
+// the plan tells, lets through only those not told yet and is given back an
+// item that didn't go, so the sink fails and its retry sends that one; nil
+// tells everyone newly told, as today's writers do.
+func notifyNewChat(ctx context.Context, title string, body string, userId string, grpId string, mentions []*dgraphStruct.DgraphUser, chatUUID string, username string, profileKey *string, replyToAuthorUUID string, tell *outboxBusiness.Notices) {
+	newly, planned := tellChat(ctx, notifyBusiness.Event{
 		ID:        "chat:" + grpId + ":" + chatUUID,
 		Cause:     notifyBusiness.CauseMessage,
 		Actor:     userId,
@@ -713,32 +720,36 @@ func notifyNewChat(ctx context.Context, title string, body string, userId string
 			firebaseInit.FIREBASE_PUSH_DATA_ICON:      userBusiness.GetSignedProfileURL(ctx, profileKey),
 		},
 	})
+	// A sink's retry is newly told nobody, so it tells the plan, its claims
+	// letting through only those not told yet (outboxBusiness.Whom).
+	told := outboxBusiness.Whom(tell, newly, planned)
 	if len(told) == 0 {
 		return
 	}
 
-	// The live Activity item, to those it mentions or replies to.
-	for _, recipientID := range tell.Only("activity", notifyBusiness.Of(told, heardNamed...)) {
-		activityItem := &dgraphModels.UnifiedActivityItem{
-			ActivityType: mqttStruct.MESSAGE_ACTIVITY_MENTION,
-			Time:         time.Now().UTC().Format(time.RFC3339Nano),
-			Mention: &dgraphStruct.DgraphMentions{
-				ChatUuid: chatUUID,
-				Chat: &dgraphStruct.DgraphChat{
-					Uuid: chatUUID,
-					Body: body,
-					From: &dgraphStruct.DgraphUser{
-						Uuid:     userId,
-						UserName: username,
-					},
-					DM: &dgraphStruct.DgraphDm{
-						GroupingId: grpId,
-					},
+	// The live Activity item, to those it mentions or replies to: one that
+	// didn't go is given back to tell.
+	activityItem := &dgraphModels.UnifiedActivityItem{
+		ActivityType: mqttStruct.MESSAGE_ACTIVITY_MENTION,
+		Time:         time.Now().UTC().Format(time.RFC3339Nano),
+		Mention: &dgraphStruct.DgraphMentions{
+			ChatUuid: chatUUID,
+			Chat: &dgraphStruct.DgraphChat{
+				Uuid: chatUUID,
+				Body: body,
+				From: &dgraphStruct.DgraphUser{
+					Uuid:     userId,
+					UserName: username,
 				},
-				CreatedAt: helpers.TimePointer(time.Now()),
+				DM: &dgraphStruct.DgraphDm{
+					GroupingId: grpId,
+				},
 			},
-		}
-		publishActivityTo(recipientID, activityItem)
+			CreatedAt: helpers.TimePointer(time.Now()),
+		},
+	}
+	for r, err := range sendActivityTo(ctx, tell.Only("activity", notifyBusiness.Of(told, heardNamed...)), activityItem) {
+		tell.Failed("activity", r, err)
 	}
 
 	// Email stays the site's (no-op when RESEND_API_KEY is unset): to those
@@ -758,6 +769,8 @@ func notifyNewChat(ctx context.Context, title string, body string, userId string
 var heardNamed = []notifyBusiness.Cause{notifyBusiness.CauseMention, notifyBusiness.CauseReplyToYou}
 
 func UpdateChat(ctx context.Context, chatInfo *adapter.ChatInfo, chatUUID uuid.UUID, grpId string, chatCreatedBy string, mentions []*dgraphStruct.DgraphUser) (err error) {
+	// The cards taken off the message stay off.
+	chatInfo.TextHtml = linkPreviewBusiness.KeepOff(ctx, messageDomain.ChatText, chatUUID, chatInfo.TextHtml)
 
 	// Who the message named before this save: only whom it adds is told.
 	saved, tellMentions := notificationBusiness.SaveOfMentions(ctx, "chat", chatUUID.String(), mentions)
@@ -998,6 +1011,9 @@ func GetUserListWithLatestChatWithUserIdAndSearchText(ctx context.Context, userU
 
 		return
 	}
+	if dgraphUser != nil {
+		FillDevicesConnected(ctx, dgraphUser.DMs)
+	}
 	return
 }
 
@@ -1022,6 +1038,7 @@ func GetUserChatListWithLatestChat(ctx context.Context, userUUID uuid.UUID) (dgr
 	}
 
 	dgraphUser.DMs = conversationDomain.WithoutHidden(ctx, userUUID.String(), withUnread(dgraphUser.DMs, chatMessageCount))
+	FillDevicesConnected(ctx, dgraphUser.DMs)
 
 	return
 }
@@ -1044,23 +1061,6 @@ func GetDgraphDmBasicInfoFromDgraph(ctx context.Context, userId string, grouping
 
 }
 
-func GetChatCallStatus(ctx context.Context, grpId string) (exists bool, err error) {
-
-	// Human-participant check, not room existence: the transcriber agent
-	// and LiveKit's EmptyTimeout both keep the room object alive after the
-	// last human leaves, which would keep the group-chat call dot lit.
-	exists, err = LiveKitBusiness.IsCallActive(ctx, grpId)
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/GetChatCallStatus Failed to get chat call status err: %+v",
-			err)
-
-		return
-	}
-
-	return
-}
 func GetDMRecordingTranscript(ctx context.Context, groupingId string, userId string, egressId string, pageIndex int, pageSize int) (dgraphDm *dgraphStruct.DgraphDm, err error) {
 
 	dgraphDm, err = domain.GetDMRecordingTranscript(ctx, groupingId, userId, egressId, pageIndex, pageSize)
@@ -1326,8 +1326,9 @@ func EditChatCommentAsBot(ctx context.Context, botInfo *userModels.UserInfo, cha
 // How a new message in a DM or group is told (notifyNewChat): seams for its
 // test.
 var (
-	tellChat    = notifyBusiness.Tell
-	emailChatDM = notificationBusiness.DispatchChatDM
+	tellChat       = notifyBusiness.TellPlanned
+	emailChatDM    = notificationBusiness.DispatchChatDM
+	sendActivityTo = activityBusiness.SendActivityToUsers
 )
 
 // Who a reply in a DM or group thread is told to, the ways it is told, and
@@ -1472,6 +1473,11 @@ func UpdateChatComment(ctx context.Context, commentUUID uuid.UUID, commentInfo *
 		UpdatedAt: &currentTime,
 	}
 
+	// The cards taken off the reply stay off: the edit saves, tells and
+	// sends its text with them.
+	dgraphComment.Text = linkPreviewBusiness.KeepOff(ctx, messageDomain.CommentText, commentUUID, dgraphComment.Text)
+	commentInfo.HTMLText = dgraphComment.Text
+
 	// Who the reply named before this save: only whom it adds is told.
 	mentions, tellMentions := notificationBusiness.SaveOfMentions(ctx, "comment", commentUUID.String(), mentionsDgraphUsersList)
 
@@ -1494,6 +1500,8 @@ func UpdateChatComment(ctx context.Context, commentUUID uuid.UUID, commentInfo *
 		CommentUuid: commentUUID.String(),
 		UserUuid:    rawDgraphComment.CommentBy.Uuid,
 		HTMLText:    commentInfo.HTMLText,
+		// The edit's time, which the web app shows as the reply's edit mark.
+		UpdatedAt: &currentTime,
 	}
 
 	if helpers.IsBulkImport(ctx) {
@@ -1590,12 +1598,13 @@ func PublishStopChatCall(grpId string) {
 // sendChatCallNotification tells a conversation's people a call started,
 // through the one door (business/Notify Tell: those who hear everything there,
 // by push and desktop notice, each recorded once; each call rings anew, so
-// its notice is named by when it started), and emails those it told.
-func sendChatCallNotification(title string, body string, userId string, grpId string, username string, profileKey *string) {
+// its notice is named by the call: ring, business/ResourceEvent CallRingID),
+// and emails those it told.
+func sendChatCallNotification(ring string, title string, body string, userId string, grpId string, username string, profileKey *string) {
 	ctx := context.Background()
 	icon := userBusiness.GetSignedProfileURL(ctx, profileKey)
 	told := notifyBusiness.Tell(ctx, notifyBusiness.Event{
-		ID:    fmt.Sprintf("chat_call:%s:%d", grpId, time.Now().UnixMilli()),
+		ID:    ring,
 		Cause: notifyBusiness.CauseCall,
 		Actor: userId,
 		Place: notifyBusiness.Place{Kind: notifyBusiness.PlaceDM, ID: grpId},

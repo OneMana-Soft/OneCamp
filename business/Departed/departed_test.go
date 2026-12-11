@@ -46,11 +46,11 @@ func newWorld(t *testing.T) *world {
 		rooms:  map[uuid.UUID]int{dana: 1},
 		broken: map[string]bool{},
 	}
-	prev := []any{departedPeople, departedOne, activeMember, docsOwned, linkCounts, names, recoverOne, moveLinks, revokeLinks, adminUsers, tell, activeAdmin, docCounts, endSessions}
+	prev := []any{departedPeople, departedOne, onlyMembers, docsOwned, linkCounts, names, recoverOne, moveLinks, revokeLinks, adminUsers, tell, activeAdmin, docCounts, endSessions}
 	t.Cleanup(func() {
 		departedPeople = prev[0].(func(context.Context, int) ([]departedModel.Person, error))
 		departedOne = prev[1].(func(context.Context, uuid.UUID) (*departedModel.Person, error))
-		activeMember = prev[2].(func(context.Context, uuid.UUID) (bool, string, error))
+		onlyMembers = prev[2].(func(context.Context, []string) (bool, error))
 		docsOwned = prev[3].(func(context.Context, string, int) ([]string, int, error))
 		linkCounts = prev[4].(func(context.Context, []uuid.UUID) (map[uuid.UUID]int, error))
 		names = prev[5].(func(context.Context, []string) (map[string]string, error))
@@ -99,7 +99,9 @@ func newWorld(t *testing.T) *world {
 		}
 		return nil, nil
 	}
-	activeMember = func(_ context.Context, id uuid.UUID) (bool, string, error) { return id == maya, "maya@acme.test", nil }
+	onlyMembers = func(_ context.Context, ids []string) (bool, error) {
+		return len(ids) == 1 && ids[0] == maya.String(), nil
+	}
 	docsOwned = func(_ context.Context, owner string, first int) ([]string, int, error) {
 		all := w.docs[owner]
 		if first > len(all) {

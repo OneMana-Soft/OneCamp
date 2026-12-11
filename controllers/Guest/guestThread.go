@@ -162,7 +162,7 @@ func DocClientReview(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "That doc isn't here."})
 		return
 	}
-	review, err := guestBusiness.LatestDocReview(docUUID)
+	review, err := guestBusiness.LatestDocReview(r.Context(), docUUID)
 	if err != nil {
 		threadRefused(w, r, "DocClientReview", err)
 		return

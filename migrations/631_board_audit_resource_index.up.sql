@@ -1,0 +1,12 @@
+-- no-transaction
+-- Migration 631 (boards lane, claude-boards-08 + miro-33): a board's link
+-- history (its links' and invites' rows: made, changed, used, turned off) is
+-- read newest first for one board, the item named in each row's metadata
+-- (controllers/Guest recordItemLinkRow, recordGuestAccess), as migration 470
+-- reads a doc's events: one board's rows without walking the whole log.
+-- admin_audit_log is big: built CONCURRENTLY, one statement, outside a
+-- transaction (sqlx reads the first line). A build that fails leaves an
+-- INVALID index: drop it and run the migration again. A rerun WITHOUT the
+-- drop records 631 as applied over the INVALID index (IF NOT EXISTS skips
+-- it); the deploy's indisvalid check stops that.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_admin_audit_log_board_events ON admin_audit_log ((metadata ->> 'resource_id'), seq DESC) WHERE metadata ->> 'resource_type' = 'board';

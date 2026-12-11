@@ -106,7 +106,7 @@ func TestMakeTaskMakesTheItemsTaskAndPutsItOnTheEvent(t *testing.T) {
 	if err != nil || got == nil || !got.Made || !got.Linked {
 		t.Fatalf("MakeActionTask = %+v, %v", got, err)
 	}
-	if len(w.made) != 1 || w.made[0].Title != "Send the deck to legal" || w.made[0].AssigneeName != "Maya" || w.made[0].Due != "2026-11-14T17:00:00Z" {
+	if len(w.made) != 1 || w.made[0].Title != "Send the deck to legal" || w.made[0].AssigneeName != "Maya" || w.made[0].Due != "2026-11-14T12:00:00Z" {
 		t.Errorf("made %+v, want the item's words, owner and due date", w.made)
 	}
 	if w.noted[0].String() != got.TaskUUID {

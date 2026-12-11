@@ -13,9 +13,8 @@ package business
 // the exact post/task/doc/email/PR — never a fabricated reference.
 //
 // It reuses the AskAI residency + resiliency chokepoint (workspace model, rate
-// limiter, circuit breaker, token budget). The heavy lifting (retrieval) is the
-// cached UnifiedSearch call, so an answer never re-hits the external APIs when
-// the results list was just loaded.
+// limiter, circuit breaker, token budget). The heavy lifting (retrieval) is a
+// UnifiedSearch call, run under the reader's access as it is now.
 
 import (
 	"context"
@@ -104,7 +103,7 @@ func AnswerFromSearch(ctx context.Context, userInfo *userModels.UserInfo, query 
 	}
 	resp.Query = query
 
-	// Retrieval: reuse the cached, permission-scoped multi-source fan-out.
+	// Retrieval: the permission-scoped multi-source fan-out, as the reader may read now.
 	search, err := UnifiedSearch(ctx, userInfo, query)
 	if err != nil {
 		return nil, err

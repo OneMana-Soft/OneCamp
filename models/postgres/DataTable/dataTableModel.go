@@ -119,6 +119,19 @@ type DataTable struct {
 	CreatedAt    time.Time  `json:"created_at"`
 	UpdatedAt    time.Time  `json:"updated_at"`
 	DeletedAt    *time.Time `json:"deleted_at,omitempty"`
+	// BaseID is the base the table lives in (migration 644; the workspace's
+	// "Tables" base unless it was made in or moved to another).
+	BaseID uuid.UUID `json:"base_id,omitzero"`
+	// BaseClosed and BaseOwner are its base's audience, read with the table
+	// (tableDomain.BaseColumns) for the rule that a table opens only when its
+	// base does (business/TableAccess base.go). The zero values are an open
+	// base with no owner, as the "Tables" base is; never sent to a client.
+	BaseClosed bool      `json:"-"`
+	BaseOwner  uuid.UUID `json:"-"`
+	// CanManage is whether its reader manages it (moves, renames, deletes):
+	// set by the lists that offer those (the tables list, a base's home);
+	// false, and not sent, elsewhere.
+	CanManage bool `json:"can_manage,omitempty"`
 }
 
 // Field mirrors a row of data_table_fields.
@@ -175,6 +188,10 @@ type Row struct {
 	// member's grid (business/DataTable WithCommentCounts); never stored, and
 	// absent from what the API, AI tools and guests read.
 	Comments int `json:"comments,omitempty"`
+	// CellComments is how many of those are on each cell, by field id, for
+	// the grid's mark on a commented cell (gsheets-collab-02); the row's own
+	// threads are in Comments alone. Never stored, read with Comments.
+	CellComments map[string]int `json:"cell_comments,omitempty"`
 	// Page is the row's page, the doc it hosts (migration 307), once someone
 	// has written in it: for the member's grid and record (business/DataTable
 	// WithPages); absent from what the API, AI tools and guests read.
@@ -224,16 +241,20 @@ type scanner interface {
 
 // ───────────────────────── data_tables ─────────────────────────
 
-const tableColumns = `id, name, description, icon, visibility, created_by, created_at, updated_at, deleted_at, general_level`
+// tableColumns is a table and its base's audience (tableDomain.BaseColumns),
+// read FROM data_tables unaliased.
+const tableColumns = `id, name, description, icon, visibility, created_by, created_at, updated_at, deleted_at, general_level, ` + tableDomain.BaseColumns
 
 func scanTable(s scanner) (*DataTable, error) {
 	var t DataTable
 	var description, icon sql.NullString
 	var deletedAt sql.NullTime
+	var baseOwner uuid.NullUUID
 	if err := s.Scan(&t.Id, &t.Name, &description, &icon, &t.Visibility, &t.CreatedBy,
-		&t.CreatedAt, &t.UpdatedAt, &deletedAt, &t.GeneralLevel); err != nil {
+		&t.CreatedAt, &t.UpdatedAt, &deletedAt, &t.GeneralLevel, &t.BaseID, &t.BaseClosed, &baseOwner); err != nil {
 		return nil, err
 	}
+	t.BaseOwner = baseOwner.UUID
 	if description.Valid {
 		t.Description = &description.String
 	}
@@ -252,9 +273,7 @@ func CreateTable(ctx context.Context, t *DataTable) (uuid.UUID, error) {
 	if t.GeneralLevel == "" {
 		t.GeneralLevel = GeneralEdit
 	}
-	const q = `INSERT INTO data_tables (id, name, description, icon, visibility, created_by, general_level)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)`
-	_, err := pgexec.Exec(ctx, q, id, t.Name, t.Description, t.Icon, t.Visibility, t.CreatedBy, t.GeneralLevel)
+	_, err := pgexec.Exec(ctx, tableDomain.InsertTableSQL, id, t.Name, t.Description, t.Icon, t.Visibility, t.CreatedBy, t.GeneralLevel, t.BaseID)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "models/CreateTable err: %+v", err)
 		return uuid.Nil, err
@@ -281,7 +300,7 @@ func UpdateTable(ctx context.Context, id uuid.UUID, c TableChange) (*DataTable, 
 			icon = CASE WHEN $5 THEN $6 ELSE t.icon END,
 			visibility = COALESCE($7, t.visibility), updated_at = NOW()
 		FROM was WHERE t.id = was.id
-		RETURNING t.id, t.name, t.description, t.icon, t.visibility, t.created_by, t.created_at, t.updated_at, t.deleted_at, t.general_level, was.visibility`
+		RETURNING t.id, t.name, t.description, t.icon, t.visibility, t.created_by, t.created_at, t.updated_at, t.deleted_at, t.general_level, ` + tableDomain.BaseColumnsOfT + `, was.visibility`
 	var before string
 	out, found, err := pgexec.QueryOne(ctx, q, func(r pgexec.Row) (*DataTable, error) { return scanTable(thenScan{r, []any{&before}}) },
 		id, c.Name, c.SetDescription, c.Description, c.SetIcon, c.Icon, c.Visibility)
@@ -338,7 +357,7 @@ func ListTablesVisibleTo(ctx context.Context, userID uuid.UUID, isAdmin bool) ([
 		q = `SELECT ` + tableColumns + ` FROM data_tables WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1000`
 	} else {
 		q = `SELECT ` + tableColumns + ` FROM data_tables
-			WHERE deleted_at IS NULL AND (visibility='workspace' OR created_by=$1)
+			WHERE deleted_at IS NULL AND (visibility='workspace' OR created_by=$1) AND ` + tableDomain.BaseOpensToFirst + `
 			ORDER BY updated_at DESC LIMIT 1000`
 		args = append(args, userID)
 	}

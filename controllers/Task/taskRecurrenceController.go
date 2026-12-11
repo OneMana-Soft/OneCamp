@@ -53,8 +53,10 @@ type taskRecurrenceInput struct {
 	TZ string `json:"tz"`
 }
 
-// SetTaskRecurrence makes a task repeat, changes how, or stops it. The same
-// people who may change its status may do this.
+// SetTaskRecurrence makes a task repeat, changes how, or stops it. A repeat
+// is a change to the task (NeedEditTask: a commenter who is its assignee
+// doesn't set one) and to its dates (NeedSetDates, as UpdateTaskDueDate
+// asks), so a project's dates rule holds too.
 // POST /task/recurrence {task_uuid, rule, mode, tz}
 func SetTaskRecurrence(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -82,7 +84,7 @@ func SetTaskRecurrence(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "A task in no project doesn't repeat."})
 		return
 	}
-	if !projectaccess.AllowTask(w, r, task, workAccess.NeedEditTask) {
+	if !projectaccess.AllowTask(w, r, task, workAccess.NeedEditTask, workAccess.NeedSetDates) {
 		return
 	}
 	rec, err := business.SetTaskRecurrence(ctx, task, in.Rule, in.Mode, in.TZ, userInfo.UserPostgresInfo.Id)

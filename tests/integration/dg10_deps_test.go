@@ -44,6 +44,8 @@ type dg10World struct {
 	people map[string]uuid.UUID
 	uids   map[string]string
 	tasks  map[string]string // name → task uuid
+	// measure, when set, counts the store calls of each call's request only.
+	measure *integration.StoreCalls
 }
 
 func newDG10World(t *testing.T) *dg10World {
@@ -176,6 +178,11 @@ func (w *dg10World) call(who string, token bool, h http.HandlerFunc, method, tar
 	var raw []byte
 	if body != nil {
 		raw, _ = json.Marshal(body)
+	}
+	if w.measure != nil {
+		integration.Settle(w.t)
+		w.measure.Reset()
+		c = w.measure.Context(c)
 	}
 	rec := httptest.NewRecorder()
 	customMiddleware.RequestIDMiddleware(h).ServeHTTP(rec, httptest.NewRequest(method, target, bytes.NewReader(raw)).WithContext(c))

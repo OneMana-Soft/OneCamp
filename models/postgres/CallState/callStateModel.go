@@ -716,19 +716,6 @@ func RecordingStarted(ctx context.Context, room, egressID string, by *uuid.UUID,
 	return n > 0, err
 }
 
-// RecordingEnded records how a recording ended. One that was never filed (its
-// start came before the call's) changes nothing.
-func RecordingEnded(ctx context.Context, egressID, status string, at time.Time) error {
-	conn, err := db()
-	if err != nil {
-		return err
-	}
-	ctx, cancel := timeout(ctx)
-	defer cancel()
-	_, err = conn.ExecContext(ctx, `UPDATE call_recordings SET ended_at = $3, status = $2 WHERE egress_id = $1`, egressID, status, at)
-	return err
-}
-
 // RecordingMoved moves a running recording on its call's record onto the
 // egress that records the call on in its place (business/LiveKit's
 // RecordAgainOnGrid): who started it and when stay. One the record doesn't

@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"testing"
 	"time"
 
@@ -32,6 +31,7 @@ import (
 	_ "github.com/akashc777/OneCamp/business/Doc"    // hands the feed the doc read rule
 	_ "github.com/akashc777/OneCamp/business/Follow" // hands the feed its notices
 	readStateBusiness "github.com/akashc777/OneCamp/business/ReadState"
+	resourceViewBusiness "github.com/akashc777/OneCamp/business/ResourceView"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	mqttStruct "github.com/akashc777/OneCamp/models/mqtt"
@@ -307,6 +307,36 @@ func TestInboxBadgeIsTheInboxsUnreadItems(t *testing.T) {
 			t.Errorf("a notice after the Inbox was opened makes the badge %d; want 1", got)
 		}
 	})
+
+	// V-1401: opening a doc that reads a notice moves the badge, so the
+	// reader's own other tabs and devices are told (read.moved inbox) and
+	// read it again; nobody else is; an open that reads nothing tells nobody.
+	t.Run("opening a doc that reads a notice tells their own tabs, once, and nobody else", func(t *testing.T) {
+		doc := uuid.NewString()
+		// Stamped now: after the Inbox's last look above, so the badge counts
+		// it, and not after the open, which reads only what's arrived by then.
+		if _, err := env.PG.Exec(`INSERT INTO resource_notices (id, user_uuid, kind, resource_kind, resource_uuid, reason, dedup_key, created_at)
+			VALUES ($1, $2, 'doc.shared', 'doc', $3, 'subject', $4, $5)`, uuid.New(), reader, doc, uuid.NewString(), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		mineTopic, theirsTopic := helpers.GetMqttTopicForUserActivity(reader.String()), helpers.GetMqttTopicForUserActivity(maya.String())
+		mine0, theirs0 := len(broker.inboxMoves(mineTopic)), len(broker.inboxMoves(theirsTopic))
+		before := badge(t)
+		for i := 0; i < 2; i++ {
+			if err := resourceViewBusiness.Opened(ctx, resourceViewBusiness.ResourceDoc, doc, reader.String()); err != nil {
+				t.Fatalf("open %d: %v", i+1, err)
+			}
+		}
+		if busy := helpers.SettleBackground(10 * time.Second); len(busy) > 0 {
+			t.Fatalf("still at work: %v", busy)
+		}
+		if got := badge(t); got != before-1 {
+			t.Errorf("after opening the doc the badge says %d; want %d", got, before-1)
+		}
+		if mine, theirs := len(broker.inboxMoves(mineTopic))-mine0, len(broker.inboxMoves(theirsTopic))-theirs0; mine != 1 || theirs != 0 {
+			t.Errorf("two opens told %d read.moved inbox on the reader's topic and %d on maya's; want 1 (the second read nothing) and 0", mine, theirs)
+		}
+	})
 }
 
 // inboxMoves is each read.moved of kind inbox published on topic.
@@ -384,26 +414,23 @@ func TestInboxBadgeCostAt10kFeedItems(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// timed is the badge's median time over five reads, and its count.
-	timed := func(t *testing.T) (time.Duration, uint64) {
+	// timed is the badge's read held to its bound (a disaster's, not a
+	// budget's: see above) by measureWall, beside a reference read of the
+	// feed's mentions; it is the badge's count and its Dgraph round trips.
+	trips := countingClient(t, dg.Endpoint)
+	ref := dqlRef("the feed's mentions", inboxRefLeast, inboxRefQuiet,
+		`{ r(func: type(Mention), first: 2000) { uid mention_created_at mention_post { uid } } }`, nil)
+	timed := func(t *testing.T, name string) wallResult {
 		t.Helper()
-		var took []time.Duration
-		var n uint64
-		for range 5 {
-			start := time.Now()
-			got, err := activityBusiness.UnreadActivityCount(ctx, reader, uids["reader"])
-			if err != nil {
-				t.Fatalf("counting the badge: %v", err)
-			}
-			took, n = append(took, time.Since(start)), got
-		}
-		slices.Sort(took)
-		return took[2], n
+		return measureWall(ctx, t, "inbox", wallRead{Name: name, Budget: inboxBadgeBound, Run: func(ctx context.Context) (int, error) {
+			n, err := activityBusiness.UnreadActivityCount(ctx, reader, uids["reader"])
+			return int(n), err
+		}}, ref, trips, false)
 	}
 
-	quiet, n := timed(t)
-	if n != 0 {
-		t.Fatalf("with nothing new the badge says %d", n)
+	quiet := timed(t, "badge.nothing-new")
+	if quiet.Items != 0 || quiet.Trips != inboxQuietTrips {
+		t.Fatalf("with nothing new the badge says %d in %d Dgraph round trips; want 0 in %d (the stored count alone)", quiet.Items, quiet.Trips, inboxQuietTrips)
 	}
 	var more []map[string]any
 	for i := range fresh {
@@ -418,12 +445,28 @@ func TestInboxBadgeCostAt10kFeedItems(t *testing.T) {
 		  FROM generate_series(1, 20) g`, reader); err != nil {
 		t.Fatal(err)
 	}
-	busy, n := timed(t)
-	if n != 100 {
-		t.Errorf("150 new mentions and 20 new notices make the badge %d; want the cap, 100", n)
+	busy := timed(t, "badge.150-new")
+	if busy.Items != 100 || busy.Trips != inboxBusyTrips {
+		t.Errorf("150 new mentions and 20 new notices make the badge %d in %d Dgraph round trips; want the cap, 100, in %d (the stored count, then the feed's page)", busy.Items, busy.Trips, inboxBusyTrips)
 	}
-	t.Logf("badge at %d feed items and 1,000 notices: nothing new %v, %d new mentions and 20 notices %v (median of 5)", old+fresh, quiet, fresh, busy)
-	if quiet > 2*time.Second || busy > 2*time.Second {
-		t.Errorf("the badge took %v with nothing new and %v with %d new; want well under 2 s each", quiet, busy, fresh)
+	if quiet.Over() || busy.Over() {
+		t.Errorf("the badge's p95 was %.2f ms with nothing new and %.2f ms with %d new, twice; want well under %v each (x%.2f and x%.2f by the reference read)", quiet.P95ms, busy.P95ms, fresh, inboxBadgeBound, quiet.Scale, busy.Scale)
 	}
 }
+
+// The badge's bound, its reference read and its round trips (GHA-B9, 5 Dec
+// 2026): the bound only catches a disaster; the trips carry the work.
+const (
+	inboxBadgeBound = 2 * time.Second
+	// inboxRefQuiet: the reference's p95 was 45 ms at load 37 on the SR650
+	// (one run, 5 Dec 2026); 30 ms is that times 25/37, the step down to
+	// load 25 the removed load rule made, as boardTasksQuiet.
+	inboxRefQuiet   = 30 * time.Millisecond
+	inboxRefLeast   = 2000
+	inboxQuietTrips = 1 // the stored count: one DQL with the three graph counts
+	// inboxBusyTrips: the stored count (lastSeenActivityDomain's one DQL),
+	// then the feed's page (activityDomain.GetUnifiedActivity, one DQL for
+	// mentions, comments and reactions). The notices' count and page and
+	// the read marks are Postgres.
+	inboxBusyTrips = 2
+)

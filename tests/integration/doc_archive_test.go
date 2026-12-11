@@ -360,8 +360,11 @@ func TestArchivingAndRestoringADoc(t *testing.T) {
 	}
 
 	// Undo brings back what the run archived, and nothing else.
-	if n, err := archiveBusiness.UndoArchiveJob(ctx, uuid.MustParse(job)); err != nil || n != 2 {
-		t.Fatalf("undoing the run: %d, %v", n, err)
+	// A real run's window holds the deletion times it wrote (MAIN's ruling, 9
+	// Dec 2026: an undo restores only what its run holds deleted still), and
+	// the doc its owner deleted was never the run's to leave.
+	if n, left, err := archiveBusiness.UndoArchiveJob(ctx, uuid.MustParse(job)); err != nil || n != 2 || left != 0 {
+		t.Fatalf("undoing the run: %d restored, %d left, %v; want 2 and 0", n, left, err)
 	}
 	for _, name := range []string{"Old plan", "Old notes never edited"} {
 		if got := stateOf(name); got != (state{}) {

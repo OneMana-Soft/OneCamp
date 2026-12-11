@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	chatSectionBusiness "github.com/akashc777/OneCamp/business/ChatSection"
 	"net"
 	"net/http"
 	"os"
@@ -20,6 +21,8 @@ import (
 	channelBusiness "github.com/akashc777/OneCamp/business/Channel"
 	chatBusiness "github.com/akashc777/OneCamp/business/Chat"
 	fileAccessBusiness "github.com/akashc777/OneCamp/business/FileAccess"
+	liveKitBusiness "github.com/akashc777/OneCamp/business/LiveKit"
+	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
 	projectBusiness "github.com/akashc777/OneCamp/business/Project"
 	settingsBusiness "github.com/akashc777/OneCamp/business/Settings"
 	taskStatusBusiness "github.com/akashc777/OneCamp/business/TaskStatus"
@@ -43,7 +46,6 @@ import (
 	preferencesBusiness "github.com/akashc777/OneCamp/business/Preferences"
 	sendBusiness "github.com/akashc777/OneCamp/business/Send"
 	business "github.com/akashc777/OneCamp/business/User"
-	userChannelNotificationBusiness "github.com/akashc777/OneCamp/business/UserChannelNotification"
 	userChatNotificationBusiness "github.com/akashc777/OneCamp/business/UserChatNotification"
 	userFCMtokenBusiness "github.com/akashc777/OneCamp/business/UserFCMToken"
 	userProjectNotificationBusiness "github.com/akashc777/OneCamp/business/UserProjectNotification"
@@ -75,6 +77,9 @@ func GetLoggedInUserProfile(w http.ResponseWriter, r *http.Request) {
 	// out (V-161). The middleware's record keeps every project they're in,
 	// for access; this narrows the copy.
 	profile.Projects = projectBusiness.LiveOnly(ctx, profile.Projects)
+	// How many devices they have connected is read live (H2-E1), never from
+	// the cached profile, which no longer holds it.
+	userDomain.DevicesConnectedOf(ctx, &profile)
 
 	// Their preferences ride with it (design #37), so the app starts with
 	// them; a read that fails leaves them out, and the app asks on its own.
@@ -254,6 +259,14 @@ func GetDgraphUserTaskList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	queryParams := r.URL.Query()
+	// My work's views (linear-33): the caller's own, never a user a request
+	// names. Focus (domain/Task SortFocus) ranks the open tasks.
+	view, err := userDomain.ParseWorkView(queryParams.Get("view"))
+	if err != nil {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": err.Error()})
+		return
+	}
+	focus := queryParams.Get("sorting") == "focus"
 
 	filtersParamString := queryParams["filters"]
 	var filtersParam []adapter.FilterParam
@@ -302,7 +315,7 @@ func GetDgraphUserTaskList(w http.ResponseWriter, r *http.Request) {
 	if dueBy, e := time.Parse(time.RFC3339, queryParams.Get("dueBy")); e == nil {
 		listFilter.DueBy = &dueBy
 	}
-	listFilter.Open = queryParams.Get("open") == "1"
+	listFilter.Open = queryParams.Get("open") == "1" || focus
 	filterQuery, err := listFilter.Clause()
 	if err != nil {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "search string is too long or invalid"})
@@ -311,7 +324,11 @@ func GetDgraphUserTaskList(w http.ResponseWriter, r *http.Request) {
 
 	// One mapping from the sorts the list offers to the graph's: no key a
 	// request names is passed to the graph as it came.
-	sortingQuery, err := dgraphquery.TaskListOrder(queryParams.Get("sorting"))
+	sorting := queryParams.Get("sorting")
+	if focus {
+		sorting = ""
+	}
+	sortingQuery, err := dgraphquery.TaskListOrder(sorting)
 	if dgraphquery.SideOrdered(sortingQuery) {
 		// My Tasks spans projects, each with its own order and SLAs: newest
 		// first.
@@ -328,7 +345,7 @@ func GetDgraphUserTaskList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dgraphUser, err := business.GetDgraphUserTaskList(ctx, userInfo.UserDgraphInfo.Uuid, userInfo.UserDgraphInfo.Uid, filterQuery, sortingQuery, pageSize, pageIndex, getAll)
+	dgraphUser, err := business.GetDgraphUserWorkList(ctx, view, userInfo.UserDgraphInfo.Uuid, userInfo.UserDgraphInfo.Uid, filterQuery, sortingQuery, pageSize, pageIndex, getAll, focus, time.Now())
 
 	if err != nil {
 
@@ -385,6 +402,11 @@ func GetDgraphUserInfoByUUIDForSidebarNav(w http.ResponseWriter, r *http.Request
 	}
 
 	dgraphUser.IsAdmin = userInfo.UserDgraphInfo.IsAdmin
+	// The DM list's online dots, read live in one pipeline (H2-E1).
+	chatBusiness.FillDevicesConnected(ctx, dgraphUser.DMs)
+	// Their sidebar sections, in order, holding only what the sidebar lists
+	// (and External's channels marked while they have it on).
+	chatSectionBusiness.Sidebar(ctx, dgraphUser)
 
 	out := helpers.Envolope{"status": "success", "data": dgraphUser}
 	// The person's starred pages, in their order (docs programme A3). A failed
@@ -773,7 +795,7 @@ func GetProfileByUserId(w http.ResponseWriter, r *http.Request) {
 	// 503: a DM with an unknown person said "Failed to get user info err"
 	// (QA F-09), and an id that wasn't one answered nothing at all.
 	const where = "controllers/GetProfileByUserId"
-	_, err := uuid.Parse(userId)
+	personID, err := uuid.Parse(userId)
 	if err != nil {
 		helpers.WriteReadFailure(w, r, helpers.ErrNotFound, "person", where)
 		return
@@ -790,6 +812,7 @@ func GetProfileByUserId(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteReadFailure(w, r, err, "person", where)
 		return
 	}
+	userDomain.DevicesConnectedOf(ctx, otherUserInfo)
 	// Which channels someone is in is theirs: another person's profile says
 	// who they are, never where they talk (their private channels included).
 	if !strings.EqualFold(otherUserInfo.Uuid, userInfo.UserDgraphInfo.Uuid) {
@@ -808,14 +831,18 @@ func GetProfileByUserId(w http.ResponseWriter, r *http.Request) {
 		otherUserInfo.NotificationType = notificationType
 	}
 
-	otherUserInfo.CallActive, err = business.GetDmCallStatus(ctx, grpId)
+	otherUserInfo.CallActive = liveKitBusiness.IsCallActive(ctx, grpId)
 
-	if err != nil {
-		helpers.WriteReadFailure(w, r, err, "person", where)
-		return
+	// The day they are back from the time off they are in now, and nothing
+	// else of it, to a teammate in the app alone (AwayBackFor).
+	var data any = otherUserInfo
+	if back := notificationBusiness.AwayBackFor(ctx, &userInfo, personID); back != "" {
+		data = struct {
+			*dgraphStruct.DgraphUser
+			AwayUntil string `json:"away_until"`
+		}{otherUserInfo, back}
 	}
-
-	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"status": "success", "data": otherUserInfo})
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"status": "success", "data": data})
 }
 
 func GetIfUserNameIsAvailable(w http.ResponseWriter, r *http.Request) {
@@ -2076,8 +2103,17 @@ func FwdUserMessage(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": "This message can't be forwarded."})
 		return
 	}
-	err = bulkPostAndChatbusiness.BulkPostAndChatForward(ctx, &userInfo.UserDgraphInfo, &userFwdMsgRawInfo, mentionsDgraphUsersList, userDgraphPost, userDgraphChat)
-
+	// Once per person, message and the id the app gave this forward, as a
+	// message's send is (business/Send Once): Send again after an answer that
+	// was lost (it went; the app never heard) forwards nothing more, and one
+	// sent again while the first is still going is told so.
+	_, err = sendBusiness.Once(ctx, userInfo.UserDgraphInfo.Uuid, sendBusiness.ForwardOnce(userDgraphPost, userDgraphChat), userFwdMsgRawInfo.ClientMsgID, func() (struct{}, error) {
+		return struct{}{}, bulkPostAndChatbusiness.BulkPostAndChatForward(ctx, &userInfo.UserDgraphInfo, &userFwdMsgRawInfo, mentionsDgraphUsersList, userDgraphPost, userDgraphChat)
+	})
+	if rj, ok := sendBusiness.AsRejection(err); ok {
+		helpers.WriteJSON(w, rj.Status, helpers.Envolope{"msg": rj.Msg})
+		return
+	}
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
 			"controllers/FwdUserMessage failed to forward message err: %+v",
@@ -2327,7 +2363,9 @@ func UpdateUserProfile(w http.ResponseWriter, r *http.Request) {
 		userInfo.UserDgraphInfo.Status = dgraphStruct.USER_OPT_STATUS_ONLINE
 	}
 
-	_, err = business.CreateOrUpdateDgraphUser(ctx, &userInfo.UserDgraphInfo)
+	// The form sends every field, so a job title or hobbies sent empty is the
+	// person clearing it (SaveProfile), never a field left out.
+	err = business.SaveProfile(ctx, &userInfo.UserDgraphInfo)
 
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
@@ -2734,16 +2772,10 @@ func CreateAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = business.CreateAdminUser(ctx, userDgraphInfo.EmailID, inputUserInfoRaw.UserUuid)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/CreateAdmin Failed to create admin user err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to get create admin user",
-			"err": err,
-		})
+	// Someone deactivated is answered 409 and someone from outside or a bot
+	// 400, in words that say why (principalBusiness.MayBeGiven).
+	if err = business.MakeAdmin(ctx, userDgraphInfo); err != nil {
+		helpers.WriteWriteFailure(w, r, err, "Couldn't make them an admin.", "controllers/CreateAdmin")
 		return
 	}
 
@@ -2898,7 +2930,23 @@ func GetAllAdminUsers(w http.ResponseWriter, r *http.Request) {
 	page := helpers.PageParam(r.URL.Query(), 20, 500)
 	pageIndex, pageSize := page.Index, page.Size
 
-	usersInfo, hasMore, err := business.GetAllAdminUsers(ctx, pageIndex, pageSize)
+	// held=true is who holds the role, deactivated admins included (the
+	// Members tab: a reactivation brings their role back); the default is
+	// the admins now (the Admins card).
+	scope := userDomain.LiveAdmins
+	switch r.URL.Query().Get("held") {
+	case "", "false":
+	case "true":
+		scope = userDomain.HeldAdmins
+	default:
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
+			"msg":    "held is true or false",
+			"status": "failed",
+		})
+		return
+	}
+
+	usersInfo, hasMore, err := business.GetAllAdminUsers(ctx, scope, pageIndex, pageSize)
 
 	if err != nil {
 
@@ -3120,46 +3168,33 @@ func UpdateUserChannelNotification(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	channelDgraphInfo, err := channelBusiness.GetBasicDgraphChannelInfoByUUID(ctx, channelUUID, userInfo.UserDgraphInfo.Uid)
-	if err != nil {
+	// One path with /mute (business/Channel buttons.go): a member's own level.
+	_, _, err = channelBusiness.SetLevel(ctx, &userInfo, channelUUID, userNotificationStatus.NotificationType)
+	switch {
+	case errors.Is(err, channelBusiness.ErrChannelRead):
 		helpers.LogErrorWithContext(ctx,
 			"controllers/UpdateUserChannelNotification Invalid channelId err: %+v",
-			err)
-
+			channelBusiness.CauseOf(err))
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
 			"msg":    "Invalid channelID",
 			"status": "failed",
 		})
 		return
-	}
-
-	if channelDgraphInfo.IsMember == 0 {
+	case errors.Is(err, channelBusiness.ErrNotMember):
 		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{
 			"msg": "Not Authorised",
 		})
 		return
-	}
-
-	if userNotificationStatus.NotificationType != postgressStruct.NOTIFICATION_TYPE_ALL && userNotificationStatus.NotificationType != postgressStruct.NOTIFICATION_TYPE_MENTION && userNotificationStatus.NotificationType != postgressStruct.NOTIFICATION_TYPE_BLOCK {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateUserChannelNotification Invalid notification status err: %+v",
-			err)
-
+	case errors.Is(err, channelBusiness.ErrBadLevel):
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
 			"msg":    "Invalid notification status",
 			"status": "failed",
 		})
 		return
-	}
-
-	err = userChannelNotificationBusiness.UpdateChannelNotificationType(userInfo.UserDgraphInfo.Uuid, userNotificationStatus.ChannelUuid, userNotificationStatus.NotificationType)
-
-	if err != nil {
-
+	case err != nil:
 		helpers.LogErrorWithContext(ctx,
 			"controllers/UpdateUserChannelNotification Failed to update user's channel notification err: %+v",
-			err)
-
+			channelBusiness.CauseOf(err))
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
 			"msg":    "Failed to update user's channel notification",
 			"status": "failed",

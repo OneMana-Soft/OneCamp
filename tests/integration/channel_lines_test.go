@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
-	"strings"
 	"testing"
 	"time"
 
@@ -126,14 +125,12 @@ func TestAChannelsHistorySaysWhatHappenedToIt(t *testing.T) {
 		t.Fatalf("a join in a channel of 25 was a line: %q", got)
 	}
 
-	// The writers' errors, not the stubbed broker's ("not Connected").
-	var failed []string
-	for _, e := range logged.take() {
-		if !strings.Contains(e, "mqtt") {
-			failed = append(failed, e)
-		}
-	}
-	if len(failed) != 0 {
+	// The writers logged no error, once their work has settled. The stubbed
+	// broker takes every publish and says nothing
+	// (TestAStubbedBrokerTakesEveryPublish), so every line here is the code
+	// under test's, one that names the broker included.
+	integration.Settle(t)
+	if failed := logged.take(); len(failed) != 0 {
 		t.Errorf("the lines logged errors: %q", failed)
 	}
 

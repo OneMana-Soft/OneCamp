@@ -139,7 +139,7 @@ func GetUnifiedActivity(w http.ResponseWriter, r *http.Request) {
 	// activity type it has no badge for and stops drawing the feed.
 	unifiedPage, err := unifiedActivity(ctx, business.FeedQuery{
 		User: userInfo.UserPostgresInfo.Id, DgraphID: userInfo.UserDgraphInfo.Uid, Before: beforeTime, Limit: limit,
-		Notices: r.URL.Query().Get("notices") == "1",
+		Notices: r.URL.Query().Get("notices") == "1", TZ: helpers.Location(r.URL.Query().Get("tz")),
 	})
 
 	if err != nil {
@@ -218,7 +218,7 @@ func GetActivityUnread(w http.ResponseWriter, r *http.Request) {
 // dismissFromPriority writes a dismissal, a seam for tests.
 var dismissFromPriority = business.Dismiss
 
-// dismissBodyLimit holds a page of keys (business/Activity maxDismissKeys,
+// dismissBodyLimit holds a page of keys (helpers.MaxFeedItemKeys,
 // each at most 200 bytes) with room to spare.
 const dismissBodyLimit = 16 << 10
 

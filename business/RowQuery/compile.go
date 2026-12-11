@@ -35,6 +35,12 @@ func (a *sqlArgs) add(v interface{}) string {
 	return "$" + strconv.Itoa(a.base+len(a.vals))
 }
 
+// copied is a's parameters and joins as they are, for a query that reads a's
+// condition and adds its own: a stays the condition's alone.
+func (a *sqlArgs) copied() *sqlArgs {
+	return &sqlArgs{base: a.base, vals: append([]interface{}{}, a.vals...), joins: append([]string{}, a.joins...)}
+}
+
 // entry is "the cell has an entry meeting cond" (cond on ci; "" for any).
 func (a *sqlArgs) entry(c *column, cond string) string {
 	if cond == "" {

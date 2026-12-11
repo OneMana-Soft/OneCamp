@@ -200,12 +200,12 @@ func TestAThreadOnAnotherRowIsNoThreadForAnyChange(t *testing.T) {
 	}
 	for name, args := range changes {
 		_, err := w.serve(t, name, args)
-		refusedAs(t, err, http.StatusNotFound, "no such thread on this row")
+		refusedAs(t, err, http.StatusNotFound, nothingHere)
 	}
 	w.threads.got.ResourceUUID, w.threads.errs = w.row.String(), map[string]error{"Get": threadBusiness.ErrNotFound}
 	for name, args := range changes {
 		_, err := w.serve(t, name, args)
-		refusedAs(t, err, http.StatusNotFound, "no such thread on this row")
+		refusedAs(t, err, http.StatusNotFound, nothingHere)
 	}
 	for _, c := range w.threads.calls {
 		if c != "Get" {
@@ -254,7 +254,7 @@ func TestACommentIsEditedWithARowThatNeverQuotesIt(t *testing.T) {
 		status int
 		words  string
 	}{
-		threadBusiness.ErrNotFound:                                      {http.StatusNotFound, "no such comment"},
+		threadBusiness.ErrNotFound:                                      {http.StatusNotFound, nothingHere},
 		&threadBusiness.Refusal{Msg: "only its writer edits a comment"}: {http.StatusForbidden, "only its writer"},
 		errors.New("connection reset"):                                  {http.StatusServiceUnavailable, "couldn't be read or saved"},
 	} {
@@ -276,7 +276,7 @@ func TestATokenDeletesOnlyItsMembersOwnComment(t *testing.T) {
 	_, err := w.serve(t, "tables.row.comment.delete", map[string]any{"thread": "t-1", "comment": w.theirs})
 	refusedAs(t, err, http.StatusForbidden, "own comments")
 	_, err = w.serve(t, "tables.row.comment.delete", map[string]any{"thread": "t-1", "comment": uuid.NewString()})
-	refusedAs(t, err, http.StatusNotFound, "no such comment")
+	refusedAs(t, err, http.StatusNotFound, nothingHere)
 	if len(w.comments.calls) != 0 || len(w.rows) != 0 {
 		t.Fatalf("refused deletes asked %v and wrote %v", w.comments.calls, w.actions())
 	}
@@ -298,7 +298,7 @@ func TestATokenDeletesOnlyItsMembersOwnComment(t *testing.T) {
 
 	w.comments.errs = map[string]error{"Remove": threadBusiness.ErrNotFound}
 	_, err = w.serve(t, "tables.row.comment.delete", map[string]any{"thread": "t-1", "comment": w.mine})
-	refusedAs(t, err, http.StatusNotFound, "no such comment")
+	refusedAs(t, err, http.StatusNotFound, nothingHere)
 	if len(w.rows) != 1 {
 		t.Fatalf("a delete the store didn't find wrote rows %v", w.actions())
 	}

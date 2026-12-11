@@ -130,8 +130,8 @@ func (s *service) recapNotice(ctx context.Context, e *models.Event, guests []mod
 		Data:     map[string]string{"call": r.Key, "action_items": strconv.Itoa(len(r.Items))},
 		DedupKey: noticeRecap + "|" + ref + "|" + r.Key,
 		Title:    "Recap of " + e.Title, Body: recapLine(r), Path: eventPath(ref),
-		Email: notificationBusiness.EventCalendarRecap,
-		Push:  &notificationBusiness.Push{Type: firebaseInit.FIREBASE_PUSH_DATA_TYPE_CALENDAR, ID: ref, Tag: "calendar-recap:" + ref},
+		Email: notificationBusiness.EventCalendarRecap, About: eventAbout(ref),
+		Push: &notificationBusiness.Push{Type: firebaseInit.FIREBASE_PUSH_DATA_TYPE_CALENDAR, ID: ref, Tag: "calendar-recap:" + ref},
 	}, recipients)
 }
 

@@ -598,7 +598,7 @@ func (s *service) adoptSubscribed(ctx context.Context, sub models.Subscription, 
 // and so a reminder the person set on it, stays) and its changed instances
 // as the file has them now: the ones it had go, and the file's come.
 func (s *service) retakeSubscribed(ctx context.Context, e *models.Event, main ICS.Event, instances []ICS.Event) {
-	s.takeRemote(ctx, e, main)
+	s.takeRemote(ctx, e, main, guestChange{}, nil, nil)
 	now := s.now()
 	if had, err := s.store.overridesOfSeries(ctx, e.ID); err == nil && len(had) > 0 {
 		if err := s.store.apply(ctx, batch{folded: idsOf(had), now: now, by: &e.CreatedBy}); err != nil {

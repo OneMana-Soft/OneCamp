@@ -111,16 +111,45 @@ func Insert(ctx context.Context, e *AuditEntry) error {
 	return <-done
 }
 
+// InsertAll is Insert for several rows: it hands them over together, so they
+// join the chain one after another in the order given, with nothing between
+// them, and the writer's next batch carries them on one commit (up to
+// chainBatchMax a commit), then waits until every one is written, returning
+// the first error. None is nil. Past chainQueueMax none is handed over.
+func InsertAll(ctx context.Context, es []*AuditEntry) error {
+	if len(es) == 0 {
+		return nil
+	}
+	qs := make([]queuedEntry, len(es))
+	for i, e := range es {
+		qs[i] = queuedEntry{e: e, done: make(chan error, 1)}
+	}
+	if err := chain.handAll(qs); err != nil {
+		helpers.LogErrorWithContext(ctx, "models/AdminAudit.InsertAll %d rows, %s first: %v", len(es), es[0].Action, err)
+		return err
+	}
+	var first error
+	for _, q := range qs {
+		if err := <-q.done; err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
 // hand stamps e and queues it.
 func (w *chainWriter) hand(e *AuditEntry, done chan error) error {
+	return w.handAll([]queuedEntry{{e: e, done: done}})
+}
+
+// handAll stamps each of qs and queues them in order, under one hold of the
+// queue's lock: all of them, or none when they would pass chainQueueMax.
+func (w *chainWriter) handAll(qs []queuedEntry) error {
 	w.start.Do(func() { go w.run() })
 	w.mu.Lock()
-	if len(w.queue) >= chainQueueMax {
+	if len(w.queue)+len(qs) > chainQueueMax {
 		w.mu.Unlock()
 		return ErrAuditBacklog
-	}
-	if e.Id == uuid.Nil {
-		e.Id = uuid.New()
 	}
 	// Microseconds, as Postgres keeps them: the hash is of what the row holds.
 	at := time.Now().UTC().Truncate(time.Microsecond)
@@ -128,9 +157,14 @@ func (w *chainWriter) hand(e *AuditEntry, done chan error) error {
 		at = w.last
 	}
 	w.last = at
-	e.CreatedAt = at
-	w.queue = append(w.queue, queuedEntry{e: e, done: done})
-	w.inflight.Add(1)
+	for _, q := range qs {
+		if q.e.Id == uuid.Nil {
+			q.e.Id = uuid.New()
+		}
+		q.e.CreatedAt = at
+	}
+	w.queue = append(w.queue, qs...)
+	w.inflight.Add(len(qs))
 	w.mu.Unlock()
 	select {
 	case w.wake <- struct{}{}:

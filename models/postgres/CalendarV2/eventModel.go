@@ -92,8 +92,15 @@ type Event struct {
 	// (486_calendar_task_blocks).
 	TaskUUID *uuid.UUID
 
-	CreatedBy     uuid.UUID
-	Sequence      int
+	CreatedBy uuid.UUID
+	Sequence  int
+	// TimesSetAt is when the event's time (start, end, all-day dates or zone)
+	// was last set by a change to it (617, V-816): an answer given before it
+	// is for a time the event no longer has (answerStands). Nil, as every
+	// event before 617 has it, means every answer stands. Update sets it, in
+	// its one statement, only when the time changes; an insert writes it as
+	// the row has it.
+	TimesSetAt    *time.Time
 	ICalUID       string
 	Source        string
 	GoogleEventID string
@@ -102,6 +109,14 @@ type Event struct {
 	UpdatedAt time.Time
 	DeletedAt *time.Time
 	DeletedBy *uuid.UUID
+	// DAVName is the name a calendar app gave the event when it made it over
+	// CalDAV (its href, less .ics; 611), "" for one made anywhere else.
+	DAVName string
+	// SetBy is the admin who set this person's time off for them (632,
+	// V-1705); nil for everything people set themselves. The person's own
+	// change clears it, on every door (business/Calendar theirsAlone); the
+	// audit log keeps who set it.
+	SetBy *uuid.UUID
 }
 
 // AllDay is whether the event is dates rather than instants.
@@ -122,6 +137,8 @@ func scanEvent(s scanner) (*Event, error) {
 		deletedAt                  sql.NullTime
 		deletedBy                  uuid.NullUUID
 		task                       uuid.NullUUID
+		timesSet                   sql.NullTime
+		setBy                      uuid.NullUUID
 	)
 	err := s.Scan(&e.ID, &e.CalendarID, &e.Kind, &e.Title, &e.Notes, &e.NotesFormat, &e.Location, &e.CallRoom,
 		&startAt, &endAt, &startDate, &endDate, &e.TZ, &e.EndTZ,
@@ -129,9 +146,13 @@ func scanEvent(s scanner) (*Event, error) {
 		&exdates, &rdates, pq.Array(&e.Changed),
 		&e.Transparency, &e.Visibility, &e.Hue, &e.Status, &e.GuestsCanModify, &e.GuestsCanInvite, &e.GuestsCanSeeGuests,
 		&createdBy, &e.Sequence, &e.ICalUID, &e.Source, &e.GoogleEventID,
-		&e.CreatedAt, &e.UpdatedAt, &deletedAt, &deletedBy, &e.EmailOnAnswers, &task, &e.RecapToGuests)
+		&e.CreatedAt, &e.UpdatedAt, &deletedAt, &deletedBy, &e.EmailOnAnswers, &task, &e.RecapToGuests, &timesSet, &e.DAVName, &setBy)
 	if err != nil {
 		return nil, err
+	}
+	e.TimesSetAt = utcOrNil(timesSet)
+	if setBy.Valid {
+		e.SetBy = &setBy.UUID
 	}
 	e.StartAt, e.EndAt, e.UntilAt, e.RecurrenceID = utcOrNil(startAt), utcOrNil(endAt), utcOrNil(until), utcOrNil(rid)
 	e.StartDate, e.EndDate = startDate.String, endDate.String
@@ -226,10 +247,10 @@ const insertColumns = `id, calendar_id, kind, title, notes, notes_format, locati
 	rrule, until_at, series_id, recurrence_id, exdates, rdates, changed,
 	transparency, visibility, hue, status, guests_can_modify, guests_can_invite, guests_can_see_guests,
 	created_by, sequence, ical_uid, source, google_event_id, created_at, updated_at, deleted_at, deleted_by,
-	email_on_answers, task_uuid, recap_to_guests`
+	email_on_answers, task_uuid, recap_to_guests, times_set_at, dav_name, set_by`
 
 // insertColumnCount is how many values one row of insertColumns takes.
-const insertColumnCount = 40
+const insertColumnCount = 43
 
 // insertPlaceholders is one row's placeholders from $first, with the casts
 // the text-sent values need.
@@ -259,7 +280,7 @@ func insertArgs(e *Event) []any {
 		e.RRule, e.UntilAt, nullUUID(e.SeriesID), e.RecurrenceID, timesArray(e.Exdates), timesArray(e.Rdates), pq.Array(helpers.NonNil(e.Changed)),
 		e.Transparency, e.Visibility, e.Hue, e.Status, e.GuestsCanModify, e.GuestsCanInvite, e.GuestsCanSeeGuests,
 		e.CreatedBy, e.Sequence, e.ICalUID, e.Source, nullText(e.GoogleEventID), e.CreatedAt, e.UpdatedAt, e.DeletedAt, nullUUID(e.DeletedBy),
-		e.EmailOnAnswers, nullUUID(e.TaskUUID), e.RecapToGuests}
+		e.EmailOnAnswers, nullUUID(e.TaskUUID), e.RecapToGuests, e.TimesSetAt, nullText(e.DAVName), nullUUID(e.SetBy)}
 }
 
 // Insert writes a new event.
@@ -322,24 +343,19 @@ func SetRecapToGuests(ctx context.Context, id uuid.UUID, on bool) (bool, error) 
 // expect (any sequence when expect is nil). It answers the new sequence,
 // ErrStale when the event has moved on, and ErrNotFound when there is no such
 // event. A write never touches the trash state.
-func Update(ctx context.Context, db DB, e *Event, expect *int) (int, error) {
+// It sets e.TimesSetAt to the row's times_set_at as the write left it: now
+// (e.UpdatedAt) when moved, the caller's verdict that the time changed,
+// else as it was (UpdateEvent).
+func Update(ctx context.Context, db DB, e *Event, expect *int, moved bool) (int, error) {
 	var seq int
-	err := db.QueryRowContext(ctx, `UPDATE events SET
-			kind = $2, title = $3, notes = $4, notes_format = $5, location = $6, call_room = $7,
-			start_at = $8, end_at = $9, start_date = $10::date, end_date = $11::date, tz = $12, end_tz = $13,
-			rrule = $14, until_at = $15, exdates = $16::timestamptz[], rdates = $17::timestamptz[], changed = $18,
-			transparency = $19, visibility = $20, hue = $21, status = $22,
-			guests_can_modify = $23, guests_can_invite = $24, guests_can_see_guests = $25,
-			google_event_id = $26, updated_at = $27, series_id = $29, recurrence_id = $30, ical_uid = $31,
-			email_on_answers = $32, task_uuid = $33, sequence = sequence + 1
-		WHERE id = $1 AND ($28::int IS NULL OR sequence = $28)
-		RETURNING sequence`,
+	var timesSet sql.NullTime
+	err := db.QueryRowContext(ctx, calendarV2Domain.UpdateEvent,
 		e.ID, e.Kind, e.Title, e.Notes, e.NotesFormat, e.Location, e.CallRoom,
 		e.StartAt, e.EndAt, nullDate(e.StartDate), nullDate(e.EndDate), e.TZ, e.EndTZ,
 		e.RRule, e.UntilAt, timesArray(e.Exdates), timesArray(e.Rdates), pq.Array(helpers.NonNil(e.Changed)),
 		e.Transparency, e.Visibility, e.Hue, e.Status,
 		e.GuestsCanModify, e.GuestsCanInvite, e.GuestsCanSeeGuests,
-		nullText(e.GoogleEventID), e.UpdatedAt, expect, nullUUID(e.SeriesID), e.RecurrenceID, e.ICalUID, e.EmailOnAnswers, nullUUID(e.TaskUUID)).Scan(&seq)
+		nullText(e.GoogleEventID), e.UpdatedAt, expect, nullUUID(e.SeriesID), e.RecurrenceID, e.ICalUID, e.EmailOnAnswers, nullUUID(e.TaskUUID), moved, nullUUID(e.SetBy)).Scan(&seq, &timesSet)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, missingOrStale(ctx, db, e.ID)
 	}
@@ -347,6 +363,7 @@ func Update(ctx context.Context, db DB, e *Event, expect *int) (int, error) {
 		helpers.LogErrorWithContext(ctx, "models/CalendarV2.Update err: %+v", err)
 		return 0, err
 	}
+	e.TimesSetAt = utcOrNil(timesSet)
 	return seq, nil
 }
 
@@ -396,12 +413,11 @@ func missingOrStale(ctx context.Context, db DB, id uuid.UUID) error {
 }
 
 // SetDeleted moves an event into the trash (at, by) or back out of it (nil,
-// nil), adding one to its sequence, when it is still at expect.
+// nil), adding one to its sequence, when it is still at expect; a series'
+// instances go with it (calendarV2Domain.SetDeleted).
 func SetDeleted(ctx context.Context, db DB, id uuid.UUID, at *time.Time, by *uuid.UUID, now time.Time, expect *int) (int, error) {
 	var seq int
-	err := db.QueryRowContext(ctx, `UPDATE events SET deleted_at = $2, deleted_by = $3, updated_at = $4, sequence = sequence + 1
-		WHERE id = $1 AND ($5::int IS NULL OR sequence = $5) RETURNING sequence`,
-		id, at, nullUUID(by), now, expect).Scan(&seq)
+	err := db.QueryRowContext(ctx, calendarV2Domain.SetDeleted, id, at, nullUUID(by), now, expect).Scan(&seq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, missingOrStale(ctx, db, id)
 	}
@@ -456,6 +472,13 @@ func SetGoogleID(ctx context.Context, db DB, id uuid.UUID, googleID string) erro
 	return err
 }
 
+// ForgetGoogleCopy forgets the event's copy in Google Calendar while it is
+// still googleID, and nothing else.
+func ForgetGoogleCopy(ctx context.Context, id uuid.UUID, googleID string) error {
+	_, err := pgexec.Exec(ctx, calendarV2Domain.ForgetGoogleCopy, id, googleID)
+	return err
+}
+
 // Get is one event, in the trash or not; nil when there is none.
 func Get(ctx context.Context, db DB, id uuid.UUID) (*Event, error) {
 	e, err := scanEvent(db.QueryRowContext(ctx, `SELECT `+eventColumns+` FROM events e WHERE e.id = $1`, id))
@@ -475,6 +498,18 @@ func GetMany(ctx context.Context, db DB, ids []uuid.UUID) ([]*Event, error) {
 		return nil, nil
 	}
 	return queryEvents(ctx, db, `SELECT `+eventColumns+` FROM events e WHERE e.id = ANY($1::uuid[])`, uuidArray(ids))
+}
+
+// EventsWithTheirSeries is the events ids that exist, in the trash or not,
+// the series of each of them that is an override, and the overrides, live or
+// not, of the instances of series at rids (zipped): one read, for the
+// calendar's change rule over a page of events
+// (calendarV2Domain.EventsWithTheirSeries).
+func EventsWithTheirSeries(ctx context.Context, db DB, ids, series []uuid.UUID, rids []time.Time) ([]*Event, error) {
+	if len(ids) == 0 || len(series) != len(rids) {
+		return nil, nil
+	}
+	return queryEvents(ctx, db, calendarV2Domain.EventsWithTheirSeries, uuidArray(ids), uuidArray(series), timesArray(rids))
 }
 
 // HoldingRoom is the live events, series and single ones (never an instance
@@ -497,6 +532,19 @@ func ByICalUIDs(ctx context.Context, db DB, uids []string) ([]*Event, error) {
 		return nil, nil
 	}
 	return queryEvents(ctx, db, `SELECT `+eventColumns+` FROM events e WHERE e.series_id IS NULL AND e.ical_uid = ANY($1::text[])`, pq.Array(uids))
+}
+
+// DAVNamed is the live events on calendar that a CalDAV app names: by the
+// name it gave them, by their id (a name that is a UUID) when they have no
+// name, or by one of uids. One read.
+func DAVNamed(ctx context.Context, db DB, calendar uuid.UUID, names, uids []string) ([]*Event, error) {
+	ids := []uuid.UUID{}
+	for _, n := range names {
+		if id, err := uuid.Parse(n); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	return queryEvents(ctx, db, calendarV2Domain.DAVNamed, calendar, pq.Array(helpers.NonNil(names)), uuidArray(ids), pq.Array(helpers.NonNil(uids)))
 }
 
 func queryEvents(ctx context.Context, db DB, q string, args ...any) ([]*Event, error) {
@@ -545,32 +593,24 @@ func RangeOnCalendars(ctx context.Context, db DB, calendars []uuid.UUID, w Windo
 	if len(calendars) == 0 {
 		return nil, nil
 	}
-	return queryEvents(ctx, db, `SELECT `+eventColumns+` FROM events e
-		WHERE e.deleted_at IS NULL AND e.series_id IS NULL AND e.calendar_id = ANY($1::uuid[])
-		  AND (`+overlaps+` OR `+movedInto+`)
-		ORDER BY COALESCE(e.start_at, (e.start_date::timestamp AT TIME ZONE 'UTC')), e.id
-		LIMIT $6`, uuidArray(calendars), w.From, w.To, w.FromDate, w.ToDate, limit)
+	return queryEvents(ctx, db, calendarV2Domain.RangeOnCalendars, uuidArray(calendars), w.From, w.To, w.FromDate, w.ToDate, limit)
 }
 
-// movedInto is a series with a live instance moved by hand into the window
-// over the same parameters as overlaps: past the series' end or before its
-// start, where the series itself doesn't reach.
-const movedInto = `(e.rrule <> '' AND EXISTS (SELECT 1 FROM events o
-	WHERE o.series_id = e.id AND o.deleted_at IS NULL AND o.status <> 'cancelled'
-	  AND ((o.start_at <= $3 AND o.end_at >= $2) OR (o.start_date <= $5::date AND o.end_date >= $4::date))))`
+// RangeOnEachCalendar is RangeOnCalendars with its cap on each calendar:
+// at most limit rows on each, by start, in one read.
+func RangeOnEachCalendar(ctx context.Context, db DB, calendars []uuid.UUID, w Window, limit int) ([]*Event, error) {
+	if len(calendars) == 0 {
+		return nil, nil
+	}
+	return queryEvents(ctx, db, calendarV2Domain.RangeOnEachCalendar, uuidArray(calendars), w.From, w.To, w.FromDate, w.ToDate, limit)
+}
 
-// overlaps is the window test of RangeOf and AwayOf over $2 (from), $3 (to),
-// $4 (from date) and $5 (to date), with the bounds counted in, as the graph
-// read it replaces counted them (le(start, to) AND ge(end, from)): a moment's
-// read (from = to) finds what is on at that moment. A series reaches the
-// window when it starts by its end (an all-day one by its last date) and
-// either never ends or its last start is no earlier than the window's start
-// less its longest instance and a day.
-const overlaps = `(
-	(e.rrule = '' AND ((e.start_at <= $3 AND e.end_at >= $2) OR (e.start_date <= $5::date AND e.end_date >= $4::date)))
-	OR (e.rrule <> '' AND (e.start_at <= $3 OR e.start_date <= $5::date)
-	    AND (e.until_at IS NULL OR e.until_at >= $2 - (COALESCE(e.end_at - e.start_at, (e.end_date - e.start_date) * interval '1 day') + interval '1 day')))
-)`
+// movedInto and overlaps are the range reads' window tests (their text is
+// domain's).
+const (
+	movedInto = calendarV2Domain.MovedInto
+	overlaps  = calendarV2Domain.Overlaps
+)
 
 // TrashCursor is where a page of the trash goes on from (calendar V-603): the
 // last row the page before gave, by its deleted_at and its key, the id its
@@ -590,7 +630,8 @@ const trashKey = `(COALESCE(e.series_id, e.id), COALESCE(e.recurrence_id, '-infi
 
 // TrashOf is person's events in the trash, newest first, then by their key,
 // deleted since since and after after (nil: from the newest), at most limit.
-// Older ones stay in the trash, deleted, and are listed no more.
+// Older ones stay in the trash, deleted, and are listed no more. An instance
+// of a series in the trash is not listed: its series stands for it.
 func TrashOf(ctx context.Context, db DB, person uuid.UUID, since time.Time, after *TrashCursor, limit int) ([]*Event, error) {
 	var before *time.Time
 	var event uuid.NullUUID
@@ -601,6 +642,7 @@ func TrashOf(ctx context.Context, db DB, person uuid.UUID, since time.Time, afte
 	}
 	return queryEvents(ctx, db, `SELECT `+eventColumns+` FROM events e
 		WHERE e.created_by = $1 AND e.deleted_at >= $4
+		  AND NOT EXISTS (SELECT 1 FROM events s WHERE s.id = e.series_id AND s.deleted_at IS NOT NULL)
 		  AND ($2::timestamptz IS NULL OR e.deleted_at < $2
 		       OR ($5::uuid IS NOT NULL AND e.deleted_at = $2
 		           AND `+trashKey+` > ($5::uuid, COALESCE($6::timestamptz, '-infinity'::timestamptz))))
@@ -699,4 +741,10 @@ func queryRows[T any](ctx context.Context, db DB, name, q string, scan func(*sql
 		out = append(out, v)
 	}
 	return out, rows.Err()
+}
+
+// DeletedOnCalendarSince is what was put in the trash on calendar after
+// since, at most limit rows (its text is domain's).
+func DeletedOnCalendarSince(ctx context.Context, db DB, calendar uuid.UUID, since time.Time, limit int) ([]*Event, error) {
+	return queryEvents(ctx, db, calendarV2Domain.DeletedOnCalendarSince, calendar, since, limit)
 }

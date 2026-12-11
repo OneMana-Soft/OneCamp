@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -22,9 +23,11 @@ import (
 	mqttBusiness "github.com/akashc777/OneCamp/business/Mqtt"
 	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
 	schedulerBusiness "github.com/akashc777/OneCamp/business/Scheduler"
+	savedItemDomain "github.com/akashc777/OneCamp/domain/SavedItem"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/firebaseInit"
 	mqttStruct "github.com/akashc777/OneCamp/models/mqtt"
+	followModel "github.com/akashc777/OneCamp/models/postgres/Follow"
 	model "github.com/akashc777/OneCamp/models/postgres/SavedItem"
 	jobModel "github.com/akashc777/OneCamp/models/postgres/ScheduledJob"
 	"github.com/akashc777/OneCamp/models/taskread"
@@ -45,6 +48,11 @@ var ItemTypes = map[string]bool{
 	// assistant set (set_reminder) has nothing saved behind it and is due
 	// when it should come back.
 	"reminder": true,
+	// An Inbox snooze (linear-45 #1): a notice's own entry, its id the key
+	// the feed sends with it, its time when the notice comes back. The Inbox
+	// and its badge leave the notice out until then (domain/ReadState); its
+	// due job tells them and ends it; Remove ends it at once (always soft).
+	savedItemDomain.InboxType: true,
 }
 
 const (
@@ -78,6 +86,11 @@ type SaveInput struct {
 	Title    string     `json:"title"`
 	Context  string     `json:"context"`
 	RemindAt *time.Time `json:"remind_at"`
+	// Keys are an Inbox snooze's notices (linear-45 P2): every key the feed
+	// folded into the row snoozed, one to helpers.MaxFeedItemKeys, as Dismiss
+	// takes them. The row is snoozed whole, as one entry. A snooze of one
+	// notice may name it by ItemID instead (P1); never both.
+	Keys []string `json:"keys"`
 }
 
 func init() {
@@ -89,6 +102,13 @@ func (in *SaveInput) Validate(now time.Time) error {
 	in.ItemType = strings.TrimSpace(in.ItemType)
 	in.ItemID = strings.TrimSpace(in.ItemID)
 	in.Link = strings.TrimSpace(in.Link)
+	if in.ItemType == savedItemDomain.InboxType {
+		if err := in.snoozeKeys(); err != nil {
+			return err
+		}
+	} else if in.Keys != nil {
+		return ErrInvalid // only a snooze names several things
+	}
 	if !ItemTypes[in.ItemType] || in.ItemID == "" || len(in.ItemID) > 128 {
 		return ErrInvalid
 	}
@@ -98,6 +118,32 @@ func (in *SaveInput) Validate(now time.Time) error {
 	in.Title = clip(oneLine(in.Title), maxTitle)
 	in.Context = clip(oneLine(in.Context), maxContext)
 	return ValidateRemindAt(in.RemindAt, now)
+}
+
+// snoozeKeys checks a snooze's keys by the check Dismiss's get (helpers.
+// ValidFeedItemKeys: one to helpers.MaxFeedItemKeys, each a key the feed
+// makes), each also no longer than an item id, kept once each in the order
+// sent; the first names the entry (ItemID). A snooze always has a time.
+func (in *SaveInput) snoozeKeys() error {
+	if in.Keys == nil && in.ItemID != "" {
+		in.Keys = []string{in.ItemID} // P1's snooze of one notice
+	} else if in.ItemID != "" {
+		return ErrInvalid
+	}
+	if in.RemindAt == nil || !helpers.ValidFeedItemKeys(in.Keys) {
+		return ErrInvalid
+	}
+	keys := make([]string, 0, len(in.Keys))
+	for _, k := range in.Keys {
+		if len(k) > 128 {
+			return ErrInvalid
+		}
+		if !slices.Contains(keys, k) {
+			keys = append(keys, k)
+		}
+	}
+	in.Keys, in.ItemID = keys, keys[0]
+	return nil
 }
 
 // ValidateRemindAt accepts no reminder, or one from about now to a year ahead.
@@ -111,7 +157,8 @@ func ValidateRemindAt(t *time.Time, now time.Time) error {
 	return nil
 }
 
-// Save stores something for the member, or refreshes it if already saved.
+// Save stores something for the member, or refreshes it if already saved. An
+// Inbox snooze saves every notice of its row as one group, one entry.
 func Save(ctx context.Context, userID uuid.UUID, in SaveInput) (*model.SavedItem, error) {
 	now := time.Now()
 	if err := in.Validate(now); err != nil {
@@ -123,6 +170,14 @@ func Save(ctx context.Context, userID uuid.UUID, in SaveInput) (*model.SavedItem
 	}
 	if open >= maxOpenItems {
 		return nil, ErrTooMany
+	}
+	if in.ItemType == savedItemDomain.InboxType {
+		item, err := model.SaveGroup(ctx, userID, in.Keys, in.Link, in.Title, in.Context, in.RemindAt)
+		if err != nil {
+			return nil, err
+		}
+		schedule(ctx, item)
+		return item, nil
 	}
 	item, err := model.Save(ctx, &model.SavedItem{
 		UserID: userID, ItemType: in.ItemType, ItemID: in.ItemID,
@@ -177,6 +232,10 @@ func SetReminder(ctx context.Context, userID, id uuid.UUID, remindAt *time.Time)
 	if err != nil {
 		return nil, err
 	}
+	// A snooze without a time is over: it ends, as Remove ends it.
+	if remindAt == nil && item.ItemType == savedItemDomain.InboxType {
+		return model.SetDone(ctx, userID, id, true)
+	}
 	schedule(ctx, item)
 	return item, nil
 }
@@ -186,7 +245,8 @@ func SetDone(ctx context.Context, userID, id uuid.UUID, done bool) (*model.Saved
 	return model.SetDone(ctx, userID, id, done)
 }
 
-// Delete removes one of the member's items.
+// Delete removes one of the member's items; an Inbox snooze is ended, kept
+// and done (model.Delete): every delete of a snooze is soft.
 func Delete(ctx context.Context, userID, id uuid.UUID) error {
 	return model.Delete(ctx, userID, id)
 }
@@ -240,6 +300,9 @@ const savedTask = "task"
 type reminderPayload struct {
 	ID       string    `json:"id"`
 	RemindAt time.Time `json:"remind_at"`
+	// Group is an Inbox snooze's group (model SavedItem.Group): the job
+	// brings the whole group back, once, whichever of its entries it names.
+	Group string `json:"group,omitempty"`
 }
 
 // schedule queues the reminder for an item, if it has one. A failure to queue
@@ -249,7 +312,11 @@ func schedule(ctx context.Context, item *model.SavedItem) {
 	if item == nil || item.RemindAt == nil || item.DoneAt != nil {
 		return
 	}
-	payload, _ := json.Marshal(reminderPayload{ID: item.ID.String(), RemindAt: *item.RemindAt})
+	p := reminderPayload{ID: item.ID.String(), RemindAt: *item.RemindAt}
+	if item.ItemType == savedItemDomain.InboxType {
+		p.Group = item.Group().String()
+	}
+	payload, _ := json.Marshal(p)
 	if _, err := schedulerBusiness.Enqueue(ctx, schedulerBusiness.EnqueueInput{
 		JobType:     jobModel.JobTypeSavedItem,
 		UserUUID:    item.UserID,
@@ -266,12 +333,32 @@ type DueNotice struct {
 	ID    string `json:"id"`
 	Title string `json:"title"`
 	Link  string `json:"link"`
+	// ItemType and ItemID name what came due: for an Inbox snooze, the
+	// notice's key, so the app marks that row unread and reads the Inbox again.
+	ItemType string `json:"item_type"`
+	ItemID   string `json:"item_id"`
+	// Keys are every notice of a snoozed row that came back: one notice for
+	// the whole row.
+	Keys []string `json:"keys,omitempty"`
 }
 
 func runReminder(ctx context.Context, job *jobModel.ScheduledJob) error {
 	var p reminderPayload
 	if err := json.Unmarshal([]byte(job.Payload), &p); err != nil {
 		return nil // a bad payload will not get better on retry
+	}
+	if p.Group != "" {
+		group, err := uuid.Parse(p.Group)
+		if err != nil {
+			return nil
+		}
+		back, err := comeBack(ctx, job.UserUuid, group, p.RemindAt)
+		if err != nil || back {
+			return err
+		}
+		// Nothing in that group: it moved, ended or came back already, or it
+		// is gone (627 went down and up since this job was queued). The entry
+		// itself, still open at this time, brings back the group it is in now.
 	}
 	id, err := uuid.Parse(p.ID)
 	if err != nil {
@@ -286,6 +373,11 @@ func runReminder(ctx context.Context, job *jobModel.ScheduledJob) error {
 	}
 	if item.UserID != job.UserUuid || item.DoneAt != nil || item.RemindAt == nil || !item.RemindAt.Equal(p.RemindAt) {
 		return nil // finished, or its reminder was changed after this job was queued
+	}
+	// A snooze queued before groups (P1) is its own group.
+	if item.ItemType == savedItemDomain.InboxType {
+		_, err := comeBack(ctx, item.UserID, item.Group(), *item.RemindAt)
+		return err
 	}
 	sent, err := model.MarkReminded(ctx, item.ID, *item.RemindAt)
 	if err != nil {
@@ -309,11 +401,66 @@ func runReminder(ctx context.Context, job *jobModel.ScheduledJob) error {
 			title = "Something you saved for later"
 		}
 	}
-	mqttBusiness.PublishMessageToUser(item.UserID.String(), mqttStruct.MESSAGE_SAVED_ITEM_DUE, DueNotice{
-		ID: item.ID.String(), Title: title, Link: item.Link,
-	})
-	push(ctx, item.UserID.String(), title, item.Link, "later:"+item.ID.String()+":"+item.RemindAt.UTC().Format(time.RFC3339))
+	tell(ctx, item, title, *item.RemindAt)
 	return nil
+}
+
+// comeBack brings back the person's snoozed group whose time at has come. One
+// statement (model EndGroup) ends every snooze in it, kept and done, and
+// stamps when it came back, so the Inbox and its badge count its notices
+// unread again, on every device (domain/SavedItem ReturnedMarks); then one
+// notice and one push tell them, for the whole row. The statement is the
+// claim: a group moved, ended or already brought back by another worker, or
+// not the job's person's, answers nothing, and nothing is sent. Its notices
+// read before the snooze are made unread again (one statement), so the badge
+// counts them as the Inbox does and opening them reads them again. It answers
+// whether the group came back.
+func comeBack(ctx context.Context, user, group uuid.UUID, at time.Time) (bool, error) {
+	entry, err := model.EndGroup(ctx, user, group, at)
+	if err != nil || entry == nil {
+		return false, err
+	}
+	if ids := noticeIDs(entry.Keys); len(ids) > 0 {
+		if _, err := unreadReturned(ctx, user, ids); err != nil {
+			helpers.LogErrorWithContext(ctx, "business/SavedItem comeBack could not make returned notices unread err: %+v", err)
+		}
+	}
+	title := entry.Title
+	if title == "" {
+		title = "Something you saved for later"
+	}
+	tell(ctx, entry, title, at)
+	return true, nil
+}
+
+// unreadReturned makes notices unread again (models/postgres/Follow), a seam
+// for the tests.
+var unreadReturned = followModel.UnreadReturned
+
+// noticeKeyPrefix starts an Inbox notice's feed key ("NOTICE|id|<id>",
+// business/Activity itemKey).
+const noticeKeyPrefix = "NOTICE|id|"
+
+// noticeIDs is the notices among a group's feed keys, by id. Pure.
+func noticeIDs(keys []string) []uuid.UUID {
+	var ids []uuid.UUID
+	for _, k := range keys {
+		if rest, ok := strings.CutPrefix(k, noticeKeyPrefix); ok {
+			if id, err := uuid.Parse(rest); err == nil {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
+}
+
+// tell sends an item that came due at `at` to its person's open apps, and a
+// push to their devices.
+func tell(ctx context.Context, item *model.SavedItem, title string, at time.Time) {
+	mqttBusiness.PublishMessageToUser(item.UserID.String(), mqttStruct.MESSAGE_SAVED_ITEM_DUE, DueNotice{
+		ID: item.ID.String(), Title: title, Link: item.Link, ItemType: item.ItemType, ItemID: item.ItemID, Keys: item.Keys,
+	})
+	push(ctx, item.UserID.String(), title, item.Link, "later:"+item.ID.String()+":"+at.UTC().Format(time.RFC3339))
 }
 
 // push wakes a closed or backgrounded app, and tells the desktop app, whose

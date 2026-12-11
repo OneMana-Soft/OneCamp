@@ -25,11 +25,13 @@ import (
 	"sync"
 	"time"
 
+	linkPreviewBusiness "github.com/akashc777/OneCamp/business/LinkPreview"
 	mqttBusiness "github.com/akashc777/OneCamp/business/Mqtt"
 	postDelete "github.com/akashc777/OneCamp/business/PostDelete"
 	refsBusiness "github.com/akashc777/OneCamp/business/Refs"
 	userBusiness "github.com/akashc777/OneCamp/business/User"
 	channelDomain "github.com/akashc777/OneCamp/domain/Channel"
+	messageDomain "github.com/akashc777/OneCamp/domain/Message"
 	postDomain "github.com/akashc777/OneCamp/domain/Post"
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
@@ -156,7 +158,9 @@ func (s *ChannelStream) Finalize(ctx context.Context, finalText string) (*Result
 
 	// Update the existing streamed post to its final text + index it. The final
 	// edit is broadcast unconditionally (force) so the answer can never be
-	// suppressed by the live-edit de-dupe.
+	// suppressed by the live-edit de-dupe. A card a channel admin took off
+	// while it streamed stays off (KeepOff).
+	finalHTML = linkPreviewBusiness.KeepOff(ctx, messageDomain.PostText, s.postUUID, finalHTML)
 	if err := s.writePost(ctx, finalHTML, false); err != nil {
 		return nil, err
 	}

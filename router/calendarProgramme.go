@@ -48,4 +48,5 @@ func mountCalendarProgramme(rt calendarRouters) {
 	mountCalendarFeeds(rt)      // basecamp-05: an admin's list of live links, and stopping one
 	mountCalendarSyncLedger(rt) // gcal-8 H1: an admin's ledger of every sync link, and breaking one
 	mountCalendarRooms(rt)      // gcal-6 head 1: rooms (Resource Directory)
+	mountCalendarTimeOff(rt)    // V-1705 H1: an admin sets someone's time off
 }

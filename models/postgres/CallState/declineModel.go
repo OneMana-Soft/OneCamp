@@ -8,6 +8,7 @@ import (
 	"context"
 	"time"
 
+	callStateDomain "github.com/akashc777/OneCamp/domain/CallState"
 	"github.com/akashc777/OneCamp/models/pgexec"
 	"github.com/google/uuid"
 )
@@ -20,12 +21,13 @@ func Decline(ctx context.Context, session, user uuid.UUID, at time.Time) (bool, 
 	return n == 1, err
 }
 
-// Declines answers who declined a call, first declined first, at most limit.
-func Declines(ctx context.Context, session uuid.UUID, limit int) ([]uuid.UUID, error) {
-	return pgexec.Query(ctx, `SELECT user_uuid FROM call_declines WHERE session_id = $1 ORDER BY declined_at, user_uuid LIMIT $2`,
+// Declines answers who declined a call, first declined first: all of them
+// (domain/CallState DeclinesQuery).
+func Declines(ctx context.Context, session uuid.UUID) ([]uuid.UUID, error) {
+	return pgexec.Query(ctx, callStateDomain.DeclinesQuery,
 		func(r pgexec.Row) (uuid.UUID, error) {
 			var id uuid.UUID
 			err := r.Scan(&id)
 			return id, err
-		}, session, limit)
+		}, session)
 }

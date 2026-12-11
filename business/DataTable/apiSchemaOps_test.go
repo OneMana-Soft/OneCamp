@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -94,7 +95,7 @@ func TestAFieldNamedTwiceInABatchIsRefused(t *testing.T) {
 // A fields or views op's refusal is the API's: the app's own refusal of what
 // was sent is the caller's to fix in its words (the app's controller answers
 // it 400), a store failure the server's (503), a field or view it hasn't got
-// a 404, and a locked view a 409.
+// the one 404, and a locked view a 409.
 func TestAFieldsOpSaysTheAppsRefusalInItsWords(t *testing.T) {
 	for _, c := range []struct {
 		err    error
@@ -105,14 +106,51 @@ func TestAFieldsOpSaysTheAppsRefusalInItsWords(t *testing.T) {
 		{errors.New("field name is too long"), http.StatusBadRequest, "invalid_argument", "field name is too long"},
 		{errPrimaryDeleted, http.StatusBadRequest, "invalid_argument", errPrimaryDeleted.Error()},
 		{storeFailed("failed to update field"), http.StatusServiceUnavailable, "unavailable", "the table couldn't be read or changed just now"},
-		{errFieldNotFound, http.StatusNotFound, "not_found", "there is no such field"},
-		{errViewNotFound, http.StatusNotFound, "not_found", "there is no such view"},
+		{errFieldNotFound, http.StatusNotFound, "not_found", nothingHere},
+		{errViewNotFound, http.StatusNotFound, "not_found", nothingHere},
 		{errViewLocked, http.StatusConflict, "locked", errViewLocked.Error()},
+		{lockedErr(lockedWords), http.StatusForbidden, "locked", v1api.Refuse(v1api.Seen, "").Message},
 	} {
-		e := asAPIError(t, schemaErr(context.Background(), uuid.Nil, Actor{}, c.err))
+		// A refusal goes out as it is, for the op's one pass (refusing).
+		err := schemaErr(c.err)
+		if isRefusal(err) {
+			err = refusalBy(err, func() (v1api.Sight, error) { return v1api.Seen, nil })
+		}
+		e := asAPIError(t, err)
 		if e.Status != c.status || e.Code != c.code || e.Message != c.words {
 			t.Errorf("%v answered %d %s %q, want %d %s %q", c.err, e.Status, e.Code, e.Message, c.status, c.code, c.words)
 		}
+	}
+}
+
+// lockedWords is an edit rule's refusal in its own words (editRules.go).
+const lockedWords = `The "Amount" column is locked: only cal edit it. ana (the table's owner) or an admin can change that.`
+
+// An edit rule's refusal through /v1 is the one Seen refusal coded "locked",
+// the rule's words its hint, and a Legacy route's answer keeps "locked": true
+// (a call naming no table is Seen without a read, as a create's is).
+func TestAnEditRulesRefusalIsTheSeenRefusalCodedLocked(t *testing.T) {
+	e, legacy := APIRefusal(context.Background(), uuid.Nil, Actor{}, lockedErr(lockedWords))
+	if e == nil {
+		t.Fatal("an edit rule's refusal answered nothing")
+	}
+	rec := httptest.NewRecorder()
+	v1api.WriteRefusal(rec, e, legacy)
+	var body struct {
+		Msg    string `json:"msg"`
+		Locked bool   `json:"locked"`
+		Error  struct {
+			Code string `json:"code"`
+			Hint string `json:"hint"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusForbidden || body.Error.Code != "locked" || body.Msg != v1api.Refuse(v1api.Seen, "").Message ||
+		body.Error.Hint != lockedWords || !body.Locked {
+		t.Errorf("an edit rule's refusal answered %d %s; want 403 locked, the Seen words as msg, the rule's words as the hint, locked: true",
+			rec.Code, rec.Body.String())
 	}
 }
 

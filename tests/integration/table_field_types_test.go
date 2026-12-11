@@ -190,7 +190,7 @@ func TestTableFieldTypes(t *testing.T) {
 			t.Errorf("after making Code the primary: %+v", fields)
 		}
 		// Links name a row by the primary.
-		r, err := dataTableBusiness.CreateRow(w.ctx, tb.Id, dataTableBusiness.RowInput{Values: map[string]interface{}{name.Id.String(): "Acme", code: "V-7"}}, w.people["amara"])
+		r, err := dataTableBusiness.CreateRow(w.ctx, tb.Id, dataTableBusiness.RowInput{Values: map[string]interface{}{name.Id.String(): "Acme", code: "VEN-7"}}, w.people["amara"])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -206,7 +206,7 @@ func TestTableFieldTypes(t *testing.T) {
 			}
 			var v map[string]interface{}
 			_ = json.Unmarshal([]byte(p.Values), &v)
-			if refs, _ := v[link].([]interface{}); len(refs) != 1 || refs[0].(map[string]interface{})["label"] != "V-7" {
+			if refs, _ := v[link].([]interface{}); len(refs) != 1 || refs[0].(map[string]interface{})["label"] != "VEN-7" {
 				t.Errorf("the link reads %v, want the vendor named by its code", v[link])
 			}
 		}

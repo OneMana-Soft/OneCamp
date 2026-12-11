@@ -15,7 +15,7 @@ import (
 
 	dataTableBusiness "github.com/akashc777/OneCamp/business/DataTable"
 	fieldTypes "github.com/akashc777/OneCamp/business/FieldTypes"
-	rowLedger "github.com/akashc777/OneCamp/business/RowLedger"
+	tableAccess "github.com/akashc777/OneCamp/business/TableAccess"
 	"github.com/akashc777/OneCamp/helpers"
 	tableModel "github.com/akashc777/OneCamp/models/postgres/DataTable"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
@@ -53,7 +53,7 @@ func tableActor(ctx context.Context, userUUID string) (context.Context, dataTabl
 	return ctx, dataTableBusiness.Actor{
 		UserID:  userInfo.UserPostgresInfo.Id,
 		IsAdmin: userInfo.UserPostgresInfo.IsAdmin && !helpers.ActsThroughToken(ctx),
-		Kind:    rowLedger.ActorAgent,
+		Kind:    dataTableBusiness.AIWriteKind(ctx),
 	}, nil
 }
 
@@ -661,11 +661,21 @@ func parseValuesParam(raw string) (map[string]interface{}, error) {
 // mapTableErr maps a DataTable business error to a friendly executor error,
 // with what was wrong, as the API says it, so an agent can put it right.
 func mapTableErr(err error, op string) error {
+	// An edit rule's refusal is said as it is: what is locked and who can
+	// change that (business/DataTable editRules.go).
+	if words, locked := tableAccess.RefusalWords(err); locked {
+		return fmt.Errorf("%s", words)
+	}
 	if dataTableBusiness.IsForbidden(err) {
 		return fmt.Errorf("you don't have access to this table")
 	}
 	if dataTableBusiness.IsNotFound(err) {
 		return fmt.Errorf("table not found")
+	}
+	// A check whose read failed carries the refusal's words, but nothing was
+	// refused: the table couldn't be read (V-1286).
+	if helpers.IsCheckFailed(err) {
+		return fmt.Errorf("failed to %s: the table couldn't be read just now, try again", op)
 	}
 	return fmt.Errorf("failed to %s: %v", op, err)
 }

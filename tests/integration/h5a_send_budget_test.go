@@ -5,7 +5,7 @@ package integration_test
 // H5A, chat send: the store calls one message makes. A DM's row and its
 // sender's read mark go to Postgres in one statement, and so do a channel
 // post's (today two each). The statements are counted on the project's own
-// pool through a pgx tracer (pgStatements, taskread_generation_test.go); the
+// pool through a goroutine-scoped tracer (integration.CountOwnStatements, ownwork.go); the
 // graph's calls through countingClient (dgraph_budgets_test.go).
 
 import (
@@ -39,14 +39,27 @@ import (
 )
 
 // sentSince is what the project's pool sent (BEGIN and COMMIT included) since
-// the last take, one line each. The tracer (pgStatements) and countPostgres,
-// which points the pool at it until t ends, are taskread_generation_test.go's.
-func sentSince(p *pgStatements) []string {
-	sent := p.take()
+// the last take, one line each. The counter (integration.CountOwnStatements),
+// which points the pool at it until t ends, is ownwork.go's.
+func sentSince(p *integration.OwnStatements) []string {
+	sent := p.Take()
 	for i, s := range sent {
 		sent[i] = strings.Join(strings.Fields(s), " ")
 	}
 	return sent
+}
+
+// sentOnPath is sentSince split as integration.OwnStatements.TakeOnPath splits
+// it: what the call sent before it returned, and what the work it handed off
+// (its notices, its search entry, its events) sent, whenever that ran.
+func sentOnPath(p *integration.OwnStatements) (onPath, handedOff []string) {
+	onPath, handedOff = p.TakeOnPath()
+	for _, sent := range [][]string{onPath, handedOff} {
+		for i, s := range sent {
+			sent[i] = strings.Join(strings.Fields(s), " ")
+		}
+	}
+	return onPath, handedOff
 }
 
 // writing is the statements that insert into any of tables.
@@ -135,10 +148,11 @@ func TestH5ADirectMessageWritesItsRowAndItsSendersReadMarkInOneStatement(t *test
 	send("<p>hello</p>")
 	helpers.SettleBackground(10 * time.Second)
 
-	pg := countPostgres(t, env.DSN)
+	pg := integration.CountOwnStatements(t, env.DSN)
 	graph := countingClient(t, dg.Endpoint)
 	created := send("<p>the numbers for Q4</p>")
-	sent, graphCalls := sentSince(pg), graph.n.Load()
+	sent, later := sentOnPath(pg)
+	graphCalls := graph.path.Load()
 	t.Logf("a DM before it returned: %d Postgres statements, %d graph calls:%s", len(sent), graphCalls, short(sent))
 
 	if w := writing(sent, "chats", "last_seen_chat"); len(w) != 1 {
@@ -147,6 +161,12 @@ func TestH5ADirectMessageWritesItsRowAndItsSendersReadMarkInOneStatement(t *test
 	if len(sent) > 1 || graphCalls > 1 {
 		t.Errorf("a DM took %d Postgres statements and %d graph calls before it returned, want at most 1 and 1", len(sent), graphCalls)
 	}
+	// The work it handed off is in no budget; once it has all run, the log
+	// shows all of it, so an N+1 moved into it is at least seen.
+	helpers.SettleBackground(10 * time.Second)
+	_, rest := sentOnPath(pg)
+	later = append(later, rest...)
+	t.Logf("and the work it handed off: %d Postgres statements, %d graph calls:%s", len(later), graph.n.Load()-graphCalls, short(later))
 	grouping := helpers.GetGroupingId(maya.String(), jonas.String())
 	var seen time.Time
 	if err := env.PG.QueryRow(`SELECT user_last_seen FROM last_seen_chat WHERE user_id = $1 AND grp_id = $2`, maya, grouping).Scan(&seen); err != nil {
@@ -182,10 +202,10 @@ func TestH5AChannelPostWritesItsRowAndItsSendersReadMarkInOneStatement(t *testin
 		t.Fatal(err)
 	}
 
-	pg := countPostgres(t, w.env.DSN)
+	pg := integration.CountOwnStatements(t, w.env.DSN)
 	before := time.Now()
 	made, err := draft.Commit(ctx)
-	sent := sentSince(pg)
+	sent, later := sentOnPath(pg)
 	if err != nil || made == nil {
 		t.Fatalf("post: %+v %v", made, err)
 	}
@@ -197,6 +217,11 @@ func TestH5AChannelPostWritesItsRowAndItsSendersReadMarkInOneStatement(t *testin
 	if len(sent) > 1 {
 		t.Errorf("a channel post took %d Postgres statements before it returned, want at most 1", len(sent))
 	}
+	// As a DM's: the work it handed off, all of it once it has run.
+	helpers.SettleBackground(10 * time.Second)
+	_, rest := sentOnPath(pg)
+	later = append(later, rest...)
+	t.Logf("and the work it handed off: %d Postgres statements:%s", len(later), short(later))
 	var seen time.Time
 	if err := w.env.PG.QueryRow(`SELECT user_last_seen FROM last_seen_channel WHERE user_id = $1 AND channel_id = $2`, w.people["ada"], w.channel).Scan(&seen); err != nil {
 		t.Fatalf("Ada's read mark: %v", err)
@@ -227,7 +252,7 @@ func TestH5ADurableDMAddsAndReleasesItsEventsInOneStatementEach(t *testing.T) {
 	w := newChatWorld(t)
 	integration.StubMqttClient(t)
 	ada := w.as(t, "ada")
-	pg := countPostgres(t, w.env.DSN)
+	pg := integration.CountOwnStatements(t, w.env.DSN)
 	w.send(t, ada, chatController.CreateChat, chatAdapter.ChatInfo{ToUuid: w.people["sam"].String(), TextHtml: "<p>the numbers for Q4</p>", ClientMsgID: "local-" + uuid.NewString()[:8]})
 	sent := sentSince(pg)
 	added, released := outboxWrites(sent)
@@ -237,8 +262,8 @@ func TestH5ADurableDMAddsAndReleasesItsEventsInOneStatementEach(t *testing.T) {
 	}
 }
 
-// graphQueries records the query of every graph call made through the
-// project's client.
+// graphQueries records the query of every graph call the test's own work
+// makes through the project's client (throughInterceptor).
 type graphQueries struct {
 	mu   sync.Mutex
 	sent []string
@@ -287,7 +312,7 @@ func TestH5ADMReadsItsRecipientWithoutTheirChannels(t *testing.T) {
 func TestH5AGroupMessageWritesItsRowAndReadMarkInOneStatementAtAnySize(t *testing.T) {
 	ctx := context.Background()
 	p := newDMPair(t)
-	pg := countPostgres(t, p.env.DSN)
+	pg := integration.CountOwnStatements(t, p.env.DSN)
 	graph := countingClient(t, p.dg.Endpoint)
 	// groupOf is Maya, Jonas and n-2 more people, in Postgres and the graph.
 	groupOf := func(n int) []*dgraphStruct.DgraphUser {
@@ -319,10 +344,12 @@ func TestH5AGroupMessageWritesItsRowAndReadMarkInOneStatementAtAnySize(t *testin
 			t.Fatalf("group of %d: opening it: %+v %v", n, created, err)
 		}
 		helpers.SettleBackground(10 * time.Second)
-		pg.take()
+		pg.Take()
 		graph.n.Store(0)
+		graph.path.Store(0)
 		created, err := chatBusiness.CreateChatForGroup(ctx, &chatAdapter.ChatInfo{TextHtml: "<p>the numbers for Q4</p>", GrpUuid: opened.GrpUuid}, &p.sender, nil, people)
-		sent, graphCalls := sentSince(pg), graph.n.Load()
+		sent, later := sentOnPath(pg)
+		graphCalls := graph.path.Load()
 		if err != nil || created == nil {
 			t.Fatalf("group of %d: send: %+v %v", n, created, err)
 		}
@@ -333,6 +360,11 @@ func TestH5AGroupMessageWritesItsRowAndReadMarkInOneStatementAtAnySize(t *testin
 		if len(sent) > 1 || graphCalls > 1 {
 			t.Errorf("group of %d: the message took %d Postgres statements and %d graph calls before it returned, want at most 1 and 1", n, len(sent), graphCalls)
 		}
+		// As a DM's: the work it handed off, all of it once it has run.
+		helpers.SettleBackground(10 * time.Second)
+		_, rest := sentOnPath(pg)
+		later = append(later, rest...)
+		t.Logf("group of %d: and the work it handed off: %d Postgres statements, %d graph calls:%s", n, len(later), graph.n.Load()-graphCalls, short(later))
 		var marks int
 		if err := p.env.PG.QueryRow(`SELECT count(*) FROM last_seen_chat WHERE grp_id = $1 AND user_id <> $2 AND user_last_seen >= $3`,
 			opened.GrpUuid, p.maya, created.ChatCreated).Scan(&marks); err != nil || marks != 0 {

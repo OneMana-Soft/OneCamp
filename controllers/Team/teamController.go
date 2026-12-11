@@ -7,7 +7,6 @@ import (
 	adapter "github.com/akashc777/OneCamp/adapter/Team"
 	auditBusiness "github.com/akashc777/OneCamp/business/AdminAudit"
 	demoGuard "github.com/akashc777/OneCamp/business/DemoGuard"
-	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	business "github.com/akashc777/OneCamp/business/Team"
 	userBusiness "github.com/akashc777/OneCamp/business/User"
 	"github.com/akashc777/OneCamp/controllers/httpx"
@@ -66,12 +65,8 @@ func CreateTeam(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if exists {
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "team name already exists",
-		})
+		helpers.WriteRefusal(w, business.TeamNameTaken(createTeamInfo.Name, false, nil))
 		return
-
 	}
 
 	dgraphTeam, err := business.CreateTeam(ctx, createTeamInfo.Name, &userInfo)
@@ -81,13 +76,10 @@ func CreateTeam(w http.ResponseWriter, r *http.Request) {
 			"controllers/CreateTeam Failed to create team err: %+v",
 			err)
 
-		// A duplicate name is the one failure here the user can act on, so it gets its own
-		// status and a message naming the team. The client renders msg verbatim.
-		if helpers.IsUniqueViolation(err) {
-			helpers.WriteJSON(w, http.StatusConflict, helpers.Envolope{
-				"msg":    "A team named \"" + createTeamInfo.Name + "\" already exists.",
-				"status": "failed",
-			})
+		// A duplicate name is the one failure here the user can act on: a 409
+		// name_taken naming the team (business/Team nameTaken.go). A team's
+		// name is unique among live teams (migration 619): a deleted one frees it.
+		if helpers.WriteRefusal(w, err) {
 			return
 		}
 
@@ -215,6 +207,9 @@ func UpdateTeamName(w http.ResponseWriter, r *http.Request) {
 		helpers.LogErrorWithContext(ctx,
 			"controllers/UpdateTeamName Failed to update team name err: %+v",
 			err)
+		if helpers.WriteRefusal(w, err) {
+			return
+		}
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
 			"msg": "Failed to update team name",
 			"err": err,
@@ -320,26 +315,18 @@ func AddMemberToTeam(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if err = principalBusiness.Unassignable(memberInfo, principalBusiness.Added); err != nil {
-		helpers.WriteWriteFailure(w, r, err, "Couldn't add them to the team.", "controllers/AddMemberToTeam")
-		return
-	}
 
 	err = auditBusiness.Recorded(r, "team.member.add", auditBusiness.CategorySecurity, "Added someone to a team",
 		auditBusiness.MembershipMeta("team", teamUUID.String(), dgraphTeamInfo.Name, memberInfo.Uuid), func() error {
-			return business.AddMemberToTeam(ctx, teamUUID, memberInfo.Uid, memberInfo.Uuid)
+			return business.AddLiveMemberToTeam(ctx, teamUUID, memberInfo)
 		})
 	if auditBusiness.RefusedUnrecorded(w, r, err, "controllers/AddMemberToTeam") {
 		return
 	}
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/AddMemberToTeam Failed to add member to team info err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to add member to team",
-			"err": err,
-		})
+		// Someone deactivated is answered 409 and a bot 400, in words that
+		// say why (principalBusiness.MayBeGiven).
+		helpers.WriteWriteFailure(w, r, err, "Couldn't add them to the team.", "controllers/AddMemberToTeam")
 		return
 	}
 
@@ -405,19 +392,15 @@ func AddAdminMemberToTeam(w http.ResponseWriter, r *http.Request) {
 
 	err = auditBusiness.Recorded(r, "team.admin.add", auditBusiness.CategorySecurity, "Made someone an admin of a team",
 		auditBusiness.MembershipMeta("team", teamUUID.String(), dgraphTeamInfo.Name, addMemberInfo.UserUuid), func() error {
-			return business.AddAdminMemberToTeam(ctx, teamUUID, dgraphTeamInfo.Members[0].Uid, addMemberInfo.UserUuid)
+			return business.AddAdminMemberToTeam(ctx, teamUUID, dgraphTeamInfo.Members[0])
 		})
 	if auditBusiness.RefusedUnrecorded(w, r, err, "controllers/AddAdminMemberToTeam") {
 		return
 	}
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/AddAdminMemberToTeam Failed to add admin member to team info err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to add member to team",
-			"err": err,
-		})
+		// Someone deactivated is answered 409 and someone from outside or a
+		// bot 400, in words that say why (principalBusiness.MayBeGiven).
+		helpers.WriteWriteFailure(w, r, err, "Couldn't make them an admin of the team.", "controllers/AddAdminMemberToTeam")
 		return
 	}
 
@@ -1006,11 +989,13 @@ func UnArchiveTeam(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
-			"controllers/UnArchiveTeam Failed to archive team err: %+v",
+			"controllers/UnArchiveTeam Failed to restore team err: %+v",
 			err)
+		if helpers.WriteRefusal(w, err) {
+			return
+		}
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to archive team",
-			"err": err,
+			"msg": "Couldn't restore the team. Try again.",
 		})
 		return
 	}

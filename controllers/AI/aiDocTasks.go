@@ -31,7 +31,8 @@ func FindDocActionItems(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "The request couldn't be read."})
 		return
 	}
-	res, err := business.ExtractDocActionItems(ctx, &userInfo, req.DocUUID)
+	// tz: a due day the doc states is that day where its reader is (V-1545).
+	res, err := business.ExtractDocActionItems(business.WithReaderZone(ctx, r.URL.Query().Get("tz")), &userInfo, req.DocUUID)
 	if err != nil {
 		if writeDocAccessError(w, err) {
 			return

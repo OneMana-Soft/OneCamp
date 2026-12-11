@@ -23,7 +23,7 @@ func TestWorkloadTimeOffShowsOnlyWhoseBusyTimesTheAskerMaySee(t *testing.T) {
 	prevSeen, prevAway := peopleSeenBy, awaySpans
 	t.Cleanup(func() { peopleSeenBy, awaySpans = prevSeen, prevAway })
 	var asker string
-	peopleSeenBy = func(_ context.Context, a string, people []string) ([]string, []string, error) {
+	peopleSeenBy = func(_ context.Context, a string, people []string, _ bool) ([]string, []string, error) {
 		asker = a
 		var seen, private []string
 		for _, p := range people {
@@ -49,7 +49,7 @@ func TestWorkloadTimeOffShowsOnlyWhoseBusyTimesTheAskerMaySee(t *testing.T) {
 		return out
 	}
 
-	got, err := awayShown(ctx, me, people, from, until, true, nil)
+	got, err := awayShown(ctx, me, false, people, from, until, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestWorkloadTimeOffShowsOnlyWhoseBusyTimesTheAskerMaySee(t *testing.T) {
 		s, e := start, end
 		graph = append(graph, &dgraphStruct.DgraphEvent{CreatedBy: &dgraphStruct.DgraphUser{Uuid: p}, StartTime: &s, EndTime: &e})
 	}
-	got, err = awayShown(ctx, me, people, from, until, false, graph)
+	got, err = awayShown(ctx, me, false, people, from, until, false, graph)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,10 +75,10 @@ func TestWorkloadTimeOffShowsOnlyWhoseBusyTimesTheAskerMaySee(t *testing.T) {
 		t.Fatalf("from the graph, for me: %v", o)
 	}
 
-	peopleSeenBy = func(context.Context, string, []string) ([]string, []string, error) {
+	peopleSeenBy = func(context.Context, string, []string, bool) ([]string, []string, error) {
 		return nil, nil, context.DeadlineExceeded
 	}
-	if got, err := awayShown(ctx, me, people, from, until, true, nil); err == nil {
+	if got, err := awayShown(ctx, me, false, people, from, until, true, nil); err == nil {
 		t.Fatalf("whose busy times show couldn't be read, yet time off came back: %+v", got)
 	}
 }

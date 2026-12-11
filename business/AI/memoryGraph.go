@@ -101,7 +101,7 @@ func formatGraphOwnedItemsForLLM(items []*dgraphStruct.DgraphMemoryItem) string 
 		}
 		due := ""
 		if it.DueAt != nil {
-			due = " — due " + it.DueAt.Format("2006-01-02")
+			due = " — due " + memoryDueDay(*it.DueAt).String()
 		}
 		sb.WriteString("- [" + label + "] " + line + where + due + "\n")
 	}
@@ -195,7 +195,7 @@ func writeGraphSection(sb *strings.Builder, heading string, items []*dgraphStruc
 		}
 		due := ""
 		if it.DueAt != nil {
-			due = " (due " + it.DueAt.Format("2006-01-02") + ")"
+			due = " (due " + memoryDueDay(*it.DueAt).String() + ")"
 		}
 		sb.WriteString("- " + line + owner + due + "\n")
 	}

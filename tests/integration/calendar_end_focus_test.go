@@ -26,6 +26,7 @@ import (
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	prefModels "github.com/akashc777/OneCamp/models/postgres/UserNotificationPreference"
 	"github.com/akashc777/OneCamp/tests/integration"
+	"github.com/google/uuid"
 )
 
 func TestEndFocusEndsFocusTimeStartedAnywhere(t *testing.T) {
@@ -60,7 +61,7 @@ func endFocusEndsFocusTimeStartedAnywhere(t *testing.T) {
 	meeting := add(sam, "Launch sync", "", now.Add(-15*time.Minute), now.Add(45*time.Minute), false)
 	later := add(sam, "Focus time", "", now.Add(3*time.Hour), now.Add(4*time.Hour), true)
 	rileys := add(riley, "Focus time", "", now.Add(-10*time.Minute), now.Add(50*time.Minute), true)
-	if until, err := prefModels.FocusUntilOf(sam.UserPostgresInfo.Id); err != nil || until == nil {
+	if until, err := focusUntilOf(sam.UserPostgresInfo.Id); err != nil || until == nil {
 		t.Fatalf("in focus time, Sam's focus_until is %v (%v); want its end", until, err)
 	}
 
@@ -71,13 +72,13 @@ func endFocusEndsFocusTimeStartedAnywhere(t *testing.T) {
 		t.Errorf("End ended %v; want Sam's two running focus blocks %v", got, want)
 	}
 
-	if until, err := prefModels.FocusUntilOf(sam.UserPostgresInfo.Id); err != nil || until != nil {
+	if until, err := focusUntilOf(sam.UserPostgresInfo.Id); err != nil || until != nil {
 		t.Errorf("after End, Sam's focus_until is %v (%v); want none", until, err)
 	}
 	if s, err := calendarBusiness.Statuses.StatusFor(ctx, sam.UserDgraphInfo.Uuid, time.Now()); err != nil || s.Kind == calendarBusiness.StatusFocus {
 		t.Errorf("after End, Sam's status is %+v (%v); want not in focus", s, err)
 	}
-	if until, err := prefModels.FocusUntilOf(riley.UserPostgresInfo.Id); err != nil || until == nil {
+	if until, err := focusUntilOf(riley.UserPostgresInfo.Id); err != nil || until == nil {
 		t.Errorf("Sam's End ended Riley's focus time: focus_until %v (%v)", until, err)
 	}
 
@@ -130,4 +131,11 @@ func endedBy(t *testing.T, rec *httptest.ResponseRecorder) []string {
 		t.Fatalf("End's answer %s: %v", rec.Body.String(), err)
 	}
 	return slices.Sorted(slices.Values(answer.Data.Ended))
+}
+
+// focusUntilOf is when the focus time id is in ends, read as the push gate
+// and HeldStatusOf read it (prefModels CalendarHoldOf).
+func focusUntilOf(id uuid.UUID) (*time.Time, error) {
+	h, err := prefModels.CalendarHoldOf(context.Background(), id)
+	return h.FocusUntil, err
 }

@@ -15,6 +15,7 @@ package business
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 
@@ -89,40 +90,44 @@ var restrictedTaskEvent = func(ctx context.Context, data map[string]interface{})
 // runs in its own goroutine with a panic guard so a misbehaving listener can
 // neither block nor crash the dispatch path. ctx is detached from the request
 // lifecycle so listener work isn't cancelled when the HTTP handler returns.
-func notifyEventListeners(ctx context.Context, eventType string, data map[string]interface{}) {
+// once is the event's own id when it can come again (DispatchDurable), else
+// "". An error says a listener hasn't heard it yet: run it again.
+func notifyEventListeners(ctx context.Context, eventType string, data map[string]interface{}, once string) error {
 	// Each event carries its own id, minted here once, so a listener that is
 	// handed the same event twice (the hand-off delivers at least once) can
 	// tell it is the same one: the rules engine runs a rule once per id.
 	data = withEventID(data)
 	// A process that runs no listeners (SERVICE_ROLE=api) hands the event to
 	// the workers, which do (eventHandoff.go).
-	if handOff(ctx, eventType, data) {
-		return
+	if handed, err := handOff(ctx, eventType, data, once); handed {
+		return err
 	}
-	listenerMu.RLock()
-	defer listenerMu.RUnlock()
-	if len(listeners) == 0 {
-		return
+	ls := currentListeners()
+	if len(ls) == 0 {
+		return nil
 	}
 	// The listeners are the work the event sets off, never the read that
 	// dispatched it: a GET's event (a first sign-in joining the default
-	// channels) decides who may see a task from the rows (taskread.Detached).
-	detached := taskread.Detached(ctx)
-	restricted := restrictedTaskEvent(detached, data)
-	for i, l := range listeners {
-		if restricted && (i >= len(seesRestricted) || !seesRestricted[i]) {
-			continue
-		}
-		l := l
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					helpers.MessageLogs.ErrorLog.Printf("Webhook/eventListener panic recovered (event %s): %v", eventType, r)
-				}
-			}()
-			l(detached, eventType, data)
-		}()
+	// channels) decides who may see a task from the rows (taskread.Detached),
+	// and an event dispatched under the server's own read (a background read)
+	// reaches no listener with it, as on the workers and through the Work
+	// Feed's Outbox, where it never crosses (helpers.Marks): a listener that
+	// reads in the background says so where it reads.
+	detached := helpers.WithoutSystemRead(taskread.Detached(ctx))
+	// Each listener the event goes to is claimed before any runs, so it hears
+	// the event once however often it comes (listenerClaims.go).
+	// One goroutine waits on them and settles their claims once all have
+	// returned; the caller doesn't wait.
+	run, held := claimed(detached, once, toHear(ls, restrictedTaskEvent(detached, data)))
+	if len(run) > 0 {
+		helpers.GoSafeNamed("business/Webhook/eventListeners:hear", func() {
+			hear(detached, once, run, eventType, data, "business/Webhook/eventListeners:notify")
+		})
 	}
+	if held > 0 {
+		return fmt.Errorf("event %s: %d of its listeners: %w", once, held, errListenerHeld)
+	}
+	return nil
 }
 
 // withTheEventID is data, copied, with id as its event_id: a durable

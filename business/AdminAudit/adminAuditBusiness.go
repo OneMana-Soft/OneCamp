@@ -291,30 +291,66 @@ func RecordForPrincipal(
 	actorEmail, actorKind, action, category, summary string,
 	metadata map[string]interface{},
 ) error {
+	entry, err := principalEntry(ctx, PrincipalRow{ActorID: actorID, ActorEmail: actorEmail, ActorKind: actorKind,
+		Action: action, Category: category, Summary: summary, Metadata: metadata})
+	if err != nil {
+		return err
+	}
+	return auditModel.Insert(ctx, entry)
+}
+
+// PrincipalRow is one row for RecordAllForPrincipal: RecordForPrincipal's
+// arguments. Metadata must already be redacted.
+type PrincipalRow struct {
+	ActorID                                          *uuid.UUID
+	ActorEmail, ActorKind, Action, Category, Summary string
+	Metadata                                         map[string]interface{}
+}
+
+// RecordAllForPrincipal is RecordForPrincipal for several rows at once, for
+// one action that touched many things (a bulk change refused in several
+// projects): one hand-over to the chain's writer, so the rows join the chain
+// together and in order, and it waits until every one is written. A row with
+// no actor kind refuses them all, before any is handed over. None is nil.
+func RecordAllForPrincipal(ctx context.Context, rows []PrincipalRow) error {
+	entries := make([]*auditModel.AuditEntry, 0, len(rows))
+	for _, r := range rows {
+		e, err := principalEntry(ctx, r)
+		if err != nil {
+			return err
+		}
+		entries = append(entries, e)
+	}
+	return auditModel.InsertAll(ctx, entries)
+}
+
+// principalEntry is r as the chain's writer takes it. Pure but for the
+// context's initiator.
+func principalEntry(ctx context.Context, r PrincipalRow) (*auditModel.AuditEntry, error) {
 	// Required rather than inferred. This path has no session to read, so
 	// whether a person or an agent acted is knowledge only the caller has, and
 	// defaulting it would put a confident value in a compliance record on the
 	// strength of a guess.
-	if actorKind != ActorHuman && actorKind != ActorAgent && actorKind != ActorSystem {
-		return fmt.Errorf("audit: actor kind must be %q, %q or %q, got %q",
-			ActorHuman, ActorAgent, ActorSystem, actorKind)
+	if r.ActorKind != ActorHuman && r.ActorKind != ActorAgent && r.ActorKind != ActorSystem {
+		return nil, fmt.Errorf("audit: actor kind must be %q, %q or %q, got %q",
+			ActorHuman, ActorAgent, ActorSystem, r.ActorKind)
 	}
 	entry := &auditModel.AuditEntry{
-		Action:     action,
-		Category:   category,
-		Summary:    truncate(summary, 1024),
-		ActorID:    actorID,
-		ActorEmail: actorEmail,
-		ActorKind:  actorKind,
+		Action:     r.Action,
+		Category:   r.Category,
+		Summary:    truncate(r.Summary, 1024),
+		ActorID:    r.ActorID,
+		ActorEmail: r.ActorEmail,
+		ActorKind:  r.ActorKind,
 	}
 	// What started this, from the context, so every row an agent run writes
 	// carries the answer without each call site being told. See initiator.go.
-	metadata = stampInitiator(ctx, actorKind, metadata)
+	metadata := stampInitiator(ctx, r.ActorKind, r.Metadata)
 	if metadata != nil {
 		if b, err := json.Marshal(metadata); err == nil {
 			s := string(b)
 			entry.Metadata = &s
 		}
 	}
-	return auditModel.Insert(ctx, entry)
+	return entry, nil
 }

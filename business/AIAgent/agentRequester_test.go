@@ -29,6 +29,7 @@ func TestTheSponsorsOwnReachIsNeverLent(t *testing.T) {
 		"gmail_search":          "only Sana can ask me to use their connected accounts",
 		"gmail_send":            "only Sana can ask me to use their connected accounts",
 		"calendar_list_events":  "only Sana can ask me to use their calendar",
+		"calendar_find_time":    "only Sana can ask me to use their calendar",
 		"calendar_create_event": "only Sana can ask me to use their calendar",
 		"github_list_prs":       "only Sana can ask me to use their connected accounts",
 		"github_list_issues":    "only Sana can ask me to use their connected accounts",

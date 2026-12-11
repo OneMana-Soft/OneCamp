@@ -27,6 +27,7 @@ import (
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
 	boardBusiness "github.com/akashc777/OneCamp/business/Board"
 	guestBusiness "github.com/akashc777/OneCamp/business/Guest"
+	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	boardDomain "github.com/akashc777/OneCamp/domain/Board"
 	departedDomain "github.com/akashc777/OneCamp/domain/Departed"
 	docDomain "github.com/akashc777/OneCamp/domain/Doc"
@@ -69,7 +70,7 @@ type Person struct {
 var (
 	departedPeople = departedModel.ListDeparted
 	departedOne    = departedModel.Departed
-	activeMember   = departedModel.ActiveMember
+	onlyMembers    = principalBusiness.OnlyMembers
 	docsOwned      = docDomain.DocsOwnedBy
 	docCounts      = docDomain.DocsOwnedCounts
 	linkCounts     = guestModel.CountLiveByPeople
@@ -266,7 +267,7 @@ func HandOver(ctx context.Context, admin accessBusiness.Subject, from, to uuid.U
 	if gone == nil {
 		return m, ErrNotDeparted
 	}
-	ok, _, err := activeMember(ctx, to)
+	ok, err := onlyMembers(ctx, []string{to.String()})
 	if err != nil {
 		return m, err
 	}

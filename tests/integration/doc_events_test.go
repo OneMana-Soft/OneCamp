@@ -40,6 +40,7 @@ import (
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	threadBusiness "github.com/akashc777/OneCamp/business/Thread"
 	settingsController "github.com/akashc777/OneCamp/controllers/Settings"
+	readStateDomain "github.com/akashc777/OneCamp/domain/ReadState"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/firebaseInit"
 	"github.com/akashc777/OneCamp/initializers/opensearchInit"
@@ -350,8 +351,12 @@ func TestDocEventsTellTheRightPeopleOnce(t *testing.T) {
 		if found == nil || found.Title != "Launch notes" || !found.CanOpen || found.Actor == nil || found.Actor.EmailID != "" {
 			t.Fatalf("reader1's inbox: %+v", page.Activities)
 		}
-		// The sidebar's unread count has it too.
-		if n, err := lastSeenActivityBusiness.GetTotalUnreadActivityCount(ctx, w.uids["reader1"], w.people["reader1"]); err != nil || n < 1 {
+		// The sidebar's unread count has it too, since reader1's last look.
+		marks, err := readStateDomain.Marks(ctx, w.people["reader1"])
+		if err != nil {
+			t.Fatalf("reader1's read marks: %v", err)
+		}
+		if n, err := lastSeenActivityBusiness.GetTotalUnreadActivityCount(ctx, w.uids["reader1"], w.people["reader1"], marks.Activity); err != nil || n < 1 {
 			t.Errorf("reader1's unread count is %d (%v), want the notice in it", n, err)
 		}
 		// Taken off the doc: the item stays, untitled.

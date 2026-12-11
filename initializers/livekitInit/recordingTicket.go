@@ -42,6 +42,9 @@ const (
 	RecorderTokenTTL = 2 * time.Minute
 	// stagePurpose names the key tickets are sealed under (helpers.Seal).
 	stagePurpose = "onecamp.recording-stage.v1"
+	// RecorderIdentityPrefix begins every recorder's identity in a room
+	// (RecorderToken): no member's graph uid or guest's identity begins so.
+	RecorderIdentityPrefix = "recorder-"
 )
 
 // stageTicket is what a ticket carries: its room, the nonce the room keeps
@@ -133,16 +136,24 @@ func recorderGrant(room string) *lka.VideoGrant {
 }
 
 // RecorderToken mints the recorder's token for a room (recorderGrant), as an
-// egress with an identity of its own, for RecorderTokenTTL. LiveKit lists it
-// hidden and as an egress, so it is no one in the call (IsPerson).
-func (s *LiveKitServiceStruct) RecorderToken(room string) (string, error) {
+// egress with an identity of its own, for RecorderTokenTTL, and answers that
+// identity too: the recorder's board token names it (business/LiveKit's
+// RecorderBoard), so it opens the board only while this recorder is in the
+// room. LiveKit lists it hidden and as an egress, so it is no one in the call
+// (IsPerson).
+func (s *LiveKitServiceStruct) RecorderToken(room string) (token, identity string, err error) {
 	id := make([]byte, 6)
 	if _, err := rand.Read(id); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return s.accessToken(recorderGrant(room), "recorder-"+hex.EncodeToString(id), "", RecorderTokenTTL).
+	identity = RecorderIdentityPrefix + hex.EncodeToString(id)
+	token, err = s.accessToken(recorderGrant(room), identity, "", RecorderTokenTTL).
 		SetKind(livekit.ParticipantInfo_EGRESS).
 		ToJWT()
+	if err != nil {
+		return "", "", err
+	}
+	return token, identity, nil
 }
 
 // RecorderServerURL is the LiveKit server the recorder dials: the one this

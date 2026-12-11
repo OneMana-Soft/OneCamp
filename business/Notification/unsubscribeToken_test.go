@@ -43,11 +43,11 @@ func TestANotificationWithoutAnUnsubscribeTokenIsNotSent(t *testing.T) {
 	dm := Event{Type: EventChatDM, Title: "ana sent you a message", SkipOnlineCheck: true, DedupKeyParts: []string{uuid.NewString()}}
 	ctx := context.Background()
 
-	if dispatchPrepared(ctx, dm, ben, on("")) || len(queued) != 0 {
+	if dispatchPrepared(ctx, dm, ben, on(""), nil) || len(queued) != 0 {
 		t.Fatalf("a DM with no unsubscribe token was queued (%d)", len(queued))
 	}
 
-	if !dispatchPrepared(ctx, dm, ben, on("tok-ben")) || len(queued) != 1 {
+	if !dispatchPrepared(ctx, dm, ben, on("tok-ben"), nil) || len(queued) != 1 {
 		t.Fatalf("a DM with its token wasn't queued (%d)", len(queued))
 	}
 	var meta map[string]any
@@ -56,7 +56,7 @@ func TestANotificationWithoutAnUnsubscribeTokenIsNotSent(t *testing.T) {
 	}
 
 	reminder := Event{Type: EventCalendarReminder, Title: "Stand-up in 10 minutes", Requested: true, SkipOnlineCheck: true, DedupKeyParts: []string{uuid.NewString()}}
-	if !dispatchPrepared(ctx, reminder, ben, &prefModels.UserNotificationPreference{}) || len(queued) != 2 {
+	if !dispatchPrepared(ctx, reminder, ben, &prefModels.UserNotificationPreference{}, nil) || len(queued) != 2 {
 		t.Fatalf("a reminder they asked for, with no row, wasn't queued (%d)", len(queued))
 	}
 }

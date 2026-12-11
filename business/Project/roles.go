@@ -30,6 +30,7 @@ import (
 	"maps"
 	"time"
 
+	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	sweepBusiness "github.com/akashc777/OneCamp/business/Sweep"
 	workAccess "github.com/akashc777/OneCamp/business/WorkAccess"
 	domain "github.com/akashc777/OneCamp/domain/Project"
@@ -37,6 +38,7 @@ import (
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	roleModel "github.com/akashc777/OneCamp/models/postgres/ProjectRole"
+	workRoleModel "github.com/akashc777/OneCamp/models/postgres/WorkRole"
 	"github.com/google/uuid"
 )
 
@@ -46,6 +48,8 @@ var ErrNotInProject = errors.New("they aren't in this project")
 // Seams for tests: the role rows and the admin edge.
 var (
 	setRow        = roleModel.Set
+	setCustomRow  = roleModel.SetCustom
+	liveRole      = workRoleModel.Get
 	deleteRow     = roleModel.Delete
 	rowsOf        = roleModel.Roles
 	rowsOfMany    = roleModel.RolesOfMany
@@ -56,6 +60,9 @@ var (
 	// invalidateMemberships drops a person's cached profile, which lists
 	// their projects (search and the sidebar read it).
 	invalidateMemberships = userDomain.InvalidateUserMemberships
+	// mayBeGiven is the one member check (principalBusiness.MayBeGiven),
+	// asked of someone given a higher role.
+	mayBeGiven = principalBusiness.MayBeGiven
 )
 
 // SetRole gives someone in the project a role: the row first, then the
@@ -63,6 +70,23 @@ var (
 // projectUID the project's graph uid, person their graph node (uid and
 // uuid), and adminEdge whether they are on the project's admin edge now.
 func SetRole(ctx context.Context, by uuid.UUID, projectUUID uuid.UUID, projectUID string, person *dgraphStruct.DgraphUser, adminEdge bool, to workAccess.Role) error {
+	return setRole(ctx, by, projectUUID, projectUID, person, adminEdge, to, nil)
+}
+
+// SetCustomRole is SetRole with one of the workspace's own roles (jira-14):
+// the row holds the role's floor and carries the role, which adds to it
+// (business/WorkAccess). It is given only to a live member of the workspace,
+// as a raise is, whatever they held: it adds what a lower role lacks. A role
+// removed before its row is written is workRoleModel.ErrNotFound.
+func SetCustomRole(ctx context.Context, by uuid.UUID, projectUUID uuid.UUID, projectUID string, person *dgraphStruct.DgraphUser, adminEdge bool, custom *workRoleModel.Role) error {
+	if custom == nil {
+		return workRoleModel.ErrNotFound
+	}
+	return setRole(ctx, by, projectUUID, projectUID, person, adminEdge, workAccess.FloorOf(custom.Adds), custom)
+}
+
+// setRole is SetRole and SetCustomRole: to, carrying custom when there is one.
+func setRole(ctx context.Context, by uuid.UUID, projectUUID uuid.UUID, projectUID string, person *dgraphStruct.DgraphUser, adminEdge bool, to workAccess.Role, custom *workRoleModel.Role) error {
 	if person == nil || person.Uid == "" {
 		return ErrNotInProject
 	}
@@ -70,7 +94,32 @@ func SetRole(ctx context.Context, by uuid.UUID, projectUUID uuid.UUID, projectUI
 	if err != nil {
 		return ErrNotInProject
 	}
-	if err := setRow(ctx, projectUUID, who, string(to), by); err != nil {
+	// A role above the one they hold is given only to a live member of the
+	// workspace (mayBeGiven); a role taken down, or kept, asks nothing.
+	raised := custom != nil
+	if !raised {
+		if raised, err = raises(ctx, projectUUID, who, adminEdge, to); err != nil {
+			return err
+		}
+	}
+	if raised {
+		if err := mayBeGiven(ctx, person, principalBusiness.Promoted); err != nil {
+			return err
+		}
+	}
+	if custom != nil {
+		changed, err := setCustomRow(ctx, projectUUID, who, string(to), custom.ID, by)
+		if err != nil {
+			return err
+		}
+		// Nothing written is someone who holds it already, or a role removed since it was read
+		// (CR-870 a): that one changes nothing more, the admin edge included, and says it's gone.
+		if !changed {
+			if _, err := liveRole(ctx, custom.ID); err != nil {
+				return err
+			}
+		}
+	} else if err := setRow(ctx, projectUUID, who, string(to), by); err != nil {
 		return err
 	}
 	switch {
@@ -90,9 +139,27 @@ func SetRole(ctx context.Context, by uuid.UUID, projectUUID uuid.UUID, projectUI
 	return nil
 }
 
+// raises is whether to is above the role someone holds in a project now, as
+// FillRoles reads it: the lower of the admin edge's and their row's.
+func raises(ctx context.Context, projectUUID, who uuid.UUID, adminEdge bool, to workAccess.Role) (bool, error) {
+	now := workAccess.RoleMember
+	if adminEdge {
+		now = workAccess.RoleAdmin
+	}
+	rows, err := rowsOf(ctx, projectUUID)
+	if err != nil {
+		return false, err
+	}
+	if row, ok := workAccess.ParseRole(rows[who].Role); ok {
+		now = workAccess.Lower(now, row)
+	}
+	return workAccess.Lower(to, now) != to, nil
+}
+
 // FillRoles sets each listed member's ProjectRole on p (read with its members
 // flagged IsAdmin from its admins), as Work Access decides it: the lower of
-// the graph's and their row's.
+// the graph's and their row's, and the custom role they hold there
+// (ProjectCustomRole), read with the rows.
 func FillRoles(ctx context.Context, p *dgraphStruct.DgraphProject) error {
 	if p == nil {
 		return nil
@@ -113,9 +180,14 @@ func FillRoles(ctx context.Context, p *dgraphStruct.DgraphProject) error {
 		if m.IsAdmin {
 			role = workAccess.RoleAdmin
 		}
+		m.ProjectCustomRole = nil
 		if mid, err := uuid.Parse(m.Uuid); err == nil {
-			if row, ok := workAccess.ParseRole(rows[mid]); ok {
+			if row, ok := workAccess.ParseRole(rows[mid].Role); ok {
 				role = workAccess.Lower(role, row)
+				// Their custom role holds where its row's role does.
+				if role == row && rows[mid].Custom != uuid.Nil {
+					m.ProjectCustomRole = &dgraphStruct.ProjectCustomRole{ID: rows[mid].Custom.String(), Name: rows[mid].CustomName}
+				}
 			}
 		}
 		m.ProjectRole = string(role)

@@ -47,6 +47,52 @@ func responseOf(a Answer) (string, bool) {
 	return "", false
 }
 
+// answerStands is whether an answer given at respondedAt is for the time the
+// event has (V-816): it stands when the event's time was never set by a
+// change (timesSetAt nil, as every event before 617) or when it was given at
+// or after the time was last set. An answer from before reads as awaiting
+// for the new time, and so does one with no time given (respondedAt nil, as
+// guests moved from the old store): it predates any move. The one rule:
+// every reader comes to it through standingAnswer. Pure.
+func answerStands(respondedAt, timesSetAt *time.Time) bool {
+	return timesSetAt == nil || respondedAt != nil && !respondedAt.Before(*timesSetAt)
+}
+
+// standingAnswer is a guest of row (an event, an override, or an instance
+// made from its series) as their answer stands for row's time: an answer
+// given before row's time last moved reads as needs_action, the answer kept
+// as Earlier. The organiser's own answer always stands. Pure.
+func standingAnswer(row *models.Event, g models.Attendee) models.Attendee {
+	if g.Response == responseNeedsAction || g.UserID != nil && *g.UserID == row.CreatedBy || answerStands(g.RespondedAt, row.TimesSetAt) {
+		return g
+	}
+	g.Earlier = &models.EarlierAnswer{Response: g.Response}
+	if g.RespondedAt != nil {
+		at := *g.RespondedAt
+		g.Earlier.At = &at
+	}
+	g.Response = responseNeedsAction
+	return g
+}
+
+// standingAnswers is guests as their answers stand for row's time
+// (standingAnswer), sharing guests when every answer stands. Pure.
+func standingAnswers(row *models.Event, guests []models.Attendee) []models.Attendee {
+	var out []models.Attendee
+	for i, g := range guests {
+		if kept := standingAnswer(row, g); kept.Earlier != nil {
+			if out == nil {
+				out = slices.Clone(guests)
+			}
+			out[i] = kept
+		}
+	}
+	if out == nil {
+		return guests
+	}
+	return out
+}
+
 // cleanAddress is an address as a guest is kept by: the address alone, in
 // lower case, and the name it came with ("Alex Kim <alex@example.org>"); or
 // an error said in words. Pure.
@@ -148,9 +194,12 @@ func (s *service) invitable(ctx context.Context, organiser uuid.UUID, wanted []G
 				activeIDs = appendUUIDs(activeIDs, u.Uuid)
 			}
 		}
-		// A guest is a row of event_attendees, which names an account:
-		// someone the graph knows and Postgres doesn't can't be one.
-		accounts, err := s.store.known(ctx, activeIDs)
+		// A guest named by account is a member now (the one member check,
+		// principalBusiness.MembersAmong, through the store): not an app's
+		// bot, an outside person's account or someone deactivated in
+		// Postgres whose graph write hasn't landed. Anyone else comes by
+		// address, as the rule above says.
+		accounts, err := s.store.membersNow(ctx, activeIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -250,6 +299,14 @@ func occurrenceKey(series uuid.UUID, rid time.Time) string {
 // the series' answers, said in the log.
 func (s *service) withAnswers(ctx context.Context, rows []instance, guests map[uuid.UUID][]models.Attendee) map[string][]models.Attendee {
 	out := make(map[string][]models.Attendee, len(rows))
+	// Every occurrence's answers as they stand for its own time (V-816):
+	// its row's (a single event's, an override's, or the series' a made
+	// instance carries).
+	defer func() {
+		for _, inst := range rows {
+			out[inst.ref] = standingAnswers(inst.Event, out[inst.ref])
+		}
+	}()
 	var series []uuid.UUID
 	var rids []time.Time
 	for _, inst := range rows {
@@ -414,7 +471,9 @@ func (s *service) Nudge(ctx context.Context, who *model.UserInfo, id string) (in
 	var asked []models.Attendee
 	var people []uuid.UUID
 	var emails []string
-	for _, g := range guests {
+	// Who hasn't answered is as their answers stand for this occurrence's
+	// time (V-816): a move's reset guests are asked again too.
+	for _, g := range s.withAnswers(ctx, []instance{inst}, map[uuid.UUID][]models.Attendee{owner.ID: guests})[inst.ref] {
 		if g.Response != responseNeedsAction || (g.NudgedAt != nil && now.Sub(*g.NudgedAt) < nudgeEvery) {
 			continue
 		}

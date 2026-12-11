@@ -127,11 +127,3 @@ func TestDisplayName(t *testing.T) {
 		t.Fatalf("expected empty, got %q", got)
 	}
 }
-
-func TestMinTime(t *testing.T) {
-	a := mondayUTC()
-	b := a.Add(time.Hour)
-	if !minTime(a, b).Equal(a) || !minTime(b, a).Equal(a) {
-		t.Fatal("minTime should return the earlier time regardless of order")
-	}
-}

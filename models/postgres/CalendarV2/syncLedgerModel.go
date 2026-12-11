@@ -15,11 +15,13 @@ import (
 
 // SyncLedgerRow is one link of the ledger: the link, how many of its
 // person's changes the provider refused (calendar_sync_refusals), and how
-// many of their calendar.sync outbox entries died.
+// many of their calendar.sync outbox entries died, and how many of its sync
+// conflicts are open.
 type SyncLedgerRow struct {
-	Link      SyncLink
-	Refusals  int
-	DeadSends int
+	Link          SyncLink
+	Refusals      int
+	DeadSends     int
+	OpenConflicts int
 }
 
 // SyncLedgerFilter is a page of the ledger: a state and a provider ("" for
@@ -31,7 +33,7 @@ type SyncLedgerFilter struct {
 
 func scanSyncLedgerRow(s pgexec.Row) (SyncLedgerRow, error) {
 	var r SyncLedgerRow
-	err := s.Scan(syncLinkFields(&r.Link, &r.Refusals, &r.DeadSends)...)
+	err := s.Scan(syncLinkFields(&r.Link, &r.Refusals, &r.DeadSends, &r.OpenConflicts)...)
 	return r, err
 }
 

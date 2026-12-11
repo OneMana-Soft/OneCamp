@@ -54,8 +54,8 @@ func TestARowWrittenComesBackAsARead(t *testing.T) {
 
 	// The row's open comments, as the threads store would count them.
 	counts := rowCommentCounts
-	rowCommentCounts = func(context.Context, []string) (map[string]int, error) {
-		return map[string]int{row.Id.String(): 2}, nil
+	rowCommentCounts = func(context.Context, []string) (map[string]map[string]int, error) {
+		return map[string]map[string]int{row.Id.String(): {"": 2}}, nil
 	}
 	t.Cleanup(func() { rowCommentCounts = counts })
 

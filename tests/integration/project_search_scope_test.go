@@ -29,8 +29,12 @@ import (
 
 	"github.com/google/uuid"
 
+	chatAdapter "github.com/akashc777/OneCamp/adapter/Chat"
 	aiBusiness "github.com/akashc777/OneCamp/business/AI"
+	conversationBusiness "github.com/akashc777/OneCamp/business/Conversation"
 	projectBusiness "github.com/akashc777/OneCamp/business/Project"
+	aiController "github.com/akashc777/OneCamp/controllers/AI"
+	chatController "github.com/akashc777/OneCamp/controllers/Chat"
 	globalSearchController "github.com/akashc777/OneCamp/controllers/GlobalSearch"
 	v1Controller "github.com/akashc777/OneCamp/controllers/V1"
 	commentDomain "github.com/akashc777/OneCamp/domain/Comment"
@@ -43,6 +47,7 @@ import (
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	openSearchStruct "github.com/akashc777/OneCamp/models/openSearch"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
+	memoryModels "github.com/akashc777/OneCamp/models/postgres/WorkspaceMemory"
 	ai "github.com/akashc777/OneCamp/services/AI"
 	"github.com/akashc777/OneCamp/tests/integration"
 )
@@ -210,12 +215,184 @@ func TestSearchFindsAProjectsWorkOnlyForItsPeople(t *testing.T) {
 			}
 			return out
 		}
+		// What the tool itself finds in one of its sections: Workspace is
+		// what it recalls by meaning from the embeddings index, Memory what
+		// the assistant kept from conversations; the names the global search
+		// matched are a section of their own and never count here.
+		// toolFindsIn runs it in c, which may carry who else asked for the run.
+		toolFindsIn := func(c context.Context, who, query, section string) string {
+			t.Helper()
+			out, _, err := tool(c, ai.ProposedAction{ToolName: "search_workspace", Params: map[string]string{"query": query}}, people[who].String())
+			if err != nil {
+				t.Fatalf("search_workspace as %s: %v", who, err)
+			}
+			return toolSection(out, section)
+		}
+		toolFinds := func(who, query, section string) string {
+			t.Helper()
+			return toolFindsIn(ctx, who, query, section)
+		}
+		// A question that names nothing in the plan, so only meaning finds its task.
+		const byMeaning = "redundancy paperwork"
+		// The assistant's search as the app asks it, with the reader's profile.
+		unified := func(who, query string) string {
+			t.Helper()
+			raw, _ := json.Marshal(map[string]string{"query": query})
+			rec := httptest.NewRecorder()
+			aiController.UnifiedSearch(rec, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(raw)).WithContext(as(who)))
+			return rec.Body.String()
+		}
+		// What its Workspace group finds: what was written, recalled from the
+		// embeddings index by meaning. The plan's task is there as indexing it
+		// puts it, under the plan.
+		indexEmbedding(t, map[string]any{"content_type": "task", "content_uuid": plan.String(), "task_uuid": plan.String(), "project_uuid": layoffs.String(),
+			"content_text": "Severance letters: " + planDesc, "author_name": "maya", "created_date": now})
+		workspace := func(who string) string {
+			t.Helper()
+			var body struct {
+				Data aiBusiness.UnifiedSearchResponse `json:"data"`
+			}
+			out := unified(who, "severance")
+			if err := json.Unmarshal([]byte(out), &body); err != nil {
+				t.Fatalf("the assistant's search as %s: %v\n%s", who, err, out)
+			}
+			for _, g := range body.Data.Groups {
+				if g.Source == aiBusiness.UnifiedSourceWorkspace {
+					hits, _ := json.Marshal(g.Hits)
+					return string(hits)
+				}
+			}
+			t.Fatalf("the assistant's search as %s has no Workspace group:\n%s", who, out)
+			return ""
+		}
+		if got := workspace("maya"); !strings.Contains(got, plan.String()) {
+			t.Fatalf("Maya's workspace search doesn't find the plan's task: %s", got)
+		}
+		if got := found(workspace("tom")); len(got) != 0 {
+			t.Errorf("Tom's workspace search finds %v", got)
+		}
 		if out := ask("maya"); !strings.Contains(out, plan.String()) {
 			t.Fatalf("Maya's assistant doesn't find the plan's task:\n%s", out)
 		}
 		if out := ask("tom"); strings.Contains(out, plan.String()) || strings.Contains(out, "Severance letters") {
 			t.Errorf("Tom's assistant finds the plan's task:\n%s", out)
 		}
+		// By meaning, the tool answers as /ai/search does: Priya, in the plan
+		// but not its task's author, finds the task; Tom, never in the plan,
+		// never does.
+		if got := toolFinds("priya", byMeaning, "Docs, tasks, projects and channels"); strings.Contains(got, plan.String()) {
+			t.Fatalf("%q names the plan's task, so it can't test meaning:\n%s", byMeaning, got)
+		}
+		if got := toolFinds("priya", byMeaning, "Workspace"); !strings.Contains(got, plan.String()) {
+			t.Errorf("Priya's assistant, in the plan, doesn't find its task by meaning:\n%s", got)
+		}
+		if got := toolFinds("tom", byMeaning, "Workspace"); strings.Contains(got, plan.String()) || strings.Contains(got, "Severance letters") {
+			t.Errorf("Tom's assistant finds the plan's task by meaning:\n%s", got)
+		}
+		// Maya's agent, in the plan, asked for by someone else keeps only what
+		// both can see: asked by Tom, never in the plan, it finds no plan task
+		// by meaning; asked by Priya, in the plan, it does.
+		askedBy := func(asker string) context.Context {
+			return ai.WithRunRequester(ctx, people[asker].String(), people["maya"].String())
+		}
+		if got := toolFindsIn(askedBy("tom"), "maya", byMeaning, "Workspace"); strings.Contains(got, plan.String()) || strings.Contains(got, "Severance letters") {
+			t.Errorf("Maya's agent, asked by Tom, finds the plan's task by meaning:\n%s", got)
+		}
+		if got := toolFindsIn(askedBy("priya"), "maya", byMeaning, "Workspace"); !strings.Contains(got, plan.String()) {
+			t.Errorf("Maya's agent, asked by Priya in the plan, doesn't find its task by meaning:\n%s", got)
+		}
+		// Taken off the plan, Priya's next search through the assistant no
+		// longer finds its task, by name or by what it says; put back, the
+		// next subtest starts from her in it.
+		if got := workspace("priya"); !strings.Contains(got, plan.String()) {
+			t.Fatalf("Priya's workspace search, in the plan, doesn't find its task: %s", got)
+		}
+		if out := ask("priya"); !strings.Contains(out, plan.String()) {
+			t.Fatalf("Priya's assistant, in the plan, doesn't find its task:\n%s", out)
+		}
+		if err := projectBusiness.RemoveMemberFromProject(ctx, uids["priya"], people["priya"].String(), uids["layoffs"], layoffs.String()); err != nil {
+			t.Fatal(err)
+		}
+		if out := ask("priya"); strings.Contains(out, plan.String()) || strings.Contains(out, "Severance letters") {
+			t.Errorf("Priya's assistant, taken off the plan, still finds its task:\n%s", out)
+		}
+		for _, who := range []string{"priya", "tom"} {
+			if got := toolFinds(who, byMeaning, "Workspace"); strings.Contains(got, plan.String()) || strings.Contains(got, "Severance letters") {
+				t.Errorf("%s's assistant, out of the plan, finds its task by meaning:\n%s", who, got)
+			}
+		}
+		if got := found(workspace("priya")); len(got) != 0 {
+			t.Errorf("Priya's workspace search, taken off the plan, still finds %v", got)
+		}
+		if got := found(workspace("tom")); len(got) != 0 {
+			t.Errorf("Tom's workspace search finds %v after Priya's removal", got)
+		}
+		if err := projectBusiness.AddMemberToProject(ctx, layoffs, uids["priya"], people["priya"].String()); err != nil {
+			t.Fatal(err)
+		}
+
+		// What was said in a group is for the group's people. Priya leaves a
+		// group of four, and her next search through the assistant no longer
+		// finds it. The search reads her profile as the auth middleware does,
+		// cached (as() over Redis): the cached profile lists her groups, and
+		// the assistant's memory of what was said in them is scoped by it.
+		t.Run("someone who leaves a group stops finding what was said in it", func(t *testing.T) {
+			integration.SetupRedis(t)
+			sam := uuid.New()
+			exec(`INSERT INTO users (id, email_id, username, display_name, created_at, updated_at) VALUES ($1, 'sam@acme.test', 'sam', 'sam', NOW(), NOW())`, sam)
+			samUID := dg.Mutate(t, map[string]any{"uid": "_:sam", "dgraph.type": "User", "user_uuid": sam.String(), "user_name": "sam", "user_deleted_at": live})["sam"]
+			raw, _ := json.Marshal(chatAdapter.ChatInfo{Participants: []string{uids["maya"], uids["tom"], uids["priya"], samUID}, TextHtml: "<p>Kickoff</p>"})
+			rec := httptest.NewRecorder()
+			chatController.CreateGroupChat(rec, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(raw)).WithContext(as("maya")))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("Maya starts the group: %d %s", rec.Code, rec.Body.String())
+			}
+			grp, err := helpers.GenerateGroupID([]string{people["maya"].String(), people["tom"].String(), people["priya"].String(), sam.String()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// As the assistant keeps it from a message there.
+			said := "The offsite venue is booked for March"
+			if _, err := memoryModels.Upsert(ctx, memoryModels.UpsertInput{Kind: memoryModels.KindDecision, Content: said, ChatGrpID: grp,
+				SourceType: memoryModels.SourceChat, Confidence: 80, DedupHash: memoryModels.DedupHash(memoryModels.KindDecision, said, "", "", grp)}); err != nil {
+				t.Fatal(err)
+			}
+			lookUp := func(who string) string { return unified(who, "offsite venue") }
+			if out := lookUp("priya"); !strings.Contains(out, said) {
+				t.Fatalf("Priya, in the group, doesn't find what was said there:\n%s", out)
+			}
+			// The assistant's own tool answers the same: a member finds what
+			// was said there, someone never in the group never does.
+			nia := uuid.New()
+			exec(`INSERT INTO users (id, email_id, username, display_name, created_at, updated_at) VALUES ($1, 'nia@acme.test', 'nia', 'nia', NOW(), NOW())`, nia)
+			dg.Mutate(t, map[string]any{"uid": "_:nia", "dgraph.type": "User", "user_uuid": nia.String(), "user_name": "nia", "user_deleted_at": live})
+			people["nia"] = nia
+			if got := toolFinds("priya", "offsite venue", "Memory"); !strings.Contains(got, said) {
+				t.Errorf("Priya's assistant, in the group, doesn't find what was said there:\n%s", got)
+			}
+			if got := toolFinds("nia", "offsite venue", "Memory"); strings.Contains(got, said) {
+				t.Errorf("Nia's assistant, never in the group, finds what was said there:\n%s", got)
+			}
+			priya := as("priya").Value(helpers.UserInfoContextKey).(userModels.UserInfo)
+			if err := conversationBusiness.Leave(as("priya"), &priya, conversationBusiness.Ref{Kind: conversationBusiness.KindGroup, ID: grp}); err != nil {
+				t.Fatalf("Priya leaves the group: %v", err)
+			}
+			if out := lookUp("priya"); strings.Contains(out, said) {
+				t.Errorf("Priya's assistant, out of the group, still finds what was said there:\n%s", out)
+			}
+			if out := lookUp("tom"); !strings.Contains(out, said) {
+				t.Errorf("Tom, still in the group, no longer finds what was said there:\n%s", out)
+			}
+			if got := toolFinds("priya", "offsite venue", "Memory"); strings.Contains(got, said) {
+				t.Errorf("Priya's assistant's tool, out of the group, still finds what was said there:\n%s", got)
+			}
+			if got := toolFinds("tom", "offsite venue", "Memory"); !strings.Contains(got, said) {
+				t.Errorf("Tom's assistant's tool, still in the group, doesn't find what was said there:\n%s", got)
+			}
+			if got := toolFinds("nia", "offsite venue", "Memory"); strings.Contains(got, said) {
+				t.Errorf("Nia's assistant, never in the group, finds what was said there:\n%s", got)
+			}
+		})
 	})
 
 	t.Run("someone taken off the project stops finding it", func(t *testing.T) {
@@ -231,4 +408,24 @@ func TestSearchFindsAProjectsWorkOnlyForItsPeople(t *testing.T) {
 			}
 		}
 	})
+}
+
+// toolSection is one "## <label>" section of what search_workspace answers the
+// model with: its lines up to the next section, or "" when it has none.
+func toolSection(out, label string) string {
+	head := "## " + label + "\n"
+	var start int
+	switch {
+	case strings.HasPrefix(out, head):
+		start = len(head)
+	case strings.Contains(out, "\n"+head):
+		start = strings.Index(out, "\n"+head) + 1 + len(head)
+	default:
+		return ""
+	}
+	rest := out[start:]
+	if end := strings.Index(rest, "\n## "); end >= 0 {
+		return rest[:end+1]
+	}
+	return rest
 }

@@ -38,7 +38,7 @@ func TestAPersonsChannelsAreTheirOwn(t *testing.T) {
 	integration.SetupRedis(t)
 	integration.StubMqttClient(t)
 	// A profile's read asks the call server whether the two people are in a
-	// call (business/User GetDmCallStatus); with no server it panics.
+	// call (business/LiveKit IsCallActive).
 	integration.SetupLiveKit(t)
 	dg := integration.SetupDgraph(t)
 

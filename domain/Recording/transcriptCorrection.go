@@ -39,6 +39,7 @@ func readerHome() string {
 			recording_obj_key
 			recording_deleted_at
 			recording_event
+			` + recordingStarter + `
 			recording_transcript_count: count(recording_transcript)
 			recording_channel {
 				ch_name

@@ -136,10 +136,24 @@ func TestARoutesPolicyIsAskedAtEachRequest(t *testing.T) {
 func TestEveryPolicyIsListed(t *testing.T) {
 	r := withStore(t, &store{values: map[string]string{GuestLinkMaxDays.Key: "14"}})
 	all := r.ListAll(context.Background())
-	// Nine of the docs' and projects' programmes, chat P3's three, and the
-	// calendar's two.
-	if len(all) != len(specs) || len(all) != 14 {
+	// Nine of the docs' and projects' programmes, chat P3's three, chat B28's
+	// join lines, chat P4's link previews, chat B25b's custom emoji switch, the calendar's two, and asana-14's
+	// six field rules (each unset at "editors", today's people:
+	// TestFieldPoliciesAreListedScopedAndDefaultToEditors).
+	if len(all) != len(specs) || len(all) != 23 {
 		t.Fatalf("listed %d", len(all))
+	}
+	fields := 0
+	for _, in := range all {
+		if strings.HasPrefix(in.Key, "projects.fields.") {
+			fields++
+			if in.Value != "editors" || in.IsSet {
+				t.Errorf("%s: %+v, want unset at editors", in.Key, in)
+			}
+		}
+	}
+	if fields != 6 {
+		t.Errorf("%d field rules listed, want 6", fields)
 	}
 	for _, in := range all {
 		if in.Key == GuestLinkMaxDays.Key && (in.Value != 14 || !in.IsSet || *in.Max != 3650) {

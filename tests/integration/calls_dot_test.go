@@ -29,7 +29,6 @@ import (
 
 	callControlBusiness "github.com/akashc777/OneCamp/business/CallControl"
 	callStateBusiness "github.com/akashc777/OneCamp/business/CallState"
-	channelBusiness "github.com/akashc777/OneCamp/business/Channel"
 	liveKitBusiness "github.com/akashc777/OneCamp/business/LiveKit"
 	userController "github.com/akashc777/OneCamp/controllers/User"
 	"github.com/akashc777/OneCamp/helpers"
@@ -107,10 +106,7 @@ func dotIs(t *testing.T, ctx context.Context, channel string, who *dgraphStruct.
 	t.Helper()
 	listingCaughtUp(t, ctx, append([]string{channel}, rooms...)...)
 	liveKitBusiness.CallRoomsChanged()
-	header, err := channelBusiness.GetChannelCallActiveStatus(ctx, channel)
-	if err != nil {
-		t.Fatalf("%s: the channel's header dot: %v", when, err)
-	}
+	header := liveKitBusiness.IsCallActive(ctx, channel)
 	var info userModels.UserInfo
 	info.UserPostgresInfo.Id = uuid.MustParse(who.Uuid)
 	info.UserDgraphInfo = dgraphStruct.DgraphUser{Uid: who.Uid, Uuid: who.Uuid}

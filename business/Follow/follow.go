@@ -20,8 +20,11 @@ package business
 import (
 	"context"
 	"errors"
+	taskDomain "github.com/akashc777/OneCamp/domain/Task"
+	"github.com/akashc777/OneCamp/helpers"
 
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
+	businessComment "github.com/akashc777/OneCamp/business/Comment"
 	docBusiness "github.com/akashc777/OneCamp/business/Doc"
 	docDomain "github.com/akashc777/OneCamp/domain/Doc"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
@@ -67,6 +70,11 @@ var (
 	getFollow   = followModels.GetFollow
 	setFollow   = followModels.SetFollow
 	clearFollow = followModels.ClearFollow
+	// A task's read rule as it stands (domain/Task MayRead, restricted tasks
+	// included; a deleted task, or one in a deleted project, has no reader)
+	// and auto-follow's one write.
+	taskReaders  = taskDomain.LiveReaders
+	followIfNone = followModels.FollowIfNone
 )
 
 // Get is the person's follow on the thing.
@@ -96,6 +104,11 @@ func Set(ctx context.Context, who accessBusiness.Subject, kind, resourceUUID, mo
 	if err != nil {
 		return State{}, err
 	}
+	if join, ok := joinerOf(kind); ok {
+		if err := join(ctx, me, resourceUUID); err != nil {
+			return State{}, err
+		}
+	}
 	if err := setFollow(ctx, me, kind, resourceUUID, mode); err != nil {
 		return State{}, err
 	}
@@ -114,39 +127,55 @@ func Clear(ctx context.Context, who accessBusiness.Subject, kind, resourceUUID s
 	return State{ResourceKind: kind, ResourceUUID: resourceUUID, Mode: def, Default: def}, nil
 }
 
-// defaultFor decides whether the person may follow the thing at all (they must
-// be able to open it, through the Access Resolver) and what they follow with no
-// choice made.
+// defaultFor decides whether the person may follow the thing at all, and what
+// they follow with no choice made, by the rule its kind registered
+// (RegisterKind): docs' own (docRule), tasks' (taskRule), a table's rows', a
+// chat thread's (business/ChatThread), and any after them.
 func defaultFor(ctx context.Context, who accessBusiness.Subject, kind, resourceUUID string) (uuid.UUID, string, error) {
 	me, err := uuid.Parse(who.UserUUID)
 	if err != nil {
 		return uuid.Nil, "", ErrNotFound
 	}
-	if kind != accessBusiness.KindDoc {
+	rule, ok := kindRule(kind)
+	if !ok {
 		return uuid.Nil, "", ErrUnknownKind
 	}
 	if _, err := uuid.Parse(resourceUUID); err != nil {
 		return uuid.Nil, "", ErrNotFound
 	}
-	d, err := resolve(ctx, who, accessBusiness.Resource{Kind: kind, UUID: resourceUUID})
-	switch {
-	case errors.Is(err, docBusiness.ErrNotFound) || errors.Is(err, docBusiness.ErrDocDeleted):
-		return uuid.Nil, "", ErrNotFound
-	case err != nil:
-		return uuid.Nil, "", err
-	case d.Deleted || d.Level < accessBusiness.LevelView:
-		return uuid.Nil, "", ErrNotFound
-	case d.Owner || d.Level >= accessBusiness.LevelEdit:
-		return me, ModeMentions, nil
-	}
-	doc, err := docPeople(ctx, resourceUUID)
+	def, err := rule(ctx, who, resourceUUID)
 	if err != nil {
 		return uuid.Nil, "", err
 	}
-	if tookPart(doc, me.String()) {
-		return me, ModeMentions, nil
+	return me, def, nil
+}
+
+func init() { RegisterKind(accessBusiness.KindDoc, docRule) }
+
+// docRule is who may follow a doc (they must be able to open it, through the
+// Access Resolver) and what they follow with no choice made: "replies and
+// mentions" for whoever takes part, and "none" for everyone else.
+func docRule(ctx context.Context, who accessBusiness.Subject, resourceUUID string) (string, error) {
+	d, err := resolve(ctx, who, accessBusiness.Resource{Kind: accessBusiness.KindDoc, UUID: resourceUUID})
+	switch {
+	case errors.Is(err, docBusiness.ErrNotFound) || errors.Is(err, docBusiness.ErrDocDeleted):
+		return "", ErrNotFound
+	case err != nil:
+		return "", err
+	case d.Deleted || d.Level < accessBusiness.LevelView:
+		return "", ErrNotFound
+	case d.Owner || d.Level >= accessBusiness.LevelEdit:
+		return ModeMentions, nil
 	}
-	return me, ModeNone, nil
+	doc, err := docPeople(ctx, resourceUUID)
+	if err != nil {
+		return "", err
+	}
+	// As the person's id is written once parsed (defaultFor parsed it).
+	if me, _ := uuid.Parse(who.UserUUID); tookPart(doc, me.String()) {
+		return ModeMentions, nil
+	}
+	return ModeNone, nil
 }
 
 // tookPart is whether someone takes part in a doc: made it, may edit it, or has
@@ -169,4 +198,72 @@ func tookPart(doc *dgraphStruct.DgraphDoc, userUUID string) bool {
 		}
 	}
 	return false
+}
+
+func init() {
+	RegisterKind(accessBusiness.KindTask, taskRule)
+	businessComment.RegisterTaskFollower(AutoFollowTask)
+}
+
+// taskRule is who may follow a task (someone who may read it now: domain/Task
+// MayRead through taskReaders, restricted tasks included; a deleted task, or
+// one in a deleted project, is not there for anyone, as the lists drop it)
+// and what they follow with no choice made: nothing. A task is followed by choice or by taking part
+// (AutoFollowTask), never by default.
+func taskRule(ctx context.Context, who accessBusiness.Subject, resourceUUID string) (string, error) {
+	readers, err := taskReaders(ctx, resourceUUID, []string{who.UserUUID})
+	if err != nil {
+		return "", err
+	}
+	if !readers[who.UserUUID] {
+		return "", ErrNotFound
+	}
+	return ModeNone, nil
+}
+
+// AutoFollowTask follows the task, Linear's way, for whoever took part in it:
+// modes is each person's mode by user uuid ("all" for a commenter, "mentions"
+// for someone mentioned). Only those who may read it now follow it (their
+// read is asked, never assumed), in one write that leaves any row already
+// there as it is, so an unfollow (a kept "none") is never undone. A quiet
+// write (an import, a sync, the demo seed: helpers.Quiet) follows nobody. A
+// failure is logged; it never fails what called it.
+func AutoFollowTask(ctx context.Context, taskUUID string, modes map[string]string) {
+	if helpers.Quiet(ctx) || len(modes) == 0 {
+		return
+	}
+	people := make([]string, 0, len(modes))
+	for p := range modes {
+		people = append(people, p)
+	}
+	readers, err := taskReaders(ctx, taskUUID, people)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "business/AutoFollowTask Failed to read who may read task %s: %+v", taskUUID, err)
+		return
+	}
+	follow := map[uuid.UUID]string{}
+	for p, mode := range modes {
+		if id, err := uuid.Parse(p); err == nil && readers[p] {
+			follow[id] = mode
+		}
+	}
+	if len(follow) == 0 {
+		return
+	}
+	if err := followIfNone(ctx, accessBusiness.KindTask, taskUUID, follow); err != nil {
+		helpers.LogErrorWithContext(ctx, "business/AutoFollowTask Failed to follow task %s: %+v", taskUUID, err)
+	}
+}
+
+// FollowMentioned is AutoFollowTask for the people a save of a task's words
+// newly names (ids): each follows it with "mentions" when they may read it
+// now, whether or not they were told of the mention (a muted project, a
+// mention told once before). A new comment names its mentions the same way
+// (business/Comment), with its writer's "all" in the same write.
+func FollowMentioned(ctx context.Context, taskUUID string, ids []string) {
+	modes := make(map[string]string, len(ids))
+	for _, id := range ids {
+		modes[id] = ModeMentions
+	}
+	AutoFollowTask(ctx, taskUUID, modes)
 }

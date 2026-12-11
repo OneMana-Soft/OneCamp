@@ -39,6 +39,7 @@ import (
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	workflowModel "github.com/akashc777/OneCamp/models/postgres/Workflow"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Action types supported by a workflow.
@@ -83,6 +84,9 @@ type WorkflowAction struct {
 	// ask_agent: the AI teammate asked (its principal's user id); empty asks
 	// the workspace's assistant.
 	AgentID string `json:"agent_id,omitempty"`
+	// set_cells: the cells written to the row a table's rule is about, by
+	// field id (rowTrigger.go); a nil value clears its cell.
+	Cells map[string]interface{} `json:"cells,omitempty"`
 }
 
 // compiledWorkflow is the cached, ready-to-match form of a workflow row.
@@ -103,6 +107,10 @@ type compiledWorkflow struct {
 	outcome string
 	// A project rule's project ("" for a workspace workflow).
 	projectID string
+	// A table rule's table ("" for every other rule), and for row_created
+	// how the row must have been made ("" any; rowTrigger.go).
+	tableID string
+	source  string
 	// loc is the rule's zone (trigger_config "tz", saved from the browser of
 	// whoever set it; UTC when it has none): where its due dates are days and
 	// its schedule keeps time.
@@ -130,6 +138,8 @@ type triggerEvent struct {
 	targetUserUUID string            // the user an ephemeral reply targets
 	vars           map[string]string // template substitutions for reply text
 	taskID         string            // the task a task trigger is about
+	tableID        string            // the table a row trigger is about
+	rowID          string            // the row a row trigger is about
 	eventKey       string            // what makes this event's run one run (runs.go)
 }
 
@@ -138,6 +148,8 @@ func (ev triggerEvent) subjectID() string {
 	switch {
 	case ev.taskID != "":
 		return ev.taskID
+	case ev.rowID != "":
+		return ev.rowID
 	case ev.postUUID != "":
 		return ev.postUUID
 	}
@@ -208,6 +220,10 @@ var engineTriggers = []string{
 	workflowModel.TriggerTaskArrived,
 	// A task's approval request answered (business/Approvals).
 	workflowModel.TriggerApprovalDecided,
+	// A table's rows made or changed (business/DataTable's
+	// table.rows.changed; rowTrigger.go).
+	workflowModel.TriggerRowCreated,
+	workflowModel.TriggerRowChanged,
 }
 
 // IsEngineTrigger reports whether a trigger type is actively evaluated by the
@@ -243,11 +259,25 @@ func reload(ctx context.Context) error {
 		}
 		next[trig] = compiled
 	}
+	// A table's rules test cells; a checkbox's are read as its type says
+	// (markTicks), from the fields of every table they test, in one read.
+	rowRules := append(append([]*compiledWorkflow{}, next[workflowModel.TriggerRowCreated]...), next[workflowModel.TriggerRowChanged]...)
+	if tables := tablesRead(rowRules); len(tables) > 0 {
+		ticks, err := tickFields(ctx, tables)
+		if err != nil {
+			return err
+		}
+		markTicks(rowRules, ticks)
+	}
 	regMu.Lock()
 	byTrigger = next
 	regMu.Unlock()
 	return nil
 }
+
+// tickFields is which of these tables' fields are checkboxes, by id; a seam
+// for tests.
+var tickFields = workflowModel.TickFields
 
 // candidatesFor returns the cached workflows for a trigger type (read-locked).
 func candidatesFor(trigger string) []*compiledWorkflow {
@@ -308,8 +338,9 @@ func compile(w *workflowModel.Workflow) (*compiledWorkflow, error) {
 	}
 	var fieldCfg struct {
 		Fields []string `json:"fields"`
+		Source string   `json:"source"`
 	}
-	if w.TriggerType == workflowModel.TriggerTaskFieldChanged && strings.TrimSpace(w.TriggerConfig) != "" {
+	if (w.TriggerType == workflowModel.TriggerTaskFieldChanged || isRowTrigger(w.TriggerType)) && strings.TrimSpace(w.TriggerConfig) != "" {
 		if err := json.Unmarshal([]byte(w.TriggerConfig), &fieldCfg); err != nil {
 			return nil, fmt.Errorf("bad trigger config json: %w", err)
 		}
@@ -370,6 +401,8 @@ func compile(w *workflowModel.Workflow) (*compiledWorkflow, error) {
 		formID:      formID,
 		outcome:     outcome,
 		projectID:   projectID,
+		tableID:     tableIDOf(w),
+		source:      fieldCfg.Source,
 		conditions:  conds,
 		elseActions: elseActions,
 		id:          w.Id,
@@ -387,8 +420,10 @@ func compile(w *workflowModel.Workflow) (*compiledWorkflow, error) {
 
 // handleEvent is the event-bus listener. It maps a workspace event to the
 // trigger kind it satisfies, then runs every matching workflow. Runs in its own
-// goroutine (the dispatcher detaches + panic-guards it).
+// goroutine (the dispatcher detaches + panic-guards it). Every rule hears the
+// event on asItsMaker's context, never on the writer's.
 func handleEvent(ctx context.Context, eventType string, data map[string]interface{}) {
+	ctx = asItsMaker(ctx)
 	switch eventType {
 	case "post.created":
 		handleMessagePosted(ctx, data)
@@ -410,7 +445,30 @@ func handleEvent(ctx context.Context, eventType string, data map[string]interfac
 		handleTaskEvent(ctx, workflowModel.TriggerApprovalDecided, data)
 	case triageBusiness.ArrivedEvent:
 		handleTaskEvent(ctx, workflowModel.TriggerTaskArrived, data)
+	case rowsChangedEvent:
+		handleRowEvent(ctx, data)
 	}
+}
+
+// asItsMaker is the context a rule hears an event on: a fresh one that keeps
+// only the event's trace and the action it is one of (helpers.WithOrigin), an
+// id that carries no rights, so what the rule runs of one bulk change make
+// Urgent is told together (business/Task urgent.go). A rule runs as its maker
+// (loadActor, readRowRun), never as whoever made the change it heard: in
+// process the dispatcher hands on the writer's request context, so without
+// this an API token's mark would take an admin maker's rights away
+// (business/DataTable ActorFor), the token's agent would be named on the
+// rule's writes (the table ledger) and their source would be the API
+// (business/WorkFeed), and a second person, an API call's change id or a
+// quiet or data-move mark would reach them too. The event's data says what
+// happened, in process and on the workers a hand-off gives it to
+// (business/Webhook eventHandoff.go) alike.
+func asItsMaker(ctx context.Context) context.Context {
+	fresh := trace.ContextWithSpanContext(context.Background(), trace.SpanContextFromContext(ctx))
+	if o, ok := helpers.OriginOf(ctx); ok {
+		fresh = helpers.WithOrigin(fresh, o)
+	}
+	return fresh
 }
 
 // handleMessagePosted runs message_posted workflows whose channel scope +

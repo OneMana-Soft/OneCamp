@@ -27,9 +27,12 @@ func CreateOrUpdateLastSeenActivity(ctx context.Context, userID uuid.UUID) (err 
 // sets it from its init; until then there are none to count).
 var UnreadNotices func(ctx context.Context, userUUID string, since time.Time) (uint64, error)
 
-func GetTotalUnreadActivityCount(ctx context.Context, userDgraphId string, userID uuid.UUID) (totalCount uint64, err error) {
+// GetTotalUnreadActivityCount is how much of the Inbox arrived since the
+// person last looked (since: their last look, which the caller has read; zero
+// when they never opened it).
+func GetTotalUnreadActivityCount(ctx context.Context, userDgraphId string, userID uuid.UUID, since time.Time) (totalCount uint64, err error) {
 
-	totalCount, err = domain.GetTotalUnreadActivityCount(ctx, userDgraphId, userID)
+	totalCount, err = domain.GetTotalUnreadActivityCount(ctx, userDgraphId, userID, since)
 
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
@@ -40,10 +43,8 @@ func GetTotalUnreadActivityCount(ctx context.Context, userDgraphId string, userI
 
 	// The inbox's notices count as unread too, since the person last looked.
 	if UnreadNotices != nil {
-		if seen, serr := domain.GetLastSeenActivityByUserId(ctx, userID); serr == nil {
-			if n, nerr := UnreadNotices(ctx, userID.String(), seen); nerr == nil {
-				totalCount += n
-			}
+		if n, nerr := UnreadNotices(ctx, userID.String(), since); nerr == nil {
+			totalCount += n
 		}
 	}
 

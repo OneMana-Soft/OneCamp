@@ -48,9 +48,16 @@ func EndDueGrants(ctx context.Context) error {
 	return first
 }
 
-// endGrant takes one ended grant away, then forgets its end.
+// endGrant takes one ended grant away, then forgets its end. A kind other
+// than a doc takes it away by its registered ender (RegisterEnder).
 func endGrant(ctx context.Context, e *accessModels.Expiry) error {
 	if e.ResourceKind != KindDoc {
+		if end, ok := enderFor(e.ResourceKind); ok {
+			// Gone for good: nothing left to take away.
+			if err := end(ctx, e.ResourceUUID.String(), e.PrincipalKind, e.PrincipalUUID.String()); err != nil && !errors.Is(err, ErrNotFound) {
+				return err
+			}
+		}
 		return accessModels.Ended(ctx, *e)
 	}
 	doc := e.ResourceUUID.String()

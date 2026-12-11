@@ -54,5 +54,5 @@ func ringChatCall(ctx context.Context, e resourceEventBusiness.Event) {
 		return
 	}
 	title, body := chatCallPush(caller.DisplayName(), e.ResourceKind == "group")
-	sendChatCallNotification(title, body, caller.Uuid, grpID, caller.DisplayName(), caller.ProfileKey)
+	sendChatCallNotification(resourceEventBusiness.CallRingID(e.ResourceKind, grpID, e.Data["session"]), title, body, caller.Uuid, grpID, caller.DisplayName(), caller.ProfileKey)
 }

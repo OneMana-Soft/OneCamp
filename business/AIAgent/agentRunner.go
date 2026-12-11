@@ -1401,7 +1401,7 @@ func RunAgent(ctx context.Context, agent *model.AiAgent, triggerSource, prompt s
 				steps = append(steps, step)
 				messages = append(messages,
 					ai.ChatMessage{Role: "assistant", Content: cleanText},
-					ai.ChatMessage{Role: "user", Content: noWriteCorrection},
+					ai.ChatMessage{Role: "user", Content: ai.NoWriteCorrection},
 				)
 				helpers.LogInfoWithContext(ctx,
 					"agentRunner: run %s claimed a change with no write tool having succeeded; asked it to correct or perform the action", runID)

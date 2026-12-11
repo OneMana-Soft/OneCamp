@@ -212,7 +212,7 @@ type batchBuild func(ctx context.Context, actor Actor, table uuid.UUID, keys bat
 func serveBatch(ctx context.Context, call v1api.Call, route string, build batchBuild) (any, error) {
 	creates, updates, deletes, err := batchLists(call.Args)
 	if err != nil {
-		return nil, schemaErr(ctx, uuid.Nil, Actor{}, err)
+		return nil, schemaErr(err)
 	}
 	member, table, err := tableCall(ctx, call)
 	if err != nil {
@@ -230,12 +230,20 @@ func serveBatch(ctx context.Context, call v1api.Call, route string, build batchB
 	steps, err := build(ctx, actor, table, keys, creates, updates, deletes)
 	if err != nil {
 		rec.Forget(ctx) // nothing began
-		return nil, schemaErr(ctx, table, actor, err)
+		return nil, schemaErr(err)
 	}
 	audit := func(ctx context.Context, s batchStep, done itemDone, action string) error {
 		return auditItem(ctx, actor, route, key, table, s, done, action)
 	}
-	return runSteps(ctx, rec, steps, audit, func(err error) error { return schemaErr(ctx, table, actor, err) })
+	// An item's refusal is said by what the member may know of the table,
+	// read once for the whole batch (onceSight).
+	sees := onceSight(ctx, actor, table)
+	return runSteps(ctx, rec, steps, audit, func(err error) error {
+		if isRefusal(err) {
+			return refusalBy(err, sees)
+		}
+		return schemaErr(err)
+	})
 }
 
 // runSteps checks a batch whole, then applies it item by item: an item the

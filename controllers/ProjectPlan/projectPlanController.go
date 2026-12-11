@@ -23,7 +23,6 @@ import (
 const (
 	denied     = "Only the project's admins and the members who post its updates can change its plan."
 	deniedLead = "Only the project's admins choose its lead."
-	archived   = "This project is archived, so its plan stays as it was."
 )
 
 // answer writes err: a Refusal in its words (400), a project deleted a moment
@@ -64,7 +63,10 @@ func GetPlan(w http.ResponseWriter, r *http.Request) {
 // SetPlan is POST /project/{project_uuid}/plan: a change to the plan (its
 // parts as business/ProjectPlan's Change), answered with the plan as it now
 // is. Choosing the lead asks for the project's admins; the rest for whoever
-// posts its updates.
+// posts its updates. An archived project's plan stays as it was: whoever only
+// its archive refuses is told so in Work Access's archived words
+// (ProjectAccess.Allow), and so is an admin choosing its lead, which the need
+// alone allows: the one sentence for an archived project's updates.
 func SetPlan(w http.ResponseWriter, r *http.Request) {
 	var c planBusiness.Change
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&c); err != nil {
@@ -80,7 +82,7 @@ func SetPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.Archived {
-		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": archived})
+		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": workAccess.ArchivedRefusal(workAccess.NeedPostUpdate).Error()})
 		return
 	}
 	u, ok := httpx.MustUser(w, r)

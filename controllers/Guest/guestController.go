@@ -37,6 +37,7 @@ import (
 	settingsBusiness "github.com/akashc777/OneCamp/business/Settings"
 	workAccess "github.com/akashc777/OneCamp/business/WorkAccess"
 	projectaccess "github.com/akashc777/OneCamp/controllers/ProjectAccess"
+	guestDomain "github.com/akashc777/OneCamp/domain/Guest"
 	"github.com/akashc777/OneCamp/helpers"
 	mqttStruct "github.com/akashc777/OneCamp/models/mqtt"
 	postgressStruct "github.com/akashc777/OneCamp/models/postgres"
@@ -376,7 +377,7 @@ func RevokeGuestGrant(w http.ResponseWriter, r *http.Request) {
 	auditBusiness.Record(r, "guest.grant.revoke", auditBusiness.CategorySecurity,
 		"Revoked a guest grant", map[string]interface{}{"grant_id": id.String()})
 	if g != nil {
-		recordItemLinkRow(r, linkTurnedOff, g.ResourceType, g.ResourceID, id)
+		recordItemLinkRow(r, linkTurnedOff, g.ResourceType, g.ResourceID, id, g.InviteeEmail)
 	}
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Guest grant revoked"})
 }
@@ -592,7 +593,7 @@ func CreateResourceGuestLink(w http.ResponseWriter, r *http.Request) {
 		"Created an external share link",
 		map[string]interface{}{"resource_type": grant.ResourceType, "resource_id": grant.ResourceID, "grant_id": grant.GrantID.String(),
 			"capability": grant.Capability, "password": body.Password != "", "expires_at": grant.ExpiresAt})
-	recordItemLinkRow(r, linkMade, grant.ResourceType, grant.ResourceID, grant.GrantID)
+	recordItemLinkRow(r, linkMade, grant.ResourceType, grant.ResourceID, grant.GrantID, nil)
 
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": map[string]interface{}{
 		"token":         grant.Token, // raw link token, shown once
@@ -728,7 +729,8 @@ func guestAuthorised(ctx context.Context, g *guestModel.GuestGrant) helpers.Envo
 
 // GuestBoardColabAuthorize POST /boardColab/guestAuthorize — board variant:
 // a call's guest on the board on its stage (who draws when the call lets
-// them), else a share link's guest (read-only).
+// them), or the call's recorder on it (read-only), else a share link's guest
+// (read-only).
 func GuestBoardColabAuthorize(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -1104,7 +1106,7 @@ func TaskClientReview(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	review, err := guestBusiness.LatestReview(taskID)
+	review, err := guestBusiness.LatestReview(r.Context(), taskID)
 	if err != nil {
 		helpers.LogErrorWithContext(r.Context(), "controllers/Guest/TaskClientReview err: %+v", err)
 		helpers.WriteJSON(w, http.StatusServiceUnavailable, helpers.Envolope{"msg": "Couldn't load the client's verdict."})
@@ -1265,22 +1267,45 @@ type GuestLinkView struct {
 	Indexable   bool   `json:"indexable"`
 	AllowCopies bool   `json:"allow_copies"`
 	HasPassword bool   `json:"has_password"`
+	// InviteeEmail is the address a board invite was made for; "" for a link.
+	InviteeEmail string `json:"invitee_email,omitempty"`
 }
 
-// ListResourceGuestLinks GET /guest/links?resource_type=&resource_id= — the
-// live links to one resource, for anyone who may share it.
+// listKinds is GET /guest/links' kind: none, a resource's share links, what
+// the list has always meant (the LIVE web's board card turns "Anyone with the
+// link" off by revoking every row of it); "invite", its guest invites.
+var listKinds = map[string]guestDomain.ListKind{"": guestDomain.ShareLinks, "invite": guestDomain.GuestInvites}
+
+// ListResourceGuestLinks GET /guest/links?resource_type=&resource_id=[&kind=invite]
+// — the live share links to one resource, or with kind=invite its guest
+// invites, for anyone who may share it.
 //
 // A doc's links are all its owner's to see. Anyone else sees only the links
 // they made, and none when they made none: editors could make links until
 // 11 Oct 2026, those links still work, and whoever made one may always turn it
 // off (RevokeResourceGuestLink), which takes finding it. Refusing them here
 // left an editor's link open with no way for them to find it.
+//
+// A board's links and invites are all its owner's and co-owners'. An editor
+// who may share it sees only the invites they made, which they may turn off;
+// its links stay its managers' (miro-33 M-4), so they list it none.
 func ListResourceGuestLinks(w http.ResponseWriter, r *http.Request) {
 	userInfo := r.Context().Value(helpers.UserInfoContextKey).(userModels.UserInfo)
 	q := r.URL.Query()
 	resourceType, resourceID := q.Get("resource_type"), q.Get("resource_id")
-	onlyMine := false
-	if resourceType == guestModel.ResourceDoc {
+	kind, known := listKinds[q.Get("kind")]
+	if !known {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "A list's kind is invite, or none for the share links."})
+		return
+	}
+	onlyMine, noLinks := false, false
+	if resourceType == guestModel.ResourceBoard {
+		manages, ok := boardSharer(w, r, userInfo, resourceID)
+		if !ok {
+			return
+		}
+		onlyMine, noLinks = !manages, !manages
+	} else if resourceType == guestModel.ResourceDoc {
 		status, _, err := docShareRefusal(r.Context(), userInfo, resourceID, false)
 		if err != nil {
 			helpers.WriteDocReadFailure(w, r, err, "controllers/ListResourceGuestLinks")
@@ -1290,10 +1315,13 @@ func ListResourceGuestLinks(w http.ResponseWriter, r *http.Request) {
 	} else if !mayShare(w, r, userInfo, resourceType, resourceID, false) {
 		return
 	}
-	grants, err := guestModel.ListActiveForResource(r.Context(), resourceType, resourceID)
-	if err != nil {
-		helpers.WriteJSON(w, http.StatusServiceUnavailable, helpers.Envolope{"msg": "Couldn't load the links. Try again."})
-		return
+	grants := []*guestModel.GuestGrant{}
+	if !noLinks || kind != guestDomain.ShareLinks {
+		var err error
+		if grants, err = guestModel.ListActiveOfKind(r.Context(), resourceType, resourceID, kind); err != nil {
+			helpers.WriteJSON(w, http.StatusServiceUnavailable, helpers.Envolope{"msg": "Couldn't load the links. Try again."})
+			return
+		}
 	}
 	out := make([]GuestLinkView, 0, len(grants))
 	for _, g := range grants {
@@ -1326,8 +1354,10 @@ func RevokeResourceGuestLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A board's link is its managers' alone, its maker's too only while
-	// they manage it (miro-33 M-4).
-	if (g.ResourceType == guestModel.ResourceBoard || g.CreatedBy != userInfo.UserPostgresInfo.Id) && !mayShare(w, r, userInfo, g.ResourceType, g.ResourceID, false) {
+	// they manage it (miro-33 M-4); a board's invite is its managers' and
+	// its inviter's, who may always turn it off, as a link's maker may.
+	makerMay := g.CreatedBy == userInfo.UserPostgresInfo.Id && (g.ResourceType != guestModel.ResourceBoard || g.InviteeEmail != nil)
+	if !makerMay && !mayShare(w, r, userInfo, g.ResourceType, g.ResourceID, false) {
 		return
 	}
 	if err := guestBusiness.RevokeGrant(r.Context(), id); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -1336,7 +1366,7 @@ func RevokeResourceGuestLink(w http.ResponseWriter, r *http.Request) {
 	}
 	auditBusiness.Record(r, "guest.link.revoke", auditBusiness.CategorySecurity, "Turned off an external share link",
 		map[string]interface{}{"resource_type": g.ResourceType, "resource_id": g.ResourceID, "grant_id": id.String()})
-	recordItemLinkRow(r, linkTurnedOff, g.ResourceType, g.ResourceID, id)
+	recordItemLinkRow(r, linkTurnedOff, g.ResourceType, g.ResourceID, id, g.InviteeEmail)
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Turned off"})
 }
 
@@ -1356,12 +1386,15 @@ const (
 	linkMade linkEvent = iota
 	linkChanged
 	linkTurnedOff
+	// linkInvited is a guest invited to a board by address (an invite).
+	linkInvited
 )
 
-// recordItemLinkRow writes the item's own row for a link made to it, changed
-// (its role, password or end) or turned off, with the link's id; nothing for
-// kinds with no area of their own.
-func recordItemLinkRow(r *http.Request, what linkEvent, resourceType, resourceID string, grantID uuid.UUID) {
+// recordItemLinkRow writes the item's own row for a link made to it, a guest
+// invited to it, a link or invite changed (its role, password or end) or
+// turned off, with the link's id and, for an invite, its address; nothing
+// for kinds with no area of their own. Never its token or password.
+func recordItemLinkRow(r *http.Request, what linkEvent, resourceType, resourceID string, grantID uuid.UUID, invitee *string) {
 	area, ok := linkAreas[resourceType]
 	if !ok {
 		return
@@ -1372,9 +1405,14 @@ func recordItemLinkRow(r *http.Request, what linkEvent, resourceType, resourceID
 		action, summary = resourceType+".guest_link_changed", "Changed an external share link to a "+area.noun
 	case linkTurnedOff:
 		action, summary = resourceType+".guest_link_turned_off", "Turned off an external share link to a "+area.noun
+	case linkInvited:
+		action, summary = resourceType+".guest_invited", "Invited a guest to a "+area.noun
 	}
-	auditBusiness.Record(r, action, area.category, summary,
-		map[string]interface{}{"resource_type": resourceType, "resource_id": resourceID, "grant_id": grantID.String()})
+	details := map[string]interface{}{"resource_type": resourceType, "resource_id": resourceID, "grant_id": grantID.String()}
+	if invitee != nil {
+		details["invitee_email"] = *invitee
+	}
+	auditBusiness.Record(r, action, area.category, summary, details)
 }
 
 // GuestKnockAnswer GET /guest/meet/{token}/knock/{ticket}?language= — what

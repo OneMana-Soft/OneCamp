@@ -127,15 +127,12 @@ func DeleteReactionOnCommentDoc(w http.ResponseWriter, r *http.Request) {
 
 	commentDgraphInfo, err := commentBusiness.GetDgraphDocCommentInfoByUUID(ctx, reactionInfo.CommentId, userInfo.UserDgraphInfo.Uid)
 
-	if err != nil || commentDgraphInfo == nil || commentDgraphInfo.Doc == nil || commentDgraphInfo.CommentBy == nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/DeleteReactionOnCommentDoc Failed to get comment dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't remove the reaction. Try again.",
-			"err": err,
-		})
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "comment", "controllers/DeleteReactionOnCommentDoc")
+		return
+	}
+	if commentDgraphInfo == nil || commentDgraphInfo.Doc == nil || commentDgraphInfo.CommentBy == nil {
+		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "Comment not found"})
 		return
 	}
 	if business.IsDeleted(commentDgraphInfo.Doc) {
@@ -181,15 +178,12 @@ func CreateOrUpdateDocCommentReaction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	dgraphComment, err := commentBusiness.GetDgraphDocCommentInfoByUUID(ctx, reactionInfo.CommentId, userInfo.UserDgraphInfo.Uid)
-	if err != nil || dgraphComment == nil || dgraphComment.Doc == nil || dgraphComment.CommentBy == nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/CreateOrUpdateDocCommentReaction Failed to get dgraph comment err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't add the reaction. Try again.",
-			"err": err,
-		})
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "comment", "controllers/CreateOrUpdateDocCommentReaction")
+		return
+	}
+	if dgraphComment == nil || dgraphComment.Doc == nil || dgraphComment.CommentBy == nil {
+		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "Comment not found"})
 		return
 	}
 	if business.IsDeleted(dgraphComment.Doc) {
@@ -265,13 +259,7 @@ func DeleteDocComment(w http.ResponseWriter, r *http.Request) {
 	dgraphComment, err := commentBusiness.GetDgraphDocCommentInfoByUUID(ctx, docCommentInfo.UUID, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/DeleteDocComment Failed to get dgraph doc comment info from dgraph err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't delete the comment. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "comment", "controllers/DeleteDocComment")
 		return
 	}
 	// A comment uuid that isn't a doc's comment (or isn't anyone's) is no
@@ -296,13 +284,7 @@ func DeleteDocComment(w http.ResponseWriter, r *http.Request) {
 	err = business.DeleteDocComment(ctx, commentUUID, docCommentInfo.DocUuid, dgraphComment)
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/DeleteDocComment Failed to delete comment from dgraph err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't delete the comment. Try again.",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't delete the comment.", "controllers/DeleteDocComment")
 		return
 	}
 
@@ -348,13 +330,7 @@ func UpdateDocComment(w http.ResponseWriter, r *http.Request) {
 	dgraphComment, err := commentBusiness.GetDgraphDocCommentInfoByUUID(ctx, docCommentInfo.UUID, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateDocComment Failed to get dgraph doc comment info from dgraph err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't save your edit. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "comment", "controllers/UpdateDocComment")
 		return
 	}
 	if dgraphComment == nil || dgraphComment.Doc == nil || dgraphComment.CommentBy == nil {
@@ -403,14 +379,7 @@ func UpdateDocComment(w http.ResponseWriter, r *http.Request) {
 
 	err = business.UpdateDocComment(ctx, commentUUID, &docCommentInfo, mentionsDgraphUsersList, dgraphComment)
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateDocComment Failed to update comment  err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to update comment",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't save your edit.", "controllers/UpdateDocComment")
 		return
 	}
 
@@ -449,10 +418,9 @@ func CreateDocComment(w http.ResponseWriter, r *http.Request) {
 		helpers.LogErrorWithContext(ctx,
 			"controllers/CreateDocComment Failed to get dgraph doc info from dgraph err: %+v",
 			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't post the comment. Try again.",
-			"err": err,
-		})
+		// A failure of ours, not a refusal: a 503 lets the comment's
+		// Idempotency-Key go, so the same comment can be tried again (BH1-C5W2 K2).
+		helpers.WriteRetryLater(w, "Couldn't post the comment.")
 		return
 	}
 	if business.IsDeleted(dgraphBasicDoc) {
@@ -484,6 +452,13 @@ func CreateDocComment(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mentionsDgraphUsersList, err := userBusiness.GetDgraphUserInfoByUUIDs(ctx, mentions)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx,
+			"controllers/CreateDocComment Failed to read the mentioned people err: %+v",
+			err)
+		helpers.WriteRetryLater(w, "Couldn't post the comment.")
+		return
+	}
 
 	if len(mentionsDgraphUsersList) != len(mentions) {
 
@@ -500,10 +475,7 @@ func CreateDocComment(w http.ResponseWriter, r *http.Request) {
 		helpers.LogErrorWithContext(ctx,
 			"controllers/CreateDocComment Failed to create comment in dgraph err: %+v",
 			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't post the comment. Try again.",
-			"err": err,
-		})
+		helpers.WriteRetryLater(w, "Couldn't post the comment.")
 		return
 	}
 
@@ -545,13 +517,7 @@ func GetPrivateDocList(w http.ResponseWriter, r *http.Request) {
 	dgraphDocList, err := business.GetPrivateDoc(ctx, userInfo.UserDgraphInfo.Uid, pageIndex, pageSize)
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/GetPrivateDocList Failed to get doc list from dgraph err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't load your docs.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "docs", "controllers/GetPrivateDocList")
 		return
 	}
 
@@ -600,13 +566,7 @@ func GetPublicDocList(w http.ResponseWriter, r *http.Request) {
 	dgraphDocList, err := business.GetPublicDoc(ctx, pageIndex, pageSize)
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/GetPublicDocList Failed to get doc list from dgraph err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't load the docs.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "docs", "controllers/GetPublicDocList")
 		return
 	}
 
@@ -648,13 +608,7 @@ func GetAllCommentList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/GetAllCommentList Failed to get comment list from dgarph err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to get comment list from dgarph",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "comments", "controllers/GetAllCommentList")
 		return
 	}
 	if business.IsDeleted(docDgraph) {
@@ -767,14 +721,7 @@ func GetDocPermissions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/GetDocPermissions Failed to get dgraph doc info err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't load who can open the doc.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "doc's sharing", "controllers/GetDocPermissions")
 		return
 	}
 	if business.IsDeleted(docDgraph) {
@@ -887,13 +834,7 @@ func SearchPrivateDocList(w http.ResponseWriter, r *http.Request) {
 	dgraphDocList, err := business.GetPrivateDocListWithSearchText(ctx, &userInfo.UserDgraphInfo, &inputDocName)
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/SearchPrivateDocList Failed to get doc list from dgraph err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't search your docs.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "search results", "controllers/SearchPrivateDocList")
 		return
 	}
 
@@ -943,13 +884,7 @@ func SearchPublicDocList(w http.ResponseWriter, r *http.Request) {
 	dgraphDocList, err := business.GetPublicDocListWithSearchText(ctx, &inputDocName)
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/SearchPublicDocList Failed to get doc list from dgraph err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't search the docs.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "search results", "controllers/SearchPublicDocList")
 		return
 	}
 
@@ -983,11 +918,7 @@ func SearchUsersForDoc(w http.ResponseWriter, r *http.Request) {
 
 	users, err := business.SearchUsersForDoc(ctx, userInfo.UserDgraphInfo.Uuid, userInfo.UserPostgresInfo.EmailID, cleanOrEmpty(searchInput.SearchText))
 	if err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/SearchUsersForDoc Failed to search users err: %+v", err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to search users",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "people", "controllers/SearchUsersForDoc")
 		return
 	}
 
@@ -1026,9 +957,11 @@ func GetDocSnapshots(w http.ResponseWriter, r *http.Request) {
 	if docMissing(w, err) {
 		return
 	}
+	if helpers.WriteRefusal(w, err) {
+		return
+	}
 	if err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/GetDocSnapshots failed err: %+v", err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Failed to get doc version history", "err": err.Error()})
+		helpers.WriteReadFailure(w, r, err, "doc's versions", "controllers/GetDocSnapshots")
 		return
 	}
 
@@ -1057,11 +990,14 @@ func RestoreDocSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := business.RestoreDocSnapshot(ctx, input.DocId, snapshotUUID, userInfo.UserDgraphInfo.Uid, userInfo.UserDgraphInfo.Uuid); err != nil {
-		if docMissing(w, err) {
+		if docMissing(w, err) || helpers.WriteRefusal(w, err) {
 			return
 		}
-		helpers.LogErrorWithContext(ctx, "controllers/RestoreDocSnapshot failed err: %+v", err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Failed to restore document", "err": err.Error()})
+		if errors.Is(err, business.ErrVersionNotFound) {
+			helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": err.Error()})
+			return
+		}
+		helpers.WriteWriteFailure(w, r, err, "Couldn't restore that version.", "controllers/RestoreDocSnapshot")
 		return
 	}
 
@@ -1111,9 +1047,11 @@ func GetDocViewers(w http.ResponseWriter, r *http.Request) {
 	if docMissing(w, err) {
 		return
 	}
+	if helpers.WriteRefusal(w, err) {
+		return
+	}
 	if err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/GetDocViewers failed err: %+v", err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Failed to get doc viewers", "err": err.Error()})
+		helpers.WriteReadFailure(w, r, err, "doc's viewers", "controllers/GetDocViewers")
 		return
 	}
 
@@ -1134,7 +1072,7 @@ func GetDocInsights(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	insights, err := business.DocInsights(ctx, docUUID, userInfo.UserDgraphInfo.Uid)
-	if docMissing(w, err) {
+	if docMissing(w, err) || helpers.WriteRefusal(w, err) {
 		return
 	}
 	if err != nil {

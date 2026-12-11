@@ -55,6 +55,9 @@ const (
 	// keyGeneralChannel is the id of the #general a workspace was seeded
 	// with; see GeneralChannelID.
 	keyGeneralChannel = "general_channel_id"
+	// keyChannelIdleArchive is how many days without a message archive a
+	// channel; see ChannelIdleArchiveDays.
+	keyChannelIdleArchive = "channel_idle_archive_days"
 )
 
 // settingsKeys is every key above: what loadAll reads. A key left out is
@@ -63,6 +66,7 @@ const (
 var settingsKeys = []string{
 	keyUploadLimitMB, keyAllowedUsers, keyResendAPIKey, keyGuestAccess, keyRetentionDays, keyFirebaseCred, keyReadReceipts,
 	keyDefaultChannels, keyManagedByCloud, keySenderEmail, keyGeneralChannel, keyGuestPublish, keyGuestRooms,
+	keyChannelIdleArchive,
 }
 
 // Defaults / floors.
@@ -259,27 +263,6 @@ func SetupPermittedFor(pin, email string) bool {
 	}
 	email = helpers.NormalizeEmail(email)
 	return helpers.AddressIsASCII(email) && email == helpers.NormalizeEmail(pin)
-}
-
-// EmailEnabled reports whether this workspace can send mail at all.
-//
-// WHY IT IS SURFACED TO THE CLIENT. A fresh install ships with no key on purpose —
-// nothing should send from a customer's domain until they choose it — so every new
-// workspace starts in this state. It is not a state anyone can see from the inside:
-// /auth/forgot-password answers "check your email" whether or not it could send (it
-// always does, so nobody can use it to discover which addresses have accounts), and
-// an invitation that never arrives looks like a slow mail server. The first anyone
-// finds out is an admin who locked themselves out and cannot get back in.
-//
-// A BOOLEAN, NEVER THE KEY. Callers only need to know whether to warn.
-//
-// Exposed on /config/client, which sits behind VerifyAuth: members see it, the
-// public does not. That boundary is deliberate rather than incidental — every
-// member finds this out the moment they try to invite somebody, so it is no secret
-// from them, while an unauthenticated caller learning that password reset is dead
-// learns that nobody will be alerted by their attempts.
-func EmailEnabled() bool {
-	return ResendAPIKey() != ""
 }
 
 // ResendAPIKey returns the transactional-email API key. DB-first (decrypted),

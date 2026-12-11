@@ -74,7 +74,10 @@ const remoteCardTimeout = 15 * time.Second
 // resolveRemoteCard reads an A2A agent's card when the agent is saved, so an
 // address that is not an A2A agent is refused now, with the reason, rather than
 // at its first run in front of the team. Nothing for AG-UI or a local agent.
-func resolveRemoteCard(ctx context.Context, protocol, endpoint, header, secret string, addedByAdmin bool) (json.RawMessage, error) {
+// addedByAdmin is the reach the save goes on with and readErr the admin read
+// it came from (remoteReach), so a refusal as it connects is worded under
+// the one rule (remoteCheckFailed).
+func resolveRemoteCard(ctx context.Context, protocol, endpoint, header, secret string, addedByAdmin bool, readErr error) (json.RawMessage, error) {
 	if protocol != model.RemoteA2A || strings.TrimSpace(endpoint) == "" {
 		return nil, nil
 	}
@@ -82,7 +85,7 @@ func resolveRemoteCard(ctx context.Context, protocol, endpoint, header, secret s
 	defer cancel()
 	card, err := fetchA2ACardFn(cctx, endpoint, header, secret, safefetch.EndpointPolicy(addedByAdmin))
 	if err != nil {
-		return nil, checkRefused(remoteCheckError(err, addedByAdmin))
+		return nil, remoteCheckFailed(ctx, err, addedByAdmin, readErr)
 	}
 	return json.Marshal(card)
 }
@@ -165,7 +168,7 @@ func CheckRemoteBrain(ctx context.Context, in RemoteBrainCheck, actor Actor) (*R
 
 	// What the address may reach follows whoever set the agent up: the
 	// agent's creator when it exists, the person checking otherwise.
-	addedByAdmin := actor.IsAdmin
+	addedByAdmin, readErr := actor.IsAdmin, error(nil)
 	secret := strings.TrimSpace(in.AuthSecret)
 	if strings.TrimSpace(in.AgentID) != "" {
 		agent, serr := storedRemoteSecret(ctx, in.AgentID, actor)
@@ -173,7 +176,7 @@ func CheckRemoteBrain(ctx context.Context, in RemoteBrainCheck, actor Actor) (*R
 		case serr != nil && secret == "":
 			return nil, serr
 		case agent != nil:
-			addedByAdmin = creatorIsAdmin(ctx, &agent.CreatedBy)
+			addedByAdmin, readErr = creatorIsAdmin(ctx, &agent.CreatedBy)
 			if secret == "" {
 				// The stored secret is used only where it was given for: a
 				// check of another address, protocol or header asks for it
@@ -186,8 +189,11 @@ func CheckRemoteBrain(ctx context.Context, in RemoteBrainCheck, actor Actor) (*R
 			}
 		}
 	}
-	if msg := remoteReachRefusal(endpoint, addedByAdmin); msg != "" {
-		return &RemoteBrainResult{OK: false, Error: msg}, nil
+	// On a read that failed the check goes on under a member's reach, or
+	// says why it can't, never "only an admin" (V-1431).
+	addedByAdmin, err = remoteReachUnless(ctx, "business/AIAgent CheckRemoteBrain", addedByAdmin, readErr, endpoint)
+	if err != nil {
+		return &RemoteBrainResult{OK: false, Error: err.Error()}, nil
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, remoteCheckTimeout)
@@ -198,7 +204,7 @@ func CheckRemoteBrain(ctx context.Context, in RemoteBrainCheck, actor Actor) (*R
 	if protocol == model.RemoteA2A {
 		card, err = fetchA2ACardFn(runCtx, endpoint, header, secret, safefetch.EndpointPolicy(addedByAdmin))
 		if err != nil {
-			return &RemoteBrainResult{OK: false, Error: remoteCheckError(err, addedByAdmin)}, nil
+			return &RemoteBrainResult{OK: false, Error: remoteCheckError(ctx, err, addedByAdmin, readErr)}, nil
 		}
 		p = ai.NewA2AProvider(card.Endpoint, header, secret, "check-"+uuid.NewString(), card.ProtocolVersion, safefetch.EndpointPolicy(addedByAdmin))
 	} else {
@@ -209,7 +215,7 @@ func CheckRemoteBrain(ctx context.Context, in RemoteBrainCheck, actor Actor) (*R
 	// asked for instead of a sentence about it.
 	reply, calls, err := p.ChatWithTools(runCtx, []ai.ChatMessage{{Role: "user", Content: remoteCheckPrompt}}, nil, ai.ChatOptions{})
 	if err != nil {
-		return &RemoteBrainResult{OK: false, Error: remoteCheckError(err, addedByAdmin), Card: card}, nil
+		return &RemoteBrainResult{OK: false, Error: remoteCheckError(ctx, err, addedByAdmin, readErr), Card: card}, nil
 	}
 	res := &RemoteBrainResult{OK: true, Reply: helpers.TruncateRunes(strings.TrimSpace(reply), 400), Card: card}
 	seen := map[string]bool{}
@@ -240,6 +246,32 @@ func remoteReachRefusal(endpoint string, addedByAdmin bool) string {
 	return err.Error()
 }
 
+// remoteReach is whether the person who adds (or added) an agent is an admin,
+// which decides what its remote may reach, as a save or a run goes on with
+// it (remoteReachUnless), the read's own error, for wording a refusal as it
+// connects (remoteCheckFailed), and the refusal when endpoint is out of reach.
+// One read of the person (userDomain.ActiveAdmin).
+func remoteReach(ctx context.Context, createdBy uuid.UUID, endpoint string) (admin bool, readErr, err error) {
+	admin, readErr = creatorIsAdmin(ctx, &createdBy)
+	admin, err = remoteReachUnless(ctx, "business/AIAgent remoteReach", admin, readErr, endpoint)
+	return admin, readErr, err
+}
+
+// remoteReachUnless is helpers.ReachRefusedUnless for an agent's endpoint,
+// given what the admin read answered: a no is the person's, the 400 refusal
+// in its words; a read that failed is ours where the answer hangs on it, so
+// an install answers it 500 (V-1285); an address no one may reach is refused
+// in everyone's words whatever the read said. It returns the reach to go on
+// with: an admin's only when the read said yes.
+func remoteReachUnless(ctx context.Context, where string, admin bool, readErr error, endpoint string) (bool, error) {
+	return helpers.ReachRefusedUnless(ctx, where, admin, readErr, func(admin bool) error {
+		if msg := remoteReachRefusal(endpoint, admin); msg != "" {
+			return checkRefused(msg)
+		}
+		return nil
+	})
+}
+
 // storedRemoteSecret loads an agent whose stored secret a check may use, for
 // an actor allowed to manage it. The secret never leaves this package.
 func storedRemoteSecret(ctx context.Context, agentID string, actor Actor) (*model.AiAgent, error) {
@@ -247,7 +279,7 @@ func storedRemoteSecret(ctx context.Context, agentID string, actor Actor) (*mode
 	if err != nil {
 		return nil, fmt.Errorf("invalid agent id")
 	}
-	a, err := model.GetAgentByID(ctx, id)
+	a, err := remoteAgentByID(ctx, id)
 	if err != nil || a == nil {
 		return nil, errNotFound
 	}
@@ -259,6 +291,9 @@ func storedRemoteSecret(ctx context.Context, agentID string, actor Actor) (*mode
 	}
 	return a, nil
 }
+
+// remoteAgentByID loads the agent a check names (model.GetAgentByID). A seam.
+var remoteAgentByID = model.GetAgentByID
 
 // unwrapDialError peels the layers off a transport failure until the reason is
 // first.
@@ -287,17 +322,26 @@ func unwrapDialError(msg string) string {
 // the two cases where the reason is ours rather than the remote's, because
 // "connection refused" does not tell anybody that local-only mode is on.
 //
-// addedByAdmin is the address rule the call was made under.
-func remoteCheckError(err error, addedByAdmin bool) string {
+// addedByAdmin is the address rule the call was made under, as
+// remoteReachUnless answered it, and readErr the admin read it came from.
+func remoteCheckError(ctx context.Context, err error, addedByAdmin bool, readErr error) string {
+	return remoteCheckFailed(ctx, err, addedByAdmin, readErr).Error()
+}
+
+// remoteCheckFailed is remoteCheckError as an error: the person's refusal
+// (checkRefused, 400), or ours where a refusal of the address hangs on an
+// admin read that failed (helpers.ConnectRefusedUnless: an admin's reach
+// might lift it, so "only an admin" would be a guess).
+func remoteCheckFailed(ctx context.Context, err error, addedByAdmin bool, readErr error) error {
 	msg := unwrapDialError(err.Error())
 	switch {
 	case strings.Contains(msg, "local-only"):
-		return "Local-only AI mode is on, so only endpoints on your own network can be reached. " + msg
+		return checkRefused("Local-only AI mode is on, so only endpoints on your own network can be reached. " + msg)
 	case strings.Contains(msg, "blocked for security"):
-		return "That address is blocked: it is a cloud metadata or link-local address, which no model or agent endpoint should be on."
+		return checkRefused("That address is blocked: it is a cloud metadata or link-local address, which no model or agent endpoint should be on.")
 	}
-	if plain := helpers.EndpointRefusal(err, addedByAdmin); plain != "" {
-		return plain
+	if rerr := helpers.ConnectRefusedUnless(ctx, "business/AIAgent remote connect", addedByAdmin, readErr, err, checkRefused); rerr != nil {
+		return rerr
 	}
-	return msg
+	return checkRefused(msg)
 }

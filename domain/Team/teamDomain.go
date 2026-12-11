@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/akashc777/OneCamp/helpers"
+	"github.com/akashc777/OneCamp/helpers/dgraphquery"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	dgraphModels "github.com/akashc777/OneCamp/models/dgraph/Team"
 	openSearchStruct "github.com/akashc777/OneCamp/models/openSearch"
@@ -50,7 +51,7 @@ func CheckIfTeamExistByTeamName(ctx context.Context, teamName string) (exist boo
         SELECT EXISTS (
             SELECT 1
             FROM teams
-            WHERE team_name = $1
+            WHERE team_name = $1 AND deleted_at IS NULL
         );
     `
 
@@ -315,6 +316,11 @@ func GetBasicDgraphTeamInfoAndMemberInfoByUUID(ctx context.Context, teamUUID str
 					team_members @filter(eq(user_uuid, $memberUUID)){
 						uid
 						user_uuid
+						user_name
+						user_full_name
+						is_bot
+						is_external
+						user_deleted_at
 					}
 					team_is_admin: count(team_admins @filter(uid($userUid)))
 					team_is_member: count(team_members @filter(uid($userUid)))
@@ -452,7 +458,8 @@ func GetDgraphAllProjectListByTeamUUID(ctx context.Context, teamUUID string, use
 func GetDgraphTeamMemberListByTeamUUID(ctx context.Context, teamUUID string, userDgraphUid string) (dgraphTeamInfo *dgraphStruct.DgraphTeam, err error) {
 	variables := make(map[string]string)
 	variables["$id"] = teamUUID
-	variables["$userUid"] = userDgraphUid
+	// @my_team reads a team as nobody in particular and passes "".
+	variables["$userUid"] = dgraphquery.UIDOrNone(userDgraphUid)
 	query := `query TeamInfo($id: string, $userUid:string){
 				teamInfo(func: eq(team_uuid, $id)) {
 					uid
@@ -460,12 +467,12 @@ func GetDgraphTeamMemberListByTeamUUID(ctx context.Context, teamUUID string, use
 					team_name
 					team_is_admin: count(team_admins @filter(uid($userUid)))
 					team_is_member: count(team_members @filter(uid($userUid)))
-					team_members @filter(NOT eq(is_external, true)) {
+					team_members @filter(NOT eq(is_external, true) AND ` + dgraphquery.Live("user_deleted_at") + `) {
 						user_uuid
 						user_name
 						user_profile_object_key
 					}
-					team_admins {
+					team_admins @filter(` + dgraphquery.Live("user_deleted_at") + `) {
 						user_uuid
 						user_name
 					}
@@ -480,8 +487,9 @@ func GetDgraphTeamMemberListByTeamUUID(ctx context.Context, teamUUID string, use
 			}`
 	dgraphTeamInfo, err = dgraphModels.GetDgraphTeamInfoByUUID(ctx, query, variables)
 	if err == nil && dgraphTeamInfo != nil {
-		// By name, sorted here: Dgraph stops a sorted block at 1,000. Callers
-		// walk the two lists side by side, so both are sorted alike.
+		// By name, sorted here: Dgraph stops a sorted block at 1,000. Both
+		// edges hold live people only (a deactivated member is listed as
+		// neither); callers mark admins by set (dgraphStruct.MarkAdmins).
 		dgraphStruct.SortUsersByName(dgraphTeamInfo.Admins)
 		dgraphStruct.SortUsersByName(dgraphTeamInfo.Members)
 	}

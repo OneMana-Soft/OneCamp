@@ -119,6 +119,23 @@ func TestChatA0ServerAnswers(t *testing.T) {
 			p["post_mentions"] = map[string]any{"uid": "_:m-" + key, "dgraph.type": "Mention", "mention_users": []map[string]any{{"uid": "_:me"}},
 				"mention_post": map[string]any{"uid": "_:" + key}, "mention_post_uuid": p["post_uuid"], "mention_created_at": at(h)}
 		}
+		// A send writes the post's row in Postgres too, where the sidebar
+		// counts what's unread: only a channel with unread posts is asked for
+		// its mentions. Rows for the channels with a read mark here.
+		if chID, ok := map[string]uuid.UUID{"launch": launch, "general": general, "left": left}[ch]; ok {
+			byID := maya
+			if by == "me" {
+				byID = me
+			}
+			var gone any
+			if deleted {
+				gone = base.Add(time.Duration(h+1) * time.Hour)
+			}
+			if _, err := env.PG.Exec(`INSERT INTO posts (id, post_channel, created_by, created_at, updated_at, deleted_at) VALUES ($1, $2, $3, $4, $4, $5)`,
+				p["post_uuid"], chID, byID, base.Add(time.Duration(h)*time.Hour), gone); err != nil {
+				t.Fatal(err)
+			}
+		}
 		posts[ch] = append(posts[ch], p)
 	}
 	post("l-before", "launch", "maya", -1, true, false) // before my mark

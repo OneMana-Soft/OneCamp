@@ -25,6 +25,7 @@ import (
 
 	"github.com/google/uuid"
 
+	preferencesBusiness "github.com/akashc777/OneCamp/business/Preferences"
 	userDomain "github.com/akashc777/OneCamp/domain/User"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
@@ -150,4 +151,89 @@ func TestACommitmentNeedsMeNowOnlyWhileRecentlyOverdue(t *testing.T) {
 			t.Errorf("the memory page marks %q stale (\"Still relevant?\"); want %q", stale, want)
 		}
 	})
+}
+
+// V-1544 (bughunt-1 C6): the nudge engine counts each owner's overdue days
+// where that owner is. ownerZonesOf reads every owner's zone in ONE statement
+// for the whole pass: the zone they keep as a person preference ("zone", set
+// by the calendar's working-hours card), else their quiet hours' zone (CR-643
+// F1); an owner who keeps neither (no row, or a blank zone) counts in UTC.
+//
+// Run: go test -tags=integration ./business/AI/ -run TestOwnerZonesOfReadsEveryOwnerInOneStatement -v
+func TestOwnerZonesOfReadsEveryOwnerInOneStatement(t *testing.T) {
+	ctx := context.Background()
+	env := integration.SetupEnv(t)
+	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
+		t.Fatal(err)
+	}
+	integration.StubMqttClient(t)
+	calls := integration.CountStoreCalls(t, env, integration.SetupDgraph(t).Endpoint)
+
+	// person writes a member and, when row, their preferences with zone.
+	person := func(name, zone string, row bool) uuid.UUID {
+		t.Helper()
+		id := uuid.New()
+		if _, err := env.PG.Exec(`INSERT INTO users (id, email_id, username, display_name, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, NOW(), NOW())`, id, name+"@example.test", name, name); err != nil {
+			t.Fatal(err)
+		}
+		if row {
+			if _, err := env.PG.Exec(`INSERT INTO users_notification_preferences (user_id, quiet_hours_tz, unsubscribe_token)
+				VALUES ($1, $2, $3)`, id, zone, "unsub-"+name); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return id
+	}
+	// keeps is the zone a person keeps as their person preference, as the
+	// calendar's working-hours card writes it.
+	keeps := func(id uuid.UUID, zone string) {
+		t.Helper()
+		if err := preferencesBusiness.Set(ctx, id, "zone", json.RawMessage(`"`+zone+`"`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lana := person("lana", "America/Los_Angeles", true)
+	kabir := person("kabir", "Asia/Kolkata", true)
+	noor := person("noor", "", false)
+	bea := person("bea", "", true)
+	pia := person("pia", "", false)
+	keeps(pia, "America/Los_Angeles")
+	omar := person("omar", "Asia/Kolkata", true)
+	keeps(omar, "America/Los_Angeles")
+	owners := map[string]uuid.UUID{"lana (Los Angeles)": lana, "kabir (Kolkata)": kabir, "noor (no row)": noor, "bea (blank zone)": bea,
+		"pia (keeps Los Angeles, no quiet hours)": pia, "omar (keeps Los Angeles, quiet hours in Kolkata)": omar}
+
+	calls.Reset()
+	zones := ownerZonesOf(calls.Context(ctx), []uuid.UUID{lana, kabir, noor, bea, pia, omar})
+	if n := calls.Statements(); n != 1 {
+		t.Errorf("ownerZonesOf for six owners sent %d statements; want 1:\n%s", n, strings.Join(calls.Said(), "\n"))
+	}
+
+	// A commitment due 24 Nov, at 03:00 UTC on the 25th: still the 24th in
+	// Los Angeles, the 25th in Kolkata and in UTC.
+	due, _ := memoryDueAt("2026-11-24")
+	it := &memoryModels.MemoryItem{Kind: memoryModels.KindCommitment, Status: memoryModels.StatusOpen, DueAt: &due}
+	now := time.Date(2026, 11, 25, 3, 0, 0, 0, time.UTC)
+	want := map[string]struct {
+		zone string
+		days int
+	}{
+		"lana (Los Angeles)": {"America/Los_Angeles", 0},
+		"kabir (Kolkata)":    {"Asia/Kolkata", 1},
+		"noor (no row)":      {"UTC", 1},
+		"bea (blank zone)":   {"UTC", 1},
+		// The zone a person keeps is theirs, and comes before their quiet hours'.
+		"pia (keeps Los Angeles, no quiet hours)":          {"America/Los_Angeles", 0},
+		"omar (keeps Los Angeles, quiet hours in Kolkata)": {"America/Los_Angeles", 0},
+	}
+	for name, w := range want {
+		loc := zones.zoneOf(owners[name])
+		if loc.String() != w.zone {
+			t.Errorf("%s counts in %s; want %s", name, loc, w.zone)
+		}
+		if days, _ := commitmentOverdueDays(it, now, loc); days != w.days {
+			t.Errorf("%s's commitment due 24 Nov is %d days overdue at %s; want %d", name, days, now.Format(time.RFC3339), w.days)
+		}
+	}
 }

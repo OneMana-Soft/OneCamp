@@ -284,7 +284,7 @@ func SetTaskCycle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Putting a task in a cycle is changing the task.
-	taskID, task, ok := projectaccess.RequireTask(w, r, in.TaskUUID, workAccess.NeedEditTask)
+	taskID, task, ok := projectaccess.RequireTask(w, r, in.TaskUUID, workAccess.NeedSetPlan)
 	if !ok {
 		return
 	}

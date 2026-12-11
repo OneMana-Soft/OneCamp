@@ -191,33 +191,3 @@ func RemoveReaction(ctx context.Context, commentID, reactionID, user uuid.UUID) 
 	n, err := res.RowsAffected()
 	return n == 1, err
 }
-
-// OpenCommentCounts is, for each of the resources of one kind, how many live
-// comments its open threads hold; a resource with none is left out. Counted
-// for many resources in one read (a page of a table's rows).
-func OpenCommentCounts(ctx context.Context, kind string, resourceUUIDs []string) (map[string]int, error) {
-	out := map[string]int{}
-	if len(resourceUUIDs) == 0 {
-		return out, nil
-	}
-	cctx, cancel := context.WithTimeout(ctx, postgresInit.DBConn.DBTimeout)
-	defer cancel()
-	rows, err := postgresInit.DBConn.SqlDB.QueryContext(cctx, `SELECT c.resource_uuid, count(*)
-		FROM thread_comments c JOIN threads t ON t.id = c.thread_id AND t.status = 'open'
-		WHERE c.resource_kind = $1 AND c.resource_uuid = ANY($2) AND c.deleted_at IS NULL
-		GROUP BY c.resource_uuid`, kind, resourceUUIDs)
-	if err != nil {
-		helpers.LogErrorWithContext(cctx, "models/Thread OpenCommentCounts failed: %+v", err)
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		var n int
-		if err := rows.Scan(&id, &n); err != nil {
-			return nil, err
-		}
-		out[id] = n
-	}
-	return out, rows.Err()
-}

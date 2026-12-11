@@ -11,6 +11,7 @@ import (
 	appBusiness "github.com/akashc777/OneCamp/business/App"
 	calendarAPI "github.com/akashc777/OneCamp/business/CalendarAPI"
 	dataTableBusiness "github.com/akashc777/OneCamp/business/DataTable"
+	globalSearchBusiness "github.com/akashc777/OneCamp/business/GlobalSearch"
 	policyBusiness "github.com/akashc777/OneCamp/business/Policy"
 	v1api "github.com/akashc777/OneCamp/business/PublicAPI"
 	taskBusiness "github.com/akashc777/OneCamp/business/Task"
@@ -61,10 +62,27 @@ func param(field string) func(body []byte) string {
 // app so a list can count only what it kept. The app is the one the route's
 // check resolved (v1api.AppOf), which already refused a call it couldn't read.
 func narrowed[T any](r *http.Request, items []T, placesOf func(T) []appBusiness.Place) (kept []T, app *appBusiness.Identity) {
-	if app = v1api.AppOf(r); app == nil {
+	if app = appOf(r); app == nil {
 		return items, nil
 	}
 	return appBusiness.Narrow(r.Context(), app, items, placesOf), app
+}
+
+// appOf is v1api.AppOf: a seam for tests, which have no app records.
+var appOf = v1api.AppOf
+
+// narrowedSearch is a search page cut as narrowed cuts a list (hitPlaces),
+// and, for an app, counted from the hits it kept alone
+// (globalSearchBusiness.CountedPage): an app learns how many of its own hits there
+// are of each kind, never how many the token's owner finds, nor that the
+// owner's search goes on past this page. Anyone else's page is as it was.
+// Every search an app's token may run answers through it.
+func narrowedSearch(r *http.Request, page globalSearchBusiness.GlobalSearchPagination) globalSearchBusiness.GlobalSearchPagination {
+	kept, app := narrowed(r, page.Page, hitPlaces)
+	if app == nil {
+		return page
+	}
+	return globalSearchBusiness.CountedPage(kept)
 }
 
 func init() {

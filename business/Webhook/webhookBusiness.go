@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -523,7 +524,7 @@ func GetAllWebhooks(ctx context.Context) ([]*webhookModel.Webhook, error) {
 }
 
 // GetWebhookLogs retrieves paginated logs for a webhook, as viewer may read
-// them (shownTo).
+// them (shownTo), with what looks like a credential hidden (maskLogs).
 func GetWebhookLogs(ctx context.Context, viewer, webhookId uuid.UUID, page int, pageSize int) ([]*logModel.WebhookLog, error) {
 	if page < 1 {
 		page = 1
@@ -537,6 +538,9 @@ func GetWebhookLogs(ctx context.Context, viewer, webhookId uuid.UUID, page int, 
 		return nil, err
 	}
 	shownTo(ctx, viewer, logs)
+	if err := maskLogs(ctx, logs); err != nil {
+		return nil, err
+	}
 	return logs, nil
 }
 
@@ -589,8 +593,9 @@ func DispatchEvent(ctx context.Context, eventType string, data interface{}) {
 // the event's own, the same on every run, so a webhook that has it queued
 // already is left as it is (business/Hooks keeps one delivery per webhook and
 // event) and listeners see the same id (the rules engine runs a rule once per
-// id). An error says the event isn't queued: run it again. data isn't
-// written to.
+// id), and hear it once (listenerClaims.go). An error says the event isn't
+// queued, or a listener hasn't heard it yet (another run holds it, or the
+// workers couldn't be given it): run it again. data isn't written to.
 func DispatchDurable(ctx context.Context, eventID uuid.UUID, eventType string, data map[string]interface{}) error {
 	return dispatch(ctx, eventID, eventType, data)
 }
@@ -601,8 +606,8 @@ func DispatchDurable(ctx context.Context, eventID uuid.UUID, eventType string, d
 var queueDeliveries = hooksBusiness.Queue
 
 // dispatch hands the event to the listeners and queues it for the webhooks
-// it goes to, as eventID (one is made for uuid.Nil). An error says it reached
-// no webhook it should have: its lookup, its body or its queue failed.
+// it goes to (toWebhooks). An error says a listener hasn't heard it yet, or
+// it reached no webhook it should have.
 func dispatch(ctx context.Context, eventID uuid.UUID, eventType string, data interface{}) error {
 	if helpers.IsBulkImport(ctx) {
 		return nil
@@ -618,13 +623,21 @@ func dispatch(ctx context.Context, eventID uuid.UUID, eventType string, data int
 	// Writes produced BY the workflow engine carry the workflow-generated flag;
 	// we skip listener fan-out for those so a workflow's reply can't trigger
 	// another workflow in an infinite loop. Outgoing webhooks still fire.
+	var heard error
 	if m, ok := data.(map[string]interface{}); ok && !helpers.IsWorkflowGenerated(ctx) {
+		once := ""
 		if eventID != uuid.Nil {
-			m = withTheEventID(m, eventID)
+			m, once = withTheEventID(m, eventID), eventID.String()
 		}
-		notifyEventListeners(ctx, eventType, m)
+		heard = notifyEventListeners(ctx, eventType, m, once)
 	}
+	return errors.Join(heard, toWebhooks(ctx, eventID, eventType, data))
+}
 
+// toWebhooks queues the event for the webhooks it goes to, as eventID (one
+// is made for uuid.Nil). An error says it reached no webhook it should
+// have: its lookup, its body or its queue failed.
+func toWebhooks(ctx context.Context, eventID uuid.UUID, eventType string, data interface{}) error {
 	// Where it happened, which decides who is sent what (outgoingPrivacy.go):
 	// a DM's or a group chat's goes to no webhook at all.
 	m, _ := data.(map[string]interface{})
@@ -829,7 +842,8 @@ func TestWebhook(ctx context.Context, webhookId uuid.UUID) error {
 }
 
 // GetWebhookLogsGlobal retrieves paginated logs across all webhooks with
-// filters, as viewer may read them (shownTo).
+// filters, as viewer may read them (shownTo), with what looks like a
+// credential hidden (maskLogs).
 func GetWebhookLogsGlobal(ctx context.Context, viewer uuid.UUID, webhookId *uuid.UUID, success *bool, fromDate *time.Time, toDate *time.Time, page int, pageSize int) ([]*logModel.WebhookLog, error) {
 	if page < 1 {
 		page = 1
@@ -843,6 +857,9 @@ func GetWebhookLogsGlobal(ctx context.Context, viewer uuid.UUID, webhookId *uuid
 		return nil, err
 	}
 	shownTo(ctx, viewer, logs)
+	if err := maskLogs(ctx, logs); err != nil {
+		return nil, err
+	}
 	return logs, nil
 }
 

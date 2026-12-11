@@ -8,6 +8,7 @@ import (
 	lastSeenActivityBusiness "github.com/akashc777/OneCamp/business/LastSeenActivity"
 	mqttBusiness "github.com/akashc777/OneCamp/business/Mqtt"
 	domain "github.com/akashc777/OneCamp/domain/Activity"
+	readStateDomain "github.com/akashc777/OneCamp/domain/ReadState"
 	userDomain "github.com/akashc777/OneCamp/domain/User"
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
@@ -111,6 +112,10 @@ type FeedQuery struct {
 	Limit  int
 	// Notices: the app draws notices ("NOTICE" items), as the Inbox does.
 	Notices bool
+	// TZ is the person's time zone, for what is due by the end of their
+	// today (raiseStanding): the app's ?tz= as helpers.Location reads it, UTC
+	// when nil.
+	TZ *time.Location
 }
 
 // GetUnifiedActivity is a page of the person's feed before q.Before, newest
@@ -128,6 +133,11 @@ func GetUnifiedActivity(ctx context.Context, q FeedQuery) (page dgraphModels.Uni
 	if q.Notices {
 		page = WithNotices(ctx, page, q.User.String(), q.Before, q.Limit)
 	}
+	// What they snoozed stays out until its time (the read marks carry the
+	// snoozes): the page is short, never the last. Marks that can't be read
+	// snooze nothing, as they mark nothing unread below.
+	l, lerr := readLooks(ctx, q.User)
+	page.Activities = dropSnoozed(page.Activities, l.snoozed, time.Now())
 	if page.Activities == nil {
 		page.Activities = []dgraphModels.UnifiedActivityItem{}
 	}
@@ -137,12 +147,15 @@ func GetUnifiedActivity(ctx context.Context, q FeedQuery) (page dgraphModels.Uni
 	// wrote and decided, read once for the page. Best-effort: a read failure
 	// leaves priorities as scored. The dots go by what they have read.
 	demoteAnswered(page.Activities, readAnswers(ctx, q.User, q.DgraphID, page.Activities))
+	// A notice about one of their open tasks is Priority while the task is
+	// due by the end of their today, holds someone else up, or is held up
+	// (raiseStanding), by how their tasks stand now: one read for the page.
+	raiseStanding(page.Activities, standingsOf(ctx, q.User, page.Activities), q.User.String(), time.Now(), q.TZ)
 	// Then what Priority still holds lets go a week on, or once the person
 	// took it out themselves (clearFromPriority): each item carries its key
 	// for that, and whether they did.
 	keyItems(page.Activities)
 	clearFromPriority(page.Activities, dismissalsOf(ctx, q.User, page.Activities), time.Now())
-	l, lerr := readLooks(ctx, q.User, page.Activities)
 	if lerr != nil {
 		// No dots rather than a guess: the badge, which reads the same last
 		// look, isn't counted either.
@@ -214,20 +227,37 @@ const unreadActivityCap = 100
 // part (three graph counts and one indexed notices count since the last
 // look), and nothing stored since is nothing of it to read, which is most
 // reads. Otherwise one page of the feed and one of bare notices, each at most
-// the bound and the cap long, and the conversations' markers when an item is
-// in one. The nudges aren't in the stored count: they are one indexed read of
-// the person's own open urgent ones, and the last look only when there are
-// any.
+// the bound and the cap long. The nudges aren't in the stored count: they are
+// one indexed read of the person's own open urgent ones. The read marks (the
+// last look, the conversations' and the threads' since it) are read once,
+// first, in one statement.
 func UnreadActivityCount(ctx context.Context, userUUID uuid.UUID, userDgraphId string) (uint64, error) {
-	upper, err := storedUnread(ctx, userDgraphId, userUUID)
+	s, err := marksOf(ctx, userUUID)
 	if err != nil {
 		return 0, err
+	}
+	return UnreadActivityCountAt(ctx, userUUID, userDgraphId, s)
+}
+
+// UnreadActivityCountAt is UnreadActivityCount at read marks the caller has
+// already read (the sidebar's, readStateDomain.Sidebar): it reads none.
+func UnreadActivityCountAt(ctx context.Context, userUUID uuid.UUID, userDgraphId string, s readStateDomain.State) (uint64, error) {
+	upper, err := storedUnread(ctx, userDgraphId, userUUID, s.Activity)
+	if err != nil {
+		return 0, err
+	}
+	// A snooze that came back since the last look (s.Returned) is older than
+	// the look, so the stored count doesn't bound it: read the capped pages,
+	// where the Inbox finds it, and count it by the same rule (linear-45 N2).
+	if len(s.Returned) > 0 {
+		upper = unreadActivityCap
 	}
 	var items []dgraphModels.UnifiedActivityItem
 	if upper > 0 {
 		// Each source's items newer than the last look are among its newest
 		// `upper`, so a page that long of each holds every one the Inbox
-		// would mark.
+		// would mark. Notices: the bound counts only unread ones, so their
+		// page (NoticeTimes) holds only unread ones.
 		limit := int(min(upper, unreadActivityCap))
 		before := time.Now().Add(time.Minute)
 		page, err := pageOf(ctx, userUUID, userDgraphId, before, limit)
@@ -250,14 +280,12 @@ func UnreadActivityCount(ctx context.Context, userUUID uuid.UUID, userDgraphId s
 		}
 		items = append(items, nudges...)
 	}
+	// A snoozed item isn't counted until it is back, as the Inbox leaves it out.
+	items = dropSnoozed(items, s.Snoozed, time.Now())
 	if len(items) == 0 {
 		return 0, nil
 	}
-	l, err := readLooks(ctx, userUUID, items)
-	if err != nil {
-		return 0, err
-	}
-	return min(uint64(markUnread(items, l)), unreadActivityCap), nil
+	return min(uint64(markUnread(items, looksFrom(s))), unreadActivityCap), nil
 }
 
 // MarkActivitySeen is the Inbox opened: everything in the feed until now is
@@ -379,17 +407,30 @@ func mergeNotices(page dgraphModels.UnifiedActivityPagination, notices []dgraphM
 }
 
 func PublishActivityToUser(recipientUserUUID string, activityItem *dgraphModels.UnifiedActivityItem) {
-	// Score priority on the realtime path too so live notifications carry
-	// the same triage signal as the fetched feed.
+	mqttActivity := liveActivity(recipientUserUUID, activityItem)
+	helpers.GoSafeNamed("mqttBusiness.PublishActivity", func() { mqttBusiness.PublishActivity(mqttActivity, recipientUserUUID) })
+}
+
+// SendActivityToUsers is PublishActivityToUser to each of recipients, for a
+// sink that tells people (the outbox's notify sinks): it waits for the
+// broker and says whose item didn't go, so that one is given back and sent
+// again on the outbox's retry.
+func SendActivityToUsers(ctx context.Context, recipients []string, activityItem *dgraphModels.UnifiedActivityItem) map[string]error {
+	activities := make([]*mqttStruct.MqttActivity, len(recipients))
+	for i, r := range recipients {
+		activities[i] = liveActivity(r, activityItem)
+	}
+	return mqttBusiness.SendActivities(ctx, activities)
+}
+
+// liveActivity is an Activity item as one person's activity topic carries
+// it. Its priority is scored on the realtime path too, so live notifications
+// carry the same triage signal as the fetched feed.
+func liveActivity(recipientUserUUID string, activityItem *dgraphModels.UnifiedActivityItem) *mqttStruct.MqttActivity {
 	if activityItem != nil && activityItem.Priority == "" {
 		activityItem.Priority = ScorePriority(*activityItem)
 	}
-	mqttActivity := &mqttStruct.MqttActivity{
-		UserUuid: recipientUserUUID,
-		Activity: activityItem,
-	}
-
-	helpers.GoSafeNamed("mqttBusiness.PublishActivity", func() { mqttBusiness.PublishActivity(mqttActivity, recipientUserUUID) })
+	return &mqttStruct.MqttActivity{UserUuid: recipientUserUUID, Activity: activityItem}
 }
 
 // Who an activity item's actor is, for the people / agents / apps filter.

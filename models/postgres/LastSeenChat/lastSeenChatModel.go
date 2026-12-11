@@ -74,34 +74,6 @@ func GetLastSeenChat(ctx context.Context, userID uuid.UUID, groupingID string) (
 	return lastSeen, true, nil
 }
 
-// GetAllLastSeenChatsForUser returns a map of grp_id → last-seen for every
-// conversation the user has a row for, in ONE query. Used by activity triage
-// to demote items the user has already viewed.
-func GetAllLastSeenChatsForUser(ctx context.Context, userID uuid.UUID) (map[string]time.Time, error) {
-	cctx, cancel := context.WithTimeout(ctx, postgresInit.DBConn.DBTimeout)
-	defer cancel()
-
-	rows, err := postgresInit.DBConn.SqlDB.QueryContext(cctx,
-		`SELECT grp_id, user_last_seen FROM last_seen_chat WHERE user_id = $1`, userID)
-	if err != nil {
-		helpers.LogErrorWithContext(cctx,
-			"models/GetAllLastSeenChatsForUser failed err: %+v", err)
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make(map[string]time.Time)
-	for rows.Next() {
-		var grpID string
-		var ts time.Time
-		if err := rows.Scan(&grpID, &ts); err != nil {
-			return nil, err
-		}
-		out[grpID] = ts
-	}
-	return out, rows.Err()
-}
-
 // GetLastSeenForGrouping returns user id → last-seen for every row of one DM
 // or group-chat grouping id (idx_last_seen_chat_grp_id).
 func GetLastSeenForGrouping(ctx context.Context, groupingID string) (map[string]time.Time, error) {

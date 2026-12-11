@@ -198,7 +198,7 @@ func (s *fillScene) autofillRow(i int) {
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	AutofillRowOnWrite(s.w.ctx, s.tb, fields, row, map[string]bool{s.notes.Id.String(): true}, s.w.me)
+	AutofillRowOnWrite(s.w.ctx, s.tb, fields, row, map[string]bool{s.notes.Id.String(): true}, nil, s.w.me)
 }
 
 // turn runs the first turn queued, as the outbox's sink does.
@@ -477,7 +477,7 @@ func TestAFillWritingFromAnOldCopyKeepsWhatChangedSince(t *testing.T) {
 	if _, err := UpdateRow(w.ctx, tb.Id, row.Id, RowInput{Values: map[string]interface{}{name: "Acme Ltd", stage: "Won"}, Position: at(9)}, w.me); err != nil {
 		t.Fatalf("a person's edit: %v", err)
 	}
-	if err := writeCellInto(w.ctx, tb, stale, notes, "Big account", "", false, uuid.Nil); err != nil {
+	if err := writeCellInto(w.ctx, tb, stale, notes, "Big account", "", false, uuid.Nil, w.me); err != nil {
 		t.Fatalf("the fill: %v", err)
 	}
 	r, err := model.GetRowByID(w.ctx, tb.Id, row.Id)

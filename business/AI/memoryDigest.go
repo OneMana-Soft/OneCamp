@@ -32,6 +32,7 @@ package business
 //     daily run idempotent across overlapping ticks / instances.
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -68,8 +69,15 @@ const (
 	// the LLM-free path cheap).
 	maxDigestItemsPerUser = 12
 
-	// Safety cap on total actionable rows scanned per run.
-	maxDigestRowsPerRun = 4000
+	// The most actionable rows one page of a run's read holds: a run walks
+	// every page (runDigest), so it bounds a read, not who is reached.
+	maxDigestRowsPerPage = 4000
+
+	// The most pages one run reads: a walk ends at the last owner, and each
+	// page moves it past at least one, so only a runaway (a read that never
+	// ends) reaches this; it ends the walk, logged. 1000 pages of 4000 rows
+	// is far past any workspace's open items.
+	maxDigestPagesPerRun = 1000
 
 	// Initial delay after boot before the first cadence check.
 	digestInitialDelay = 15 * time.Minute
@@ -122,12 +130,6 @@ func maybeRunDigest(ctx context.Context) {
 		return
 	}
 
-	// Idempotency: one digest run per calendar day.
-	dayKey := now.Format("2006-01-02")
-	if res := redisStore.AllowFixedWindow(ctx, registry.AIMemoryDigestLock, []string{dayKey}, 1); !res.Allowed {
-		return
-	}
-
 	runDigest(ctx, now)
 }
 
@@ -152,48 +154,143 @@ func readableDigestItems(ctx context.Context, ownerID uuid.UUID, items []*memory
 	return scopes.readable(items), true
 }
 
-// runDigest builds and dispatches per-user digests for the current day.
+// digestRead is the digest's read at now of the owners from `from` on, a
+// page of at most maxDigestRowsPerPage: their overdue commitments, and
+// commitments and questions untouched for digestStaleAfter, however old (no
+// lower bound: the digest lists them all).
+func digestRead(now time.Time, from uuid.UUID) memoryModels.ActionableRead {
+	return memoryModels.ActionableRead{
+		OverdueBefore: now,
+		StaleBefore:   now.Add(-digestStaleAfter),
+		StaleKinds:    []string{memoryModels.KindCommitment, memoryModels.KindQuestion},
+		FromOwner:     from,
+		Limit:         maxDigestRowsPerPage,
+	}
+}
+
+// digestReadOf is the digest's read at now of one person's items alone (the
+// test digest).
+func digestReadOf(now time.Time, person uuid.UUID) memoryModels.ActionableRead {
+	r := digestRead(now, person)
+	r.ToOwner = person
+	return r
+}
+
+// digestStep is what a run does after one page of its walk: whose digests
+// go out now (send), and where the next page starts when there is one
+// (more, next). A walk that would not move past where the page started
+// (stuck) or has read maxDigestPagesPerRun pages (ceiling) ends there.
+type digestStep struct {
+	send           []memoryModels.DigestItem
+	next           uuid.UUID
+	more           bool
+	stuck, ceiling bool
+}
+
+// digestPage is the step after page number `page` of a run's walk, read
+// from the owners from `from` on, limit rows a page (nextActionablePage): it
+// sends every owner the page read whole, or the one owner who fills the page
+// alone. The owner a full page was cut in is left to the next page, which
+// reads them whole, so each owner is in exactly one page's send. A walk
+// always advances: a next page that would not start past `from` ends it.
+func digestPage(items []memoryModels.DigestItem, limit int, from uuid.UUID, page int) digestStep {
+	cutAt, complete, next := nextActionablePage(items, limit)
+	if complete {
+		return digestStep{send: items}
+	}
+	step := digestStep{send: items, next: next, more: true}
+	if next == cutAt {
+		whole := len(items)
+		for whole > 0 && items[whole-1].OwnerID == cutAt {
+			whole--
+		}
+		step.send = items[:whole]
+	}
+	switch {
+	case bytes.Compare(next[:], from[:]) <= 0:
+		step.next, step.more, step.stuck = uuid.Nil, false, true
+	case page >= maxDigestPagesPerRun:
+		step.next, step.more, step.ceiling = uuid.Nil, false, true
+	}
+	return step
+}
+
+// runDigest sends each person's digest for now's calendar day, once. It runs
+// only under the per-day lock (AIMemoryDigestLock): Redis lets the day's
+// first run through and turns away every other, on any instance, before its
+// first read, so a second run the same day sends nobody a second digest and
+// no instance starts a walk beside another. A lock that can't be checked
+// (Redis down) sends nothing: a push channel fails closed. The run walks the
+// actionable read a page at a time (digestPage), from the first owner to the
+// last, so every owner is reached however many items the workspace holds,
+// each in exactly one page; it holds one page at a time. A failed read ends
+// the walk: those not reached wait for tomorrow's run, as a run cut short by
+// a restart leaves them.
 func runDigest(ctx context.Context, now time.Time) {
-	overdueBefore := now
-	staleBefore := now.Add(-digestStaleAfter)
-
-	items, err := memoryModels.ListActionableForDigest(ctx, overdueBefore, staleBefore, maxDigestRowsPerRun)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx, "memory digest: query actionable items failed: %v", err)
+	lock := redisStore.AllowFixedWindow(ctx, registry.AIMemoryDigestLock, []string{now.Format("2006-01-02")}, 1)
+	if lock.Unchecked {
+		helpers.LogWarnWithContext(ctx, "memory digest: the day's lock could not be checked; no digest from this run")
 		return
 	}
+	if !lock.Allowed {
+		return
+	}
+	from, sent, pages := uuid.Nil, 0, 0
+	for {
+		items, err := listActionable(ctx, digestRead(now, from))
+		if err != nil {
+			helpers.LogErrorWithContext(ctx, "memory digest: query actionable items failed after %d page(s): %v", pages, err)
+			break
+		}
+		pages++
+		step := digestPage(items, maxDigestRowsPerPage, from, pages)
+		n, ok := sendDigests(ctx, now.Weekday(), step.send)
+		sent += n
+		if !ok {
+			break
+		}
+		if step.stuck {
+			helpers.LogWarnWithContext(ctx, "memory digest: page %d (%d items, from hashed %s) would not move the walk past where it started: the walk stops there", pages, len(items), helpers.HashString(from.String())[:12])
+		}
+		if step.ceiling {
+			helpers.LogWarnWithContext(ctx, "memory digest: the walk read its ceiling of %d pages (%d digest(s) sent): it stops there", maxDigestPagesPerRun, sent)
+		}
+		if !step.more || ctx.Err() != nil {
+			break
+		}
+		from = step.next
+	}
+	helpers.LogInfoWithContext(ctx, "memory digest: dispatched to %d user(s) over %d page(s) of the read", sent, pages)
+}
+
+// sendDigests sends the digest of each owner of items (a page of the walk)
+// who wants one today, quoting only what they can read now, and answers how
+// many it sent: one read of the page's owners' preferences. ok is false when
+// that read fails: then nothing is sent (a push channel fails closed).
+func sendDigests(ctx context.Context, weekday time.Weekday, items []memoryModels.DigestItem) (sent int, ok bool) {
 	if len(items) == 0 {
-		return
+		return 0, true
 	}
-
-	// Group by owner.
 	byOwner := make(map[uuid.UUID][]*memoryModels.MemoryItem)
 	for _, di := range items {
 		byOwner[di.OwnerID] = append(byOwner[di.OwnerID], di.Item)
 	}
-
-	// Resolve which owners want a digest today in one batched prefs lookup.
 	ownerIDs := make([]uuid.UUID, 0, len(byOwner))
 	for id := range byOwner {
 		ownerIDs = append(ownerIDs, id)
 	}
 	prefs, err := prefModels.GetByUserIDs(ownerIDs)
 	if err != nil {
-		// Fail open is wrong for a push channel (could spam); fail closed.
-		helpers.LogErrorWithContext(ctx, "memory digest: prefs lookup failed: %v", err)
-		return
+		helpers.LogErrorWithContext(ctx, "memory digest: prefs lookup for %d owner(s) failed: %v", len(ownerIDs), err)
+		return 0, false
 	}
-
-	weekday := now.Weekday()
-	sent := 0
 	for ownerID, list := range byOwner {
-		pref := prefs[ownerID]
-		if !digestWantedToday(pref, weekday) {
+		if !digestWantedToday(prefs[ownerID], weekday) {
 			continue
 		}
-		list, ok := readableDigestItems(ctx, ownerID, list)
-		if !ok {
-			helpers.LogErrorWithContext(ctx, "memory digest: could not read what %s can read now; no digest for them today", ownerID)
+		list, readable := readableDigestItems(ctx, ownerID, list)
+		if !readable {
+			helpers.LogErrorWithContext(ctx, "memory digest: could not read what one person can read now (hashed %s); no digest for them today", helpers.HashString(ownerID.String())[:12])
 			continue
 		}
 		subject, body := buildDigest(list)
@@ -203,7 +300,7 @@ func runDigest(ctx context.Context, now time.Time) {
 		sendMemoryDigest(ownerID.String(), subject, body)
 		sent++
 	}
-	helpers.LogInfoWithContext(ctx, "memory digest: dispatched to %d user(s)", sent)
+	return sent, true
 }
 
 // digestWantedToday decides whether the recipient should get a digest now,
@@ -303,7 +400,7 @@ func digestLine(it *memoryModels.MemoryItem) string {
 		line = line[:200] + "…"
 	}
 	if it.DueAt != nil {
-		line += " (due " + it.DueAt.Format("Jan 2") + ")"
+		line += " (due " + memoryDueDay(*it.DueAt).Format("Jan 2") + ")"
 	}
 	return line
 }
@@ -330,16 +427,13 @@ func SendTestMemoryDigest(ctx context.Context, userUUID string) error {
 		return fmt.Errorf("enable Workspace AI and Workspace Memory first")
 	}
 
-	now := time.Now()
-	items, err := memoryModels.ListActionableForDigest(ctx, now, now.Add(-digestStaleAfter), maxDigestRowsPerRun)
+	items, err := listActionable(ctx, digestReadOf(time.Now(), uid))
 	if err != nil {
 		return fmt.Errorf("load actionable items: %w", err)
 	}
-	var mine []*memoryModels.MemoryItem
+	mine := make([]*memoryModels.MemoryItem, 0, len(items))
 	for _, di := range items {
-		if di.OwnerID == uid {
-			mine = append(mine, di.Item)
-		}
+		mine = append(mine, di.Item)
 	}
 
 	mine, ok := readableDigestItems(ctx, uid, mine)

@@ -28,6 +28,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	workAccess "github.com/akashc777/OneCamp/business/WorkAccess"
 )
 
 // ResourceKind enumerates the things a tool may touch. Closed on purpose: an
@@ -234,6 +236,9 @@ type ResourceRef struct {
 	// tool's Resource function. A Resource function that sets it is overruled, and a
 	// test enforces that it is derived rather than trusted.
 	Access Access
+	// Need is what a write asks of a task (TaskNeedOf), derived by the
+	// authorizer from the tool as Access is; zero is a change (NeedEditTask).
+	Need workAccess.Need
 }
 
 // ToolCallContext is what a handler receives. It carries the resolved identities so

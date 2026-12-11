@@ -15,8 +15,9 @@ import (
 // GetPeopleByUUIDs reads what an inbox item shows of the people in it: their
 // names, picture and whether they're a bot, by uuid, in one query, with the
 // email that tells which kind of bot one is (the caller never shows it). Ids
-// that aren't uuids are left out. Deleted people are read too: an item from
-// someone who has since left still says who it was.
+// that aren't uuids are left out. Deleted people are read too, with when they
+// left (user_deleted_at): an item from someone who has since left still says
+// who it was.
 func GetPeopleByUUIDs(ctx context.Context, userUUIDs []string) ([]*dgraphStruct.DgraphUser, error) {
 	list := dgraphquery.UUIDList(userUUIDs)
 	if list == "" {
@@ -31,6 +32,7 @@ func GetPeopleByUUIDs(ctx context.Context, userUUIDs []string) ([]*dgraphStruct.
 				user_profile_object_key
 				is_bot
 				user_email_id
+				user_deleted_at
 			}
 		}`, nil)
 	if err != nil {

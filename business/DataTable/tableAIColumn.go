@@ -249,6 +249,11 @@ func FillAIColumnWith(ctx context.Context, tableId, fieldId uuid.UUID, in FillIn
 	if prompt == "" {
 		return nil, fmt.Errorf("this column is not an AI column")
 	}
+	// A column locked to others is refused in its words before the model
+	// is asked for a cell it couldn't write.
+	if err := columnRefusal(ctx, t, actor, target.Id); err != nil {
+		return nil, err
+	}
 	f, ok := fillerFor(ctx, actor.UserID.String())
 	if !ok {
 		return nil, fmt.Errorf("AI is not enabled for this workspace")
@@ -293,8 +298,8 @@ func FillAIColumnWith(ctx context.Context, tableId, fieldId uuid.UUID, in FillIn
 	if err != nil {
 		return nil, fmt.Errorf("failed to load rows")
 	}
-	run := &fillRun{into: cs.ID, fill: fill.ID, table: t.Id}
-	asked, filled := fillCells(ctx, f, t, fields, cellsOfColumn(rows, target, prompt), false, time.Now().Add(aiFillRequestFor), run)
+	run := &fillRun{into: cs.ID, fill: fill.ID, table: t.Id, by: actor}
+	asked, filled := fillCells(ctx, f, t, fields, cellsOfColumn(ctx, t, actor, rows, target, prompt), false, time.Now().Add(aiFillRequestFor), run)
 	res.Filled, res.Skipped = filled, asked-filled
 	fill = advanceFill(ctx, t, fill, rows, asked, filled, len(rows) < aiFillPage, run)
 	res.Fill = fill
@@ -341,7 +346,7 @@ func fillAgain(ctx context.Context, f filler, t *model.DataTable, fields []*mode
 		return nil, fmt.Errorf("failed to start the fill")
 	}
 	res.ChangeSet = &cs.ID
-	asked, filled := fillCells(ctx, f, t, fields, cellsOfColumn(rows, target, prompt), true, time.Time{}, &fillRun{into: cs.ID})
+	asked, filled := fillCells(ctx, f, t, fields, cellsOfColumn(ctx, t, actor, rows, target, prompt), true, time.Time{}, &fillRun{into: cs.ID, by: actor})
 	res.Filled, res.Skipped = filled, asked-filled+len(rows)-asked
 	return res, nil
 }
@@ -365,10 +370,21 @@ func runningFill(f *model.AIFill) *FillResult {
 // turn queued by a server from before they had one writes), fill the fill
 // (uuid.Nil for none), read before each cell so a fill stopped ends within a
 // cell, and undone is set when a write finds the change set undone. A nil
-// run is no fill.
+// run is no fill. by is the person the fill writes for, whom the table's edit
+// rules ask about each cell it writes (ruled), as they would ask them.
 type fillRun struct {
 	into, fill, table uuid.UUID
 	undone, stopped   bool
+	by                Actor
+}
+
+// asker is whom the fill writes for: nobody (no person, refused by any edit
+// rule) without a run.
+func (r *fillRun) asker() Actor {
+	if r == nil {
+		return Actor{}
+	}
+	return r.by
 }
 
 func (r *fillRun) changeSet() uuid.UUID {
@@ -475,30 +491,59 @@ func aiColumn(fields []*model.Field, id uuid.UUID) *model.Field {
 }
 
 // aiCell is one cell a fill asks the model for: target's cell of row, by
-// prompt.
+// prompt. locked is a cell the table's edit rules refuse the fill's person
+// (lockCells): the fill passes it by and never asks the model for it.
 type aiCell struct {
 	row    *model.Row
 	target *model.Field
 	prompt string
+	locked bool
 }
 
-// cellsOfColumn are target's cells of rows.
-func cellsOfColumn(rows []*model.Row, target *model.Field, prompt string) []aiCell {
+// cellsOfColumn are target's cells of rows, for a, each marked locked when
+// t's edit rules refuse it to them (lockCells).
+func cellsOfColumn(ctx context.Context, t *model.DataTable, a Actor, rows []*model.Row, target *model.Field, prompt string) []aiCell {
 	out := make([]aiCell, len(rows))
 	for i, rw := range rows {
 		out[i] = aiCell{row: rw, target: target, prompt: prompt}
 	}
-	return out
+	return lockCells(ctx, t, a, out)
 }
 
-// cellsOfRow are row's cells of targets, auto AI columns, each by its prompt.
-func cellsOfRow(row *model.Row, targets []*model.Field) []aiCell {
+// cellsOfRow are row's cells of targets, auto AI columns, each by its prompt,
+// for a, each marked locked when t's edit rules refuse it to them (lockCells).
+func cellsOfRow(ctx context.Context, t *model.DataTable, a Actor, row *model.Row, targets []*model.Field) []aiCell {
+	return lockCells(ctx, t, a, rowAICells(row, targets))
+}
+
+// rowAICells are row's cells of targets, auto AI columns, each by its prompt.
+func rowAICells(row *model.Row, targets []*model.Field) []aiCell {
 	out := make([]aiCell, len(targets))
 	for i, target := range targets {
 		prompt, _ := aiConfigFromConfig(target.Config)
 		out[i] = aiCell{row: row, target: target, prompt: prompt}
 	}
 	return out
+}
+
+// lockCells marks each of cells that t's edit rules refuse a (and AlsoFor's
+// person) as locked, asked all at once (refusedCells), so that no fill, turn
+// or autofill asks the model for a cell it couldn't write. When the rules
+// can't be read it marks none: each write is still ruled as it's written.
+func lockCells(ctx context.Context, t *model.DataTable, a Actor, cells []aiCell) []aiCell {
+	asked := make([]model.Change, len(cells))
+	for i, c := range cells {
+		asked[i] = model.Change{Row: c.row.Id, Field: c.target.Id.String()}
+	}
+	refused, err := refusedCells(ctx, t, a, asked)
+	if err != nil {
+		helpers.LogWarnWithContext(ctx, "tables: an AI fill of table %s couldn't ask its edit rules first: %v", t.Id, err)
+		return cells
+	}
+	for i := range cells {
+		cells[i].locked = refused[i]
+	}
+	return cells
 }
 
 // columnsOf are the columns of cells, by id.
@@ -512,13 +557,21 @@ func columnsOf(cells []aiCell) []uuid.UUID {
 
 // fillCells fills each of cells in turn while the AI's rate allows, until
 // the deadline (none when zero), and while the fill's own time lasts (ctx):
-// the one loop of a column's fill, its background turns, a row's autofill
-// and its turns. It answers how many it asked the model for, the cells from
-// there on being left (the one a call was cut off at among them), and how
-// many of those it wrote.
+// the one loop of a column's fill, its background turns, a write's autofill
+// (one row's, or all a batch's rows' at once) and its turns. A locked cell (lockCells) is passed by: it takes none of the
+// rate and asks no model. It answers how many cells it went through, asked
+// the model for or passed by, the cells from there on being left (the one a
+// call was cut off at among them), and how many of those it wrote.
 func fillCells(ctx context.Context, f filler, t *model.DataTable, fields []*model.Field, cells []aiCell, again bool, until time.Time, run *fillRun) (asked, filled int) {
 	for _, c := range cells {
-		if ctx.Err() != nil || (!until.IsZero() && time.Now().After(until)) || !run.mayGoOn(ctx) || !f.allow(ctx) {
+		if ctx.Err() != nil || (!until.IsZero() && time.Now().After(until)) {
+			break
+		}
+		if c.locked {
+			asked++
+			continue
+		}
+		if !run.mayGoOn(ctx) || !f.allow(ctx) {
 			break
 		}
 		wrote := fillOneCell(ctx, f, t, fields, c.row, c.target, c.prompt, again, run)
@@ -574,12 +627,14 @@ func fillOneCell(ctx context.Context, f filler, t *model.DataTable, fields []*mo
 	if answer == "" {
 		return false
 	}
-	if uerr := writeCellInto(ctx, t, rw, target, answer, inputs, again, run.changeSet()); uerr != nil {
+	if uerr := writeCellInto(ctx, t, rw, target, answer, inputs, again, run.changeSet(), run.asker()); uerr != nil {
 		if errors.Is(uerr, model.ErrUndone) { // the fill was undone while the model answered: it ends
 			run.undone = true
 			return false
 		}
-		if !errors.Is(uerr, model.ErrAIKept) && !errors.Is(uerr, model.ErrCellChanged) { // written while the model answered
+		// Written while the model answered, or locked by a rule set since
+		// the fill asked (lockCells): expected, so not an error.
+		if !errors.Is(uerr, model.ErrAIKept) && !errors.Is(uerr, model.ErrCellChanged) && !isLocked(uerr) {
 			helpers.LogErrorWithContext(ctx, "fillOneCell write cell err: %v", uerr)
 		}
 		return false
@@ -603,12 +658,60 @@ func fillOneCell(ctx context.Context, f filler, t *model.DataTable, fields []*mo
 // table.row.updated. The actor has already been permission-checked by the
 // CreateRow/UpdateRow caller. fields are the table's live fields as the
 // write read them: the autofill reads none again (a batch's rows share them).
-func AutofillRowOnWrite(ctx context.Context, t *model.DataTable, fields []*model.Field, row *model.Row, changed map[string]bool, actor Actor) {
-	if t == nil || row == nil {
+// write is the write's change set, which the autofill's is named after
+// (model.AutofillOf): the undo of a write that made the row finds it. nil
+// for none.
+func AutofillRowOnWrite(ctx context.Context, t *model.DataTable, fields []*model.Field, row *model.Row, changed map[string]bool, write *model.ChangeSet, actor Actor) {
+	if row == nil {
 		return
 	}
-	due := autofillDue(fields, row, changed)
-	if len(due) == 0 {
+	autofillRows(ctx, t, fields, []rowWrite{{row: row, changed: changed}}, write, actor)
+}
+
+// autofillRows is the autofill (AutofillRowOnWrite) of rows a write changed,
+// one row for a single write, every row it changed for a batch, as one piece
+// of work, as the write is one action: the table's edit rules are asked once
+// for all their due cells (lockCells: one read of the rules and, for a row
+// rule, one of all the rows' owners), not once a row, and the cells they let
+// actor write are then filled together (autofillCells), row after row, each
+// row's cells in its columns' order. A batch's autofill is so one change set
+// of the writer's, whose one undo puts back every row it wrote; each row's
+// was its own, and a paste took an undo a row. write is the write's change
+// set (AutofillRowOnWrite).
+func autofillRows(ctx context.Context, t *model.DataTable, fields []*model.Field, rows []rowWrite, write *model.ChangeSet, actor Actor) {
+	if t == nil {
+		return
+	}
+	writeID := uuid.Nil
+	if write != nil {
+		writeID = write.ID
+	}
+	var cells []aiCell
+	for _, w := range rows {
+		cells = append(cells, rowAICells(w.row, autofillDue(fields, w.row, w.changed))...)
+	}
+	if len(cells) == 0 {
+		return
+	}
+	// A column the table's edit rules lock to others is left out before
+	// anything else: the model isn't asked for it, and no turn is queued
+	// for it.
+	cells = lockCells(ctx, t, actor, cells)
+	autofillCells(ctx, t, fields, slices.DeleteFunc(cells, func(c aiCell) bool { return c.locked }), writeID, actor)
+}
+
+// autofillCells fills cells, the due cells of one or more rows that their
+// writer may write, with one filler (fillerFor) and in one fill loop
+// (fillCells), as one change set of the writer's (fillChangeSet), leaving to
+// the background those the AI's rate doesn't reach now: a turn a row, each
+// with that row's columns left (rowTurns), all queued in one write to the
+// outbox (queueRest). However many rows, it makes one change set and one
+// write to the outbox, not one of each a row. The change set is named after
+// write's (model.AutofillOf), whose undo stops it; a write starts one
+// autofill, and a second start of one would be refused by its key and fill
+// nothing.
+func autofillCells(ctx context.Context, t *model.DataTable, fields []*model.Field, cells []aiCell, write uuid.UUID, actor Actor) {
+	if len(cells) == 0 {
 		return
 	}
 	f, ok := fillerFor(ctx, actor.UserID.String())
@@ -616,18 +719,36 @@ func AutofillRowOnWrite(ctx context.Context, t *model.DataTable, fields []*model
 		return
 	}
 	cs := fillChangeSet(ctx, t.Id, actor)
+	cs.ID = model.AutofillOf(write)
 	if err := model.StartChangeSet(ctx, cs); err != nil {
-		helpers.LogErrorWithContext(ctx, "AutofillRowOnWrite: the row's autofill has no change set: %v", err)
+		helpers.LogErrorWithContext(ctx, "AutofillRowOnWrite: the rows' autofill has no change set: %v", err)
 		return
 	}
-	cells := cellsOfRow(row, due)
-	run := &fillRun{into: cs.ID}
+	run := &fillRun{into: cs.ID, by: actor}
 	asked, _ := fillCells(ctx, f, t, fields, cells, false, time.Time{}, run)
 	if left := cells[asked:]; len(left) > 0 && !run.ended() {
-		if err := queueRest(ctx, aiFillJob{table: t.Id, row: row.Id, fields: columnsOf(left), into: cs.ID, by: actor}); err != nil {
-			helpers.LogErrorWithContext(ctx, "AutofillRowOnWrite: the row's autofill wasn't queued: %v", err)
+		if err := queueRest(ctx, rowTurns(t.Id, left, cs.ID, actor)...); err != nil {
+			helpers.LogErrorWithContext(ctx, "AutofillRowOnWrite: the rows' autofill wasn't queued: %v", err)
 		}
 	}
+}
+
+// rowTurns are the turns that leave cells, of one or more rows, to the
+// background into the change set into, for by: one a row, with that row's
+// columns of cells, the rows in the order cells first name them.
+func rowTurns(table uuid.UUID, cells []aiCell, into uuid.UUID, by Actor) []aiFillJob {
+	var out []aiFillJob
+	at := map[uuid.UUID]int{}
+	for _, c := range cells {
+		i, has := at[c.row.Id]
+		if !has {
+			i = len(out)
+			at[c.row.Id] = i
+			out = append(out, aiFillJob{table: table, row: c.row.Id, into: into, by: by})
+		}
+		out[i].fields = append(out[i].fields, c.target.Id)
+	}
+	return out
 }
 
 // autofillDue is the auto AI columns a write that changed these cells (by
@@ -747,7 +868,7 @@ func readCells(fields []*model.Field, rw *model.Row, prompt string) string {
 // autofill's, stored already (model.ChangeSet.Append); with none (uuid.Nil)
 // the write is a change set of its own, the AI's. A change set undone
 // already takes no more (model.ErrUndone).
-func writeCellInto(ctx context.Context, t *model.DataTable, rw *model.Row, target *model.Field, value, inputs string, again bool, into uuid.UUID) error {
+func writeCellInto(ctx context.Context, t *model.DataTable, rw *model.Row, target *model.Field, value, inputs string, again bool, into uuid.UUID, as Actor) error {
 	fieldID := target.Id.String()
 	cells, cerr := fieldTypes.Kinds.Check([]*model.Field{target}, map[string]interface{}{fieldID: value}, fieldTypes.Input{})
 	if cerr != nil {
@@ -768,7 +889,7 @@ func writeCellInto(ctx context.Context, t *model.DataTable, rw *model.Row, targe
 	if into != uuid.Nil {
 		cs.ID, cs.Append = into, true
 	}
-	updated, uerr := model.WriteAICell(ctx, t.Id, rw.Id, fieldID, string(blob), read[fieldID], inputs, again, maxValuesBytes, cs, observe)
+	updated, uerr := model.WriteAICell(ctx, t.Id, rw.Id, fieldID, string(blob), read[fieldID], inputs, again, maxValuesBytes, cs, ruled(t, as))
 	if uerr != nil {
 		return uerr
 	}

@@ -263,15 +263,24 @@ func TestSendingAFormPutsItsFilesOnTheTask(t *testing.T) {
 		claim   func(context.Context, uuid.UUID, string, []uuid.UUID, uuid.UUID, uuid.UUID) ([]formModel.Upload, error)
 		release func(context.Context, []uuid.UUID, uuid.UUID) error
 		make    func(context.Context, *userModels.UserInfo, uuid.UUID, taskWriter.NewTask) (uuid.UUID, error)
-		record  func(context.Context, uuid.UUID, *uuid.UUID, *uuid.UUID, []byte) (uuid.UUID, error)
-		count   func(context.Context, uuid.UUID, time.Time) (int, error)
+		sub     func(context.Context, uuid.UUID, time.Time, int, []byte) (uuid.UUID, bool, error)
+		keep    func(context.Context, uuid.UUID, *uuid.UUID, *uuid.UUID, []byte) error
+		unclaim func(context.Context, uuid.UUID) error
 		tell    func(context.Context, map[string]interface{})
-	}{claimUploads, releaseUploads, makeTask, recordSubmission, countSince, tellRules}
+	}{claimUploads, releaseUploads, makeTask, claimSubmission, keepSubmission, unclaimSubmission, tellRules}
 	t.Cleanup(func() {
-		claimUploads, releaseUploads, makeTask, recordSubmission, countSince, tellRules =
-			saved.claim, saved.release, saved.make, saved.record, saved.count, saved.tell
+		claimUploads, releaseUploads, makeTask, claimSubmission, keepSubmission, unclaimSubmission, tellRules =
+			saved.claim, saved.release, saved.make, saved.sub, saved.keep, saved.unclaim, saved.tell
 	})
-	countSince = func(context.Context, uuid.UUID, time.Time) (int, error) { return 0, nil }
+	place := uuid.New()
+	var given []uuid.UUID
+	claimSubmission = func(context.Context, uuid.UUID, time.Time, int, []byte) (uuid.UUID, bool, error) {
+		return place, true, nil
+	}
+	unclaimSubmission = func(_ context.Context, id uuid.UUID) error {
+		given = append(given, id)
+		return nil
+	}
 	claimUploads = func(_ context.Context, form uuid.UUID, c string, ids []uuid.UUID, project, owner uuid.UUID) ([]formModel.Upload, error) {
 		claimedWith = c
 		if form != l.form.Id || project != l.form.ProjectUUID || owner != l.form.CreatedBy {
@@ -296,9 +305,9 @@ func TestSendingAFormPutsItsFilesOnTheTask(t *testing.T) {
 		return uuid.New(), nil
 	}
 	var recorded string
-	recordSubmission = func(_ context.Context, _ uuid.UUID, _, _ *uuid.UUID, answers []byte) (uuid.UUID, error) {
+	keepSubmission = func(_ context.Context, _ uuid.UUID, _, _ *uuid.UUID, answers []byte) error {
 		recorded = string(answers)
-		return uuid.New(), nil
+		return nil
 	}
 	told := make(chan map[string]interface{}, 1)
 	tellRules = func(_ context.Context, event map[string]interface{}) { told <- event }
@@ -337,6 +346,9 @@ func TestSendingAFormPutsItsFilesOnTheTask(t *testing.T) {
 	}
 	if len(released) != 2 {
 		t.Errorf("released %v after the task failed, want both files back", released)
+	}
+	if len(given) != 1 || given[0] != place {
+		t.Errorf("gave back %v after the task failed, want its place under the cap %s", given, place)
 	}
 
 	// Files sent with no claim, or with one that took none of them, aren't

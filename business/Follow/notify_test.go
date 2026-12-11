@@ -140,6 +140,17 @@ func TestSharingTellsThePeopleWhoGainedAccess(t *testing.T) {
 	if n := got[0].notice; n.Title != "Person a1 shared ‘Launch notes’ with you" || n.Body != "You can read it and comment on it." || n.Data["level"] != "comment" {
 		t.Errorf("sharing reads %+v", n)
 	}
+	askedAgainAsDoc(t, "sharing", got[0].notice)
+}
+
+// askedAgainAsDoc checks n's email is asked again at the send (business/
+// Notification recheck.go) as the doc, by someone it is for: whoever loses the
+// doc before the send isn't emailed its title.
+func askedAgainAsDoc(t *testing.T, what string, n notificationBusiness.Notice) {
+	t.Helper()
+	if want := (&notificationBusiness.About{Kind: notificationBusiness.AboutDoc, Item: docID, Heard: notifylevel.Named}); !reflect.DeepEqual(n.About, want) {
+		t.Errorf("%s is asked again at the send as %+v, want %+v", what, n.About, want)
+	}
 }
 
 // A new proposal tells the owner (unless they chose "none") and whoever
@@ -156,6 +167,7 @@ func TestAProposalTellsTheOwnerAndFollowers(t *testing.T) {
 	if n := got[0].notice; n.Title != "Person b7 proposed a change to Launch notes for Person a2" || n.DedupKey != "doc.proposal.created|p1" {
 		t.Errorf("the proposal reads %+v", n)
 	}
+	askedAgainAsDoc(t, "a proposal", got[0].notice)
 
 	ts = withNotifySeams(t, map[string]string{ownerID: ModeNone})
 	notify(context.Background(), resourceEventBusiness.Event{Kind: resourceEventBusiness.DocProposalCreated, ResourceKind: "doc", ResourceUUID: docID,
@@ -183,6 +195,7 @@ func TestADecisionTellsTheProposer(t *testing.T) {
 		if want := "Person a1 " + verb + " your proposed change to Launch notes"; got[0].notice.Title != want {
 			t.Errorf("%s reads %q, want %q", kind, got[0].notice.Title, want)
 		}
+		askedAgainAsDoc(t, string(kind), got[0].notice)
 	}
 }
 

@@ -1,0 +1,15 @@
+-- Migration 630 (boards lane, claude-boards-08 + miro-33): a guest invited to
+-- one board by address.
+--
+-- An invite is a guest grant like a board's link (one token, one board, a
+-- role, an end, an optional password), made for one address and mailed to it.
+-- invitee_email is that address, trimmed and in lower case
+-- (business/Guest NormalInviteAddress); NULL for a plain link, which names no
+-- one. It is read with its grant and compared only inside one board's grants
+-- (the live-invite check of domain/Guest InsertInvite filters on resource_id
+-- first, idx_guest_grants_resource from migration 363), so it needs no index
+-- of its own, and never one over the whole address (a btree entry holds at
+-- most 2,704 bytes). A nullable column without a default: no table rewrite on
+-- Postgres 12. The board link history's index is migration 631's, built
+-- CONCURRENTLY on its own.
+ALTER TABLE guest_grants ADD COLUMN IF NOT EXISTS invitee_email text;

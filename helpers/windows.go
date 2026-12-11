@@ -83,7 +83,8 @@ type originKey struct{}
 
 // WithOrigin marks ctx as one action's, named id: a change someone made once
 // that sets many jobs going (a bulk change, and the rule runs its events set
-// going, which keep the context's values), so what they tell can be told
+// going, which keep it: business/Workflow asItsMaker, and the hand-off to the
+// workers), so what they tell can be told
 // together (Windows). An origin ctx has already stays: the action is the
 // outermost one. An empty id marks nothing.
 func WithOrigin(ctx context.Context, id string) context.Context {

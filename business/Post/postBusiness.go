@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	attachmentBusiness "github.com/akashc777/OneCamp/business/Attachment"
+	linkPreviewBusiness "github.com/akashc777/OneCamp/business/LinkPreview"
 	messageDomain "github.com/akashc777/OneCamp/domain/Message"
 	postgresStruct "github.com/akashc777/OneCamp/models/postgres"
 	"time"
@@ -362,13 +363,14 @@ func sendNewPostNotification(title string, body string, channelId string, mentio
 // (business/Notify Tell: Plan, then Deliver, which records each delivery
 // once): who hears of it is the router's (the mentioned, the replied-to
 // author, the teams and broadcast its write reached, keyword matches, those
-// who hear everything), and of those newly told, the Inbox's live item goes
-// to each told in the Inbox, and the email to each Plan emails (those its own
+// who hear everything), and of those newly told (the outbox's sink: those the
+// plan tells, its claims letting through those not told yet), the Inbox's
+// live item goes to each told in the Inbox, and the email to each Plan emails (those its own
 // chips name and the replied-to author: a broadcast or a team's mention is
 // never emailed). html is the post as written: whom its own chips name, and
 // the teams and broadcast it asks for. mentionsDgraphUsersList is everyone
 // its write recorded as mentioned or reached: a plan never reaches more.
-func notifyNewPost(ctx context.Context, title string, body string, html string, channelId string, mentionsDgraphUsersList []*dgraphStruct.DgraphUser, dgraphChannelInfo *dgraphStruct.DgraphChannel, postID string, userDgraph *dgraphStruct.DgraphUser, replyToAuthorUUID string, tell outboxBusiness.Told) {
+func notifyNewPost(ctx context.Context, title string, body string, html string, channelId string, mentionsDgraphUsersList []*dgraphStruct.DgraphUser, dgraphChannelInfo *dgraphStruct.DgraphChannel, postID string, userDgraph *dgraphStruct.DgraphUser, replyToAuthorUUID string, tell *outboxBusiness.Notices) {
 	named := namedIn(html, mentionsDgraphUsersList)
 	var mentions []string
 	for _, m := range mentionsDgraphUsersList {
@@ -377,7 +379,7 @@ func notifyNewPost(ctx context.Context, title string, body string, html string, 
 		}
 	}
 	asked := reachBusiness.Parse(html)
-	told := notifyBusiness.Tell(ctx, notifyBusiness.Event{
+	newly, planned := tellPost(ctx, notifyBusiness.Event{
 		ID:        "channel:" + channelId + ":" + postID,
 		Cause:     notifyBusiness.CauseMessage,
 		Actor:     userDgraph.Uuid,
@@ -399,33 +401,37 @@ func notifyNewPost(ctx context.Context, title string, body string, html string, 
 			firebaseInit.FIREBASE_PUSH_DATA_ICON:      userBusiness.GetSignedProfileURL(ctx, userDgraph.ProfileKey),
 		},
 	})
+	// A sink's retry is newly told nobody, so it tells the plan, its claims
+	// letting through only those not told yet (outboxBusiness.Whom).
+	told := outboxBusiness.Whom(tell, newly, planned)
 	if len(told) == 0 {
 		return
 	}
 
-	// The live Activity (Inbox) item, to each told in the Inbox.
-	for _, recipientID := range tell.Only("activity", notifyBusiness.By(told, notifyBusiness.ToInbox)) {
-		activityItem := &dgraphModels.UnifiedActivityItem{
-			ActivityType: mqttStruct.MESSAGE_ACTIVITY_MENTION,
-			Time:         time.Now().UTC().Format(time.RFC3339Nano),
-			Mention: &dgraphStruct.DgraphMentions{
-				PostUuid: postID,
-				Post: &dgraphStruct.DgraphPost{
-					Uuid: postID,
-					Text: body,
-					PostBy: &dgraphStruct.DgraphUser{
-						Uuid:     userDgraph.Uuid,
-						UserName: userDgraph.DisplayName(),
-					},
-					Channel: &dgraphStruct.DgraphChannel{
-						Uuid: channelId,
-						Name: dgraphChannelInfo.Name,
-					},
+	// The live Activity (Inbox) item, to each told in the Inbox: one that
+	// didn't go is given back to tell, so the sink's retry sends it.
+	activityItem := &dgraphModels.UnifiedActivityItem{
+		ActivityType: mqttStruct.MESSAGE_ACTIVITY_MENTION,
+		Time:         time.Now().UTC().Format(time.RFC3339Nano),
+		Mention: &dgraphStruct.DgraphMentions{
+			PostUuid: postID,
+			Post: &dgraphStruct.DgraphPost{
+				Uuid: postID,
+				Text: body,
+				PostBy: &dgraphStruct.DgraphUser{
+					Uuid:     userDgraph.Uuid,
+					UserName: userDgraph.DisplayName(),
 				},
-				CreatedAt: helpers.TimePointer(time.Now()),
+				Channel: &dgraphStruct.DgraphChannel{
+					Uuid: channelId,
+					Name: dgraphChannelInfo.Name,
+				},
 			},
-		}
-		activityBusiness.PublishActivityToUser(recipientID, activityItem)
+			CreatedAt: helpers.TimePointer(time.Now()),
+		},
+	}
+	for r, err := range sendActivityTo(ctx, tell.Only("activity", notifyBusiness.By(told, notifyBusiness.ToInbox)), activityItem) {
+		tell.Failed("activity", r, err)
 	}
 
 	// Email stays the site's (A4 H2 moved push and desktop only): to those
@@ -442,6 +448,12 @@ func notifyNewPost(ctx context.Context, title string, body string, html string, 
 		tell.Only("email", notifyBusiness.By(told, notifyBusiness.ToEmail)),
 	)
 }
+
+// How a new post is told (notifyNewPost): seams for its test.
+var (
+	tellPost       = notifyBusiness.TellPlanned
+	sendActivityTo = activityBusiness.SendActivityToUsers
+)
 
 // widest is the widest broadcast of bs: @channel or @everyone, else @here.
 // Pure.
@@ -518,6 +530,11 @@ func UpdatePostComment(ctx context.Context, commentUUID uuid.UUID, commentInfo *
 		UpdatedAt: &currentTime,
 	}
 
+	// The cards taken off the reply stay off: the edit saves, tells and
+	// sends its text with them.
+	dgraphComment.Text = linkPreviewBusiness.KeepOff(ctx, messageDomain.CommentText, commentUUID, dgraphComment.Text)
+	commentInfo.HTMLText = dgraphComment.Text
+
 	// Who the reply named before this save: only whom it adds is told.
 	mentions, tellMentions := notificationBusiness.SaveOfMentions(ctx, "comment", commentUUID.String(), mentionsDgraphUsersList)
 
@@ -543,6 +560,8 @@ func UpdatePostComment(ctx context.Context, commentUUID uuid.UUID, commentInfo *
 		CommentUuid: commentInfo.Uuid,
 		HTMLText:    commentInfo.HTMLText,
 		UserUuid:    rawDgraphCommentInfo.CommentBy.Uuid,
+		// The edit's time, which the web app shows as the reply's edit mark.
+		UpdatedAt: &currentTime,
 	}
 
 	if helpers.IsBulkImport(ctx) {
@@ -702,6 +721,8 @@ func GetPostByUUID(ctx context.Context, postUUID uuid.UUID) (postInfo *models.Po
 }
 
 func UpdatePost(ctx context.Context, inputPostInfo *adapter.InputCreateOrUpdatePostInfo, mentions []*dgraphStruct.DgraphUser, postUUID uuid.UUID, channelId string, postByUUID string) (err error) {
+	// The cards taken off the post stay off.
+	inputPostInfo.HTMLText = linkPreviewBusiness.KeepOff(ctx, messageDomain.PostText, postUUID, inputPostInfo.HTMLText)
 
 	// Who the message named before this save: only whom it adds is told.
 	saved, tellMentions := notificationBusiness.SaveOfMentions(ctx, "post", postUUID.String(), mentions)

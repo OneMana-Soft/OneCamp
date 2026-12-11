@@ -221,13 +221,13 @@ func TestCheckingRefusesAnEndpointItWouldNeverDial(t *testing.T) {
 // The reason is translated when it is ours rather than the remote's: a dial
 // the guard refused says which rule refused it.
 func TestACheckSaysWhenTheRefusalWasOurs(t *testing.T) {
-	if got := remoteCheckError(errors.New("agui: ai: local-only mode is on — refusing to send content to a non-local model endpoint: 1.2.3.4"), true); !strings.HasPrefix(got, "Local-only AI mode is on") {
+	if got := remoteCheckError(context.Background(), errors.New("agui: ai: local-only mode is on — refusing to send content to a non-local model endpoint: 1.2.3.4"), true, nil); !strings.HasPrefix(got, "Local-only AI mode is on") {
 		t.Errorf("local-only = %q", got)
 	}
-	if got := remoteCheckError(errors.New("agui: ai: connection to this address is blocked for security (cloud metadata / link-local)"), true); !strings.Contains(got, "cloud metadata") {
+	if got := remoteCheckError(context.Background(), errors.New("agui: ai: connection to this address is blocked for security (cloud metadata / link-local)"), true, nil); !strings.Contains(got, "cloud metadata") {
 		t.Errorf("blocked = %q", got)
 	}
-	if got := remoteCheckError(errors.New("agui: remote answered 500: boom"), true); got != "remote answered 500: boom" {
+	if got := remoteCheckError(context.Background(), errors.New("agui: remote answered 500: boom"), true, nil); got != "remote answered 500: boom" {
 		t.Errorf("an ordinary failure must be passed through: %q", got)
 	}
 }
@@ -238,16 +238,16 @@ func TestACheckLeadsWithTheReasonNotTheUrl(t *testing.T) {
 	// The REAL shape, copied from a live refusal: this package wraps, Go's HTTP
 	// client wraps, and the dialer wrapped. My first version of this test
 	// invented a one-layer string, passed, and shipped a trim that never fired.
-	got := remoteCheckError(errors.New(`agui: Post "http://example.com/ag-ui": agui: refusing to send workspace content to a remote agent outside your own network over plain http; use https (example.com resolves to 93.184.216.34)`), true)
+	got := remoteCheckError(context.Background(), errors.New(`agui: Post "http://example.com/ag-ui": agui: refusing to send workspace content to a remote agent outside your own network over plain http; use https (example.com resolves to 93.184.216.34)`), true, nil)
 	if !strings.HasPrefix(got, "refusing to send workspace content") {
 		t.Errorf("message = %q", got)
 	}
 	// An error that is not wrapped that way is left alone.
-	if got := remoteCheckError(errors.New("agui: remote answered 500: boom"), true); got != "remote answered 500: boom" {
+	if got := remoteCheckError(context.Background(), errors.New("agui: remote answered 500: boom"), true, nil); got != "remote answered 500: boom" {
 		t.Errorf("unwrapped message = %q", got)
 	}
 	// And a url containing the marker inside it does not confuse the trim.
-	if got := remoteCheckError(errors.New(`Post "https://x.example.com/a": dial tcp: lookup failed`), true); got != "dial tcp: lookup failed" {
+	if got := remoteCheckError(context.Background(), errors.New(`Post "https://x.example.com/a": dial tcp: lookup failed`), true, nil); got != "dial tcp: lookup failed" {
 		t.Errorf("message = %q", got)
 	}
 }

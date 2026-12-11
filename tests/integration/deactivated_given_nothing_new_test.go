@@ -19,6 +19,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -276,5 +278,60 @@ func TestADeactivatedPersonIsGivenNothingNew(t *testing.T) {
 	}
 	if code, said := call(channelController.AddChannelMember, olu, map[string]any{"channel_id": channel, "user_id": sam}); code != http.StatusOK {
 		t.Errorf("adding Sam to the channel once he's back: %d %q", code, said)
+	}
+
+	// S4 a channel adds members only: not an app's bot, not an external
+	// person, and not someone deactivated in Postgres whose graph write hasn't
+	// landed (DeactivateUser writes Postgres first and fails closed on it).
+	bot, guest, drift := uuid.New(), uuid.New(), uuid.New()
+	exec(`INSERT INTO users (id, email_id, username, display_name, is_bot, is_external, deleted_at, created_at, updated_at) VALUES
+		($1, $4, 'an-app-s4', 'An app', true, true, NULL, NOW(), NOW()),
+		($2, 'guest@partner.test', 'guest-s4', 'Gus Est', false, true, NULL, NOW(), NOW()),
+		($3, 'drift@acme.test', 'drift-s4', 'Dee Rift', false, false, NOW(), NOW(), NOW())`, bot, guest, drift, bot.String()+"@bots.test")
+	dg.Mutate(t, []map[string]any{
+		{"uid": "_:bot", "dgraph.type": "User", "user_uuid": bot.String(), "user_name": "An app", "is_bot": true, "is_external": true},
+		{"uid": "_:guest", "dgraph.type": "User", "user_uuid": guest.String(), "user_name": "Gus Est", "is_external": true},
+		{"uid": "_:drift", "dgraph.type": "User", "user_uuid": drift.String(), "user_name": "Dee Rift"},
+	})
+	channelMembers := func() []string {
+		var out struct {
+			C []struct {
+				M []struct {
+					ID string `json:"user_uuid"`
+				} `json:"ch_members"`
+			} `json:"c"`
+		}
+		if err := json.Unmarshal(dg.Query(t, `{ c(func: eq(ch_uuid, "`+channel+`")) { ch_members { user_uuid } } }`), &out); err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, c := range out.C {
+			for _, m := range c.M {
+				ids = append(ids, m.ID)
+			}
+		}
+		sort.Strings(ids)
+		return ids
+	}
+	inChannel := channelMembers()
+	for _, refused := range []struct {
+		name  string
+		id    uuid.UUID
+		words string // "" is any words: the refusal is the deactivation's
+	}{
+		{"an app's bot", bot, "Cannot add external users to channels"},
+		{"an external person", guest, "Cannot add external users to channels"},
+		{"someone deactivated in Postgres alone", drift, ""},
+	} {
+		code, said := call(channelController.AddChannelMember, olu, map[string]any{"channel_id": channel, "user_id": refused.id.String()})
+		switch {
+		case refused.words != "" && (code != http.StatusBadRequest || said != refused.words):
+			t.Errorf("adding %s to the channel: %d %q, want 400 %q", refused.name, code, said, refused.words)
+		case refused.words == "" && (code == http.StatusOK || said == ""):
+			t.Errorf("adding %s to the channel: %d %q, want refused in words", refused.name, code, said)
+		}
+	}
+	if after := channelMembers(); strings.Join(after, " ") != strings.Join(inChannel, " ") {
+		t.Errorf("the channel's members after three refused adds: %v, want them unchanged: %v", after, inChannel)
 	}
 }

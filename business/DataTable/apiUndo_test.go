@@ -22,6 +22,10 @@ func TestEveryRecoverableTablesOpNamesItsPublishedUndo(t *testing.T) {
 		"tables.row.delete":    "[tables.trash.restore]",
 		"tables.row.update":    "[tables.row.history tables.row.update]",
 		"tables.trash.restore": "[tables.field.delete tables.row.delete tables.view.delete]",
+		// RLR: a row put back is put back again to the change before it;
+		// a table put back so too, and its rows trashed come back.
+		"tables.row.restore":     "[tables.row.history tables.row.restore]",
+		"tables.rows.restore_to": "[tables.row.restore tables.rows.restore_to tables.trash.restore]",
 		// Tables H2b: a field or a view made is deleted to the trash, one
 		// changed is changed back (a field's cells from their rows'
 		// history), and one deleted comes back from the trash.

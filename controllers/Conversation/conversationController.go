@@ -32,6 +32,10 @@ func who(r *http.Request) *userModels.UserInfo {
 // rule's refusal in its words, a conversation that isn't there (or the person
 // can't read) as a 404, and anything else as a 503 to try again.
 func answerFailure(w http.ResponseWriter, r *http.Request, err error, where string) {
+	// A name that's taken (a group made a private channel): 409 name_taken.
+	if helpers.WriteRefusal(w, err) {
+		return
+	}
 	if rj, ok := sendBusiness.AsRejection(err); ok {
 		helpers.WriteJSON(w, rj.Status, helpers.Envolope{"msg": rj.Msg})
 		return

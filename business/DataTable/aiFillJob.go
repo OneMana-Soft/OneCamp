@@ -67,22 +67,47 @@ type aiFillJob struct {
 	fields                        []uuid.UUID
 	budget                        int
 	by                            Actor
+	// also is the person an agent wrote for (AlsoFor), whom the edit rules
+	// and the tables' reach ask too; uuid.Nil for none. token is whether an
+	// API token asked for the work, which holds by and also to a member's
+	// powers (helpers.ActsThroughToken). A turn is ruled as its request was.
+	also  uuid.UUID
+	token bool
 }
 
-// queueRest leaves j, the rest of a fill, to the background, on a context
-// of its own: a request, or a turn's minute for the outbox's sink, may have
-// run out during the fill's last call, and a turn that couldn't queue its
-// next would run again with its old budget.
-func queueRest(ctx context.Context, j aiFillJob) error {
+// queueRest leaves js, the rest of a fill (a turn, or a batch's autofill's
+// turns, one a row), to the background in one write to the outbox, on a
+// context of its own: a request, or a turn's minute for the outbox's sink,
+// may have run out during the fill's last call, and a turn that couldn't
+// queue its next would run again with its old budget. Each job keeps whom
+// ctx's work is for besides its by (AlsoFor's person) and whether a token
+// asked for it, as nothing else of ctx reaches the worker (runAIFill).
+func queueRest(ctx context.Context, js ...aiFillJob) error {
+	also, has := ctx.Value(alsoKey{}).(Actor)
+	token := helpers.ActsThroughToken(ctx)
+	es := make([]outboxBusiness.Entry, len(js))
+	for i, j := range js {
+		if has {
+			j.also = also.UserID
+		}
+		j.token = token
+		es[i] = aiFillEntry(j)
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queueRestFor)
 	defer cancel()
-	return enqueueFill(ctx, aiFillEntry(j))
+	return enqueueFill(ctx, es...)
 }
 
 // aiFillEntry is j as the outbox keeps it.
 func aiFillEntry(j aiFillJob) outboxBusiness.Entry {
 	e := outboxBusiness.Entry{Topic: aiFillTopic, Kind: aiFillKind, Actor: j.by.UserID.String(),
 		Entities: map[string]string{"table": j.table.String()}}
+	if j.also != uuid.Nil {
+		e.Entities["also"] = j.also.String()
+	}
+	if j.token {
+		e.Entities["token"] = "true"
+	}
 	if j.row != uuid.Nil {
 		ids := make([]string, len(j.fields))
 		for i, f := range j.fields {
@@ -115,6 +140,12 @@ func jobOf(ev outboxBusiness.Event) (aiFillJob, bool) {
 	if j.table, err = uuid.Parse(ev.Entities["table"]); err != nil {
 		return j, false
 	}
+	if also := ev.Entities["also"]; also != "" {
+		if j.also, err = uuid.Parse(also); err != nil {
+			return j, false
+		}
+	}
+	j.token = ev.Entities["token"] == "true"
 	if row := ev.Entities["row"]; row != "" {
 		if j.row, err = uuid.Parse(row); err != nil {
 			return j, false
@@ -165,7 +196,15 @@ func runAIFill(ctx context.Context, ev outboxBusiness.Event) error {
 		helpers.LogWarnWithContext(ctx, "tables: the AI fill of table %s stops: %s", j.table, may.Reason)
 		return j.stop(ctx)
 	}
-	j.by.IsAdmin = fillIsAdmin(ctx, &j.by.UserID)
+	// The turn acts as its request did: a token's work as a member, and an
+	// agent's for the person who asked it too.
+	if j.token {
+		ctx = helpers.WithActsThroughToken(ctx)
+	}
+	j.by.IsAdmin = fillIsAdmin(ctx, &j.by.UserID) && !helpers.ActsThroughToken(ctx)
+	if j.also != uuid.Nil {
+		ctx = AlsoFor(ctx, Actor{UserID: j.also, IsAdmin: fillIsAdmin(ctx, &j.also) && !helpers.ActsThroughToken(ctx)})
+	}
 	ctx = asViewer(ctx, j.by)
 	t, err := loadEditable(ctx, j.table, j.by)
 	if errors.Is(err, errNotFound) || errors.Is(err, errForbidden) {
@@ -200,7 +239,7 @@ func runAIFill(ctx context.Context, ev outboxBusiness.Event) error {
 	if err != nil {
 		return err
 	}
-	asked, _ := fillCells(ctx, f, t, fields, cellsOfColumn(rows, target, prompt), false, time.Now().Add(aiFillTurn), nil)
+	asked, _ := fillCells(ctx, f, t, fields, cellsOfColumn(ctx, t, j.by, rows, target, prompt), false, time.Now().Add(aiFillTurn), &fillRun{by: j.by})
 	switch {
 	case len(rows) == 0:
 		return nil
@@ -215,9 +254,11 @@ func runAIFill(ctx context.Context, ev outboxBusiness.Event) error {
 
 // fillRowTurn refills the auto columns a row's write left to the background:
 // each still an auto AI column the row's writer hasn't since written, into
-// the autofill's change set. One undone since ends it.
+// the autofill's change set. One undone since ends it: before the turn, its
+// row is read with the change set's mark, and none comes back (no model is
+// asked); while it runs, its write is refused (model.ErrUndone).
 func fillRowTurn(ctx context.Context, f filler, t *model.DataTable, fields []*model.Field, j aiFillJob) error {
-	rw, err := model.GetRowByID(ctx, j.table, j.row)
+	rw, err := model.RowToRefill(ctx, j.table, j.row, j.into)
 	if err != nil {
 		return err
 	}
@@ -232,8 +273,8 @@ func fillRowTurn(ctx context.Context, f filler, t *model.DataTable, fields []*mo
 			}
 		}
 	}
-	cells := cellsOfRow(rw, due)
-	run := &fillRun{into: j.into}
+	cells := cellsOfRow(ctx, t, j.by, rw, due)
+	run := &fillRun{into: j.into, by: j.by}
 	asked, _ := fillCells(ctx, f, t, fields, cells, false, time.Now().Add(aiFillTurn), run)
 	switch {
 	case asked == len(cells) || run.ended():
@@ -275,8 +316,8 @@ func fillTurn(ctx context.Context, f filler, t *model.DataTable, fields []*model
 	if err != nil {
 		return err
 	}
-	run := &fillRun{into: *fill.ChangeSet, fill: fill.ID, table: t.Id}
-	asked, filled := fillCells(ctx, f, t, fields, cellsOfColumn(rows, target, prompt), false, time.Now().Add(aiFillTurn), run)
+	run := &fillRun{into: *fill.ChangeSet, fill: fill.ID, table: t.Id, by: j.by}
+	asked, filled := fillCells(ctx, f, t, fields, cellsOfColumn(ctx, t, j.by, rows, target, prompt), false, time.Now().Add(aiFillTurn), run)
 	if len(rows) > 0 && asked == 0 && !run.ended() {
 		return errAIFillWaits
 	}

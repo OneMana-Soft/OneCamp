@@ -12,12 +12,10 @@ import (
 	"github.com/google/uuid"
 )
 
-// What a listener reads from the dispatching context survives the crossing:
-// an agent run must not be taken to be asked for by a member when the words
-// came from GitHub or a public form (business/AIAgent eventAsker).
-func TestHandoffKeepsWhereAnEventCameFrom(t *testing.T) {
-	ctx := helpers.WithAgentWrite(helpers.WithPublicSubmission(helpers.WithGitHubOrigin(context.Background())))
-	b, err := json.Marshal(handedOffEvent{V: 1, Kind: "post.created", Origin: originOf(ctx)})
+// crossing is ev as a worker reads it: written as JSON and read back.
+func crossing(t *testing.T, ev handedOffEvent) handedOffEvent {
+	t.Helper()
+	b, err := json.Marshal(ev)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,14 +23,69 @@ func TestHandoffKeepsWhereAnEventCameFrom(t *testing.T) {
 	if err := json.Unmarshal(b, &back); err != nil {
 		t.Fatal(err)
 	}
-	got := back.Origin.context()
+	return back
+}
+
+// What a listener reads from the dispatching context survives the crossing:
+// an agent run must not be taken to be asked for by a member when the words
+// came from GitHub or a public form (business/AIAgent eventAsker).
+func TestHandoffKeepsWhereAnEventCameFrom(t *testing.T) {
+	ctx := helpers.WithAgentWrite(helpers.WithPublicSubmission(helpers.WithGitHubOrigin(context.Background())))
+	back := crossing(t, handedOff(ctx, "post.created", nil, ""))
+	got := back.context(time.Now())
 	if !helpers.IsGitHubOrigin(got) || !helpers.IsPublicSubmission(got) || !helpers.IsAgentWrite(got) {
 		t.Fatalf("origin %+v came back as github=%v public=%v agent=%v", back.Origin,
 			helpers.IsGitHubOrigin(got), helpers.IsPublicSubmission(got), helpers.IsAgentWrite(got))
 	}
-	plain := handoffOrigin{}.context()
+	plain := crossing(t, handedOff(context.Background(), "post.created", nil, "")).context(time.Now())
 	if helpers.IsGitHubOrigin(plain) || helpers.IsPublicSubmission(plain) || helpers.IsAgentWrite(plain) {
 		t.Fatal("a member's event gained an origin on the way")
+	}
+}
+
+// An event dispatched through an API token reaches the workers' listeners as
+// a token's, so an AI teammate it gives a task is held to a member's powers
+// there as in one process (business/AIAgent queueTaskWork; HANDOFF-MARK, CR
+// 4888): both the token's id the API token middleware sets and the mark of
+// work a token asked for. A member's event in the app stays a member's.
+func TestHandoffKeepsThatATokenDispatchedTheEvent(t *testing.T) {
+	data := map[string]interface{}{"task_id": uuid.NewString(), "assignee_id": "bot-1"}
+	for name, ctx := range map[string]context.Context{
+		"a token's call":         context.WithValue(context.Background(), helpers.ApiTokenIDContextKey, uuid.NewString()),
+		"work a token asked for": helpers.WithActsThroughToken(context.Background()),
+	} {
+		if got := crossing(t, handedOff(ctx, "task.assigned", data, "")).context(time.Now()); !helpers.ActsThroughToken(got) {
+			t.Errorf("%s reached the workers' listeners as a member's own", name)
+		}
+	}
+	if helpers.ActsThroughToken(crossing(t, handedOff(context.Background(), "task.assigned", data, "")).context(time.Now())) {
+		t.Error("a member's assignment reached the workers as a token's")
+	}
+}
+
+// An entry an api of the build before wrote (version 1) still reads as it
+// did: where its words came from, its action and its task's open mark, and
+// no token, which it never said (handedOffEvent.Origin).
+func TestAVersionOneEntryReadsAsItDid(t *testing.T) {
+	task := uuid.New()
+	at := time.Now().UTC()
+	raw := `{"v":1,"kind":"task.assigned","at":"` + at.Format(time.RFC3339Nano) + `","origin":{"github":true,"public_submission":true,` +
+		`"agent_write":true,"action":"bulk-1"},"open_task":"` + task.String() + `","data":{"task_id":"` + task.String() + `"}}`
+	var ev handedOffEvent
+	if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+		t.Fatal(err)
+	}
+	ctx := ev.context(at.Add(time.Second))
+	if id, _ := helpers.OriginOf(ctx); !helpers.IsGitHubOrigin(ctx) || helpers.SubmissionDoor(ctx) != helpers.FormDoor ||
+		!helpers.IsAgentWrite(ctx) || id != "bulk-1" || !helpers.TasksOpen(ctx, task.String()) {
+		t.Errorf("a version 1 entry came back as github=%v door=%q agent=%v action=%q open=%v", helpers.IsGitHubOrigin(ctx),
+			helpers.SubmissionDoor(ctx), helpers.IsAgentWrite(ctx), id, helpers.TasksOpen(ctx, task.String()))
+	}
+	if helpers.ActsThroughToken(ctx) {
+		t.Error("a version 1 entry, which says nothing of a token, was taken for a token's")
+	}
+	if helpers.TasksOpen(ev.context(at.Add(handoffOpenFor+time.Second)), task.String()) {
+		t.Error("a version 1 entry that waited past handoffOpenFor still marks its task open")
 	}
 }
 
@@ -40,18 +93,11 @@ func TestHandoffKeepsWhereAnEventCameFrom(t *testing.T) {
 // to the workers, so the rule runs its events set going there are still told
 // together (business/Task's Urgent window); an event of no action gains none.
 func TestHandoffKeepsTheActionAnEventIsOneOf(t *testing.T) {
-	b, err := json.Marshal(handedOffEvent{V: 1, Kind: "task.status_changed", Origin: originOf(helpers.WithOrigin(context.Background(), "bulk-1"))})
-	if err != nil {
-		t.Fatal(err)
+	back := crossing(t, handedOff(helpers.WithOrigin(context.Background(), "bulk-1"), "task.status_changed", nil, ""))
+	if id, ok := helpers.OriginOf(back.context(time.Now())); !ok || id != "bulk-1" {
+		t.Fatalf("the action came back as %q %v from %+v", id, ok, back.Origin)
 	}
-	var back handedOffEvent
-	if err := json.Unmarshal(b, &back); err != nil {
-		t.Fatal(err)
-	}
-	if id, ok := helpers.OriginOf(back.Origin.context()); !ok || id != "bulk-1" {
-		t.Fatalf("the action came back as %q %v from %s", id, ok, b)
-	}
-	if _, ok := helpers.OriginOf(originOf(context.Background()).context()); ok {
+	if _, ok := helpers.OriginOf(crossing(t, handedOff(context.Background(), "task.status_changed", nil, "")).context(time.Now())); ok {
 		t.Fatal("an event of no action gained one on the way")
 	}
 }
@@ -64,21 +110,13 @@ func TestHandoffKeepsTheActionAnEventIsOneOf(t *testing.T) {
 func TestABatchsTaskCrossesOpenWhileItsEntryIsFresh(t *testing.T) {
 	made, other := uuid.New(), uuid.New()
 	batch := helpers.WithOpenTasks(context.Background(), made, other)
-	at := time.Now().UTC()
 	cross := func(ctx context.Context, data map[string]interface{}) handedOffEvent {
 		t.Helper()
-		b, err := json.Marshal(handedOffEvent{V: 1, Kind: "task.created", At: at, OpenTask: openTaskOf(ctx, data), Data: data})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var back handedOffEvent
-		if err := json.Unmarshal(b, &back); err != nil {
-			t.Fatal(err)
-		}
-		return back
+		return crossing(t, handedOff(ctx, "task.created", data, ""))
 	}
 
 	ev := cross(batch, map[string]interface{}{"task_id": made.String()})
+	at := ev.At
 	if !helpers.TasksOpen(ev.context(at.Add(time.Second)), made.String()) {
 		t.Error("a fresh entry's task isn't marked open, so the workers read its restriction again")
 	}
@@ -93,8 +131,8 @@ func TestABatchsTaskCrossesOpenWhileItsEntryIsFresh(t *testing.T) {
 		"an event that names no task":  cross(batch, map[string]interface{}{"post_id": "p1"}),
 		"an event of no batch":         cross(context.Background(), map[string]interface{}{"task_id": made.String()}),
 	} {
-		if e.OpenTask != "" || helpers.TasksOpen(e.context(at), made.String()) {
-			t.Errorf("%s crossed as open (%q)", name, e.OpenTask)
+		if len(e.Origin.OpenTasks) != 0 || helpers.TasksOpen(e.context(e.At), made.String()) {
+			t.Errorf("%s crossed as open (%v)", name, e.Origin.OpenTasks)
 		}
 	}
 }
@@ -173,7 +211,7 @@ func TestAProcessHandsOverOrRunsItsListenersNeverBoth(t *testing.T) {
 	redisInit.RedisClient = nil // a hand-off that fails says so, and runs nothing here
 	t.Cleanup(func() { redisInit.RedisClient = savedRedis })
 
-	notifyEventListeners(context.Background(), "post.created", map[string]interface{}{})
+	notifyEventListeners(context.Background(), "post.created", map[string]interface{}{}, "")
 	select {
 	case kind := <-ran:
 		if kind != "post.created" {
@@ -185,7 +223,7 @@ func TestAProcessHandsOverOrRunsItsListenersNeverBoth(t *testing.T) {
 
 	undo := HandEventsToWorkers()
 	defer undo()
-	notifyEventListeners(context.Background(), "post.created", map[string]interface{}{})
+	notifyEventListeners(context.Background(), "post.created", map[string]interface{}{}, "")
 	select {
 	case kind := <-ran:
 		t.Fatalf("ran %s here as well as handing it over", kind)
@@ -197,5 +235,61 @@ func TestAProcessHandsOverOrRunsItsListenersNeverBoth(t *testing.T) {
 	undo()
 	if err := probeEventHandoff(context.Background()); err != nil {
 		t.Fatalf("the system check failed a server that runs its own listeners: %v", err)
+	}
+}
+
+// An event dispatched on a context that holds the server's own read
+// (helpers.WithSystemRead) reaches no listener with it, in one process or on
+// the workers: it is a read site's word that it reads with no one's access,
+// never the event's, and a listener's gates (business/AIAgent
+// originCanAddressSurface) would read past a task's access checks with it
+// (CODE-REVIEWER-884 item 1). The Work Feed's Outbox entries carry none
+// either (business/WorkFeed TestAWriteUnderTheServersOwnReadRunsItsSinksWithoutIt).
+func TestNoListenerHearsAnEventWithTheServersOwnRead(t *testing.T) {
+	ctx := helpers.WithSystemRead(helpers.WithGitHubOrigin(context.Background()))
+	data := map[string]interface{}{"task_id": uuid.NewString()}
+
+	heard := make(chan [2]bool, 1)
+	listenerMu.Lock()
+	savedL, savedS := listeners, seesRestricted
+	listeners, seesRestricted = nil, nil
+	listenerMu.Unlock()
+	savedR := restrictedTaskEvent
+	t.Cleanup(func() {
+		listenerMu.Lock()
+		listeners, seesRestricted = savedL, savedS
+		listenerMu.Unlock()
+		restrictedTaskEvent = savedR
+	})
+	restrictedTaskEvent = func(context.Context, map[string]interface{}) bool { return false }
+	RegisterEventListener(func(ctx context.Context, _ string, _ map[string]interface{}) {
+		heard <- [2]bool{helpers.IsSystemRead(ctx), helpers.IsGitHubOrigin(ctx)}
+	})
+	if err := notifyEventListeners(ctx, "task.updated", data, ""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-heard:
+		if got[0] {
+			t.Error("a listener in this process heard the event with the server's own read")
+		}
+		if !got[1] {
+			t.Error("a listener in this process lost the event's GitHub mark with the read")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the listener wasn't told")
+	}
+
+	entry := handedOff(ctx, "task.updated", data, "")
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "system_read") {
+		t.Errorf("the hand-off's entry carries the server's own read: %s", raw)
+	}
+	if got := crossing(t, entry).context(time.Now()); helpers.IsSystemRead(got) || !helpers.IsGitHubOrigin(got) {
+		t.Errorf("the workers' listeners hear the event with system read %v and GitHub %v, want false and true",
+			helpers.IsSystemRead(got), helpers.IsGitHubOrigin(got))
 	}
 }

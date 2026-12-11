@@ -18,8 +18,10 @@ import (
 	"strings"
 	"time"
 
+	memoryDomain "github.com/akashc777/OneCamp/domain/WorkspaceMemory"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
+	"github.com/akashc777/OneCamp/models/pgexec"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 )
@@ -877,61 +879,63 @@ type DigestItem struct {
 	Item    *MemoryItem
 }
 
-// ListActionableForDigest returns OPEN memory items that warrant a proactive
-// nudge, across ALL owners, in one query:
-//   - commitments with an owner AND a due date that has passed
-//     (overdueBefore), OR
-//   - commitments/questions with an owner that have been open and untouched
-//     since staleBefore (no movement → worth resurfacing).
-//
-// Only items with a non-null owner_user_id are returned (the digest is
-// owner-addressed). The caller groups by OwnerID and applies per-recipient
-// permission/scoping implicitly: an item's owner is, by construction, a
-// participant of its scope. Bounded by limit to protect the digest worker.
-func ListActionableForDigest(ctx context.Context, overdueBefore, staleBefore time.Time, limit int) ([]DigestItem, error) {
-	cctx, cancel := context.WithTimeout(ctx, postgresInit.DBConn.DBTimeout)
-	defer cancel()
+// MaxActionableForDigest is the most rows ListActionableForDigest reads at
+// once. A caller that tells a whole read from a capped one by its length
+// (the nudge pass) must ask for no more.
+const MaxActionableForDigest = 5000
 
-	if limit <= 0 || limit > 5000 {
+// ActionableRead is one read of ListActionableForDigest: commitments due
+// before OverdueBefore, and items of StaleKinds (none: no such items)
+// untouched since before StaleBefore, of the owners from FromOwner
+// (uuid.Nil: the first) to ToOwner (uuid.Nil: the last) in uuid order, at
+// most Limit items. OverdueFrom and StaleFrom, when set, are how far back
+// each reaches (zero: no bound). FromOwner and ToOwner both one person: that
+// person's alone.
+type ActionableRead struct {
+	OverdueFrom, OverdueBefore time.Time
+	StaleFrom, StaleBefore     time.Time
+	StaleKinds                 []string
+	FromOwner, ToOwner         uuid.UUID
+	Limit                      int
+}
+
+// ListActionableForDigest returns the OPEN memory items that warrant a
+// reminder (the nudge pass, the digest), across the owners from
+// r.FromOwner to r.ToOwner, in one query (memoryDomain.ListActionable): overdue
+// commitments, and items of r.StaleKinds untouched since r.StaleBefore.
+// Only items with an owner are read (both are owner-addressed); each caller
+// re-checks the owner can still see the item. Bounded by r.Limit to protect
+// the caller: a limit past MaxActionableForDigest reads 2000. Ordered by
+// owner, so a read cut off at its limit read every owner before the last
+// one whole.
+func ListActionableForDigest(ctx context.Context, r ActionableRead) ([]DigestItem, error) {
+	limit := r.Limit
+	if limit <= 0 || limit > MaxActionableForDigest {
 		limit = 2000
 	}
-
-	q := `
-		SELECT id, kind, content, status, owner_user_id, due_at,
-		       channel_uuid, project_uuid, chat_grp_id, team_uuid,
-		       source_type, source_uuid, confidence, created_by_user_id,
-		       created_at, updated_at
-		FROM workspace_memory_items
-		WHERE deleted_at IS NULL
-		  AND status = $1
-		  AND owner_user_id IS NOT NULL
-		  AND (
-		        (kind = $2 AND due_at IS NOT NULL AND due_at < $3)
-		     OR (kind IN ($2, $4) AND updated_at < $5)
-		  )
-		ORDER BY owner_user_id, due_at NULLS LAST, created_at
-		LIMIT ` + fmt.Sprintf("%d", limit)
-
-	rows, err := postgresInit.DBConn.SqlDB.QueryContext(cctx, q,
-		StatusOpen, KindCommitment, overdueBefore, KindQuestion, staleBefore)
-	if err != nil {
-		helpers.LogErrorWithContext(cctx, "models/workspaceMemory ListActionableForDigest failed: %+v", err)
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []DigestItem
-	for rows.Next() {
-		item, err := scanItem(rows)
+	return pgexec.Query(ctx, memoryDomain.ListActionable, func(row pgexec.Row) (DigestItem, error) {
+		item, err := scanItem(row)
 		if err != nil {
-			return nil, err
+			return DigestItem{}, err
 		}
-		if item.OwnerID == nil {
-			continue
+		if item.OwnerID == nil { // the query reads owned items only
+			return DigestItem{}, errors.New("models/workspaceMemory: an actionable item without an owner")
 		}
-		out = append(out, DigestItem{OwnerID: *item.OwnerID, Item: item})
+		return DigestItem{OwnerID: *item.OwnerID, Item: item}, nil
+	}, StatusOpen, r.FromOwner, KindCommitment, sinceOrNull(r.OverdueFrom), r.OverdueBefore, pq.Array(r.StaleKinds), sinceOrNull(r.StaleFrom), r.StaleBefore, limit, toOwner(r.ToOwner))
+}
+
+// toOwner is a read's last owner: the last uuid when unset (uuid.Nil).
+func toOwner(u uuid.UUID) uuid.UUID {
+	if u == uuid.Nil {
+		return uuid.Max
 	}
-	return out, rows.Err()
+	return u
+}
+
+// sinceOrNull is a read's lower time bound: NULL when unset (zero).
+func sinceOrNull(t time.Time) sql.NullTime {
+	return sql.NullTime{Time: t, Valid: !t.IsZero()}
 }
 
 // GetByID returns a single item (used to authorize status/delete actions).

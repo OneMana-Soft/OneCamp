@@ -169,7 +169,9 @@ func runListed(ctx context.Context, l listing, after query.Cursor, size int) ([]
 // listFrom lists the order after the one query's cursor, as many as
 // listMax, and answers its first window.
 func (l listing) listFrom(ctx context.Context, after query.Cursor, view, fresh string, size int) ([]uuid.UUID, query.Cursor, error) {
-	found, err := oneQuery(ctx, l.table, l.cols, l.spec, l.where, l.a, after, 0, listMax+1, l.who, l.unkeyed, false)
+	// The one query adds its sorts and its cursor to a copy: l.a stays
+	// l.where's own args, for window's lookup under it.
+	found, err := oneQuery(ctx, l.table, l.cols, l.spec, l.where, l.a.copied(), after, 0, listMax+1, l.who, l.unkeyed, false)
 	if err != nil {
 		return nil, "", err
 	}
@@ -204,10 +206,11 @@ func (l listing) window(ctx context.Context, c listCursor, ids []uuid.UUID, size
 	if !more && !c.cut {
 		return ids, "", nil
 	}
-	after, found, err := oneQueryCursorAfter(ctx, l.table, l.cols, l.spec, ids[len(ids)-1:], l.who)
+	after, found, err := oneQueryCursorAfter(ctx, l.table, l.cols, l.spec, l.where, l.a, ids[len(ids)-1:], l.who)
 	if err == nil && !found {
-		// The row shown last went meanwhile: after the last still there.
-		after, found, err = oneQueryCursorAfter(ctx, l.table, l.cols, l.spec, ids, l.who)
+		// The row shown last went meanwhile, or the reader's where leaves it
+		// out now: after the last still there.
+		after, found, err = oneQueryCursorAfter(ctx, l.table, l.cols, l.spec, l.where, l.a, ids, l.who)
 	}
 	if err != nil {
 		return nil, "", err

@@ -233,7 +233,7 @@ func graphChannel(ch *dgraphStruct.DgraphChannel) channelStanding {
 	return channelStanding{
 		member:       ch.IsMember > 0,
 		manager:      ch.IsAdmin > 0,
-		public:       ch.IsPrivate != nil && !*ch.IsPrivate,
+		public:       !channelBusiness.IsPrivate(ch),
 		announcement: ch.PostPolicy == "admins_only",
 		archived:     helpers.IsSoftDeleted(ch.DeletedAt),
 	}

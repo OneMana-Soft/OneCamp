@@ -89,7 +89,7 @@ func TestAFillReadsAsMuchForEachRowAtAnySize(t *testing.T) {
 	if err := postgresInit.ConnectPostgres(ctx, dsn); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	statementsGetAMinute(t)
+	integration.StatementsGetAMinute(t)
 	integration.SetupDgraph(t)
 	// The planner knows of the cell index what the server counted after each
 	// fill, whenever the autovacuum looks.

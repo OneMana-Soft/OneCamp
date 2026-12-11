@@ -86,3 +86,47 @@ func TestADoneWriteKeepsItsKeyWhenItsAnswerIsLost(t *testing.T) {
 		t.Errorf("the retry answered %d after %d runs, want 409 with the write run once", code, runs)
 	}
 }
+
+// A 429 is "try later", not an answer to keep (BH1-C5W2, LEAD-34): Gmail's
+// rate limit answered a mail reply 429 "try again in a minute", and kept under
+// the reply's key it was answered again to every retry of that reply until the
+// key expired. A 429 lets the key go as a 5xx does; any other refusal (a 403
+// here) is kept and answered again as it was, without running the write.
+func TestATooSoonAnswerLetsItsKeyGo(t *testing.T) {
+	integration.SetupRedis(t)
+	runs := 0
+	h := Middleware("POST /test", InWords)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		runs++
+		if runs == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	refusals := 0
+	refuse := Middleware("POST /test-refused", InWords)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		refusals++
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	send := func(h http.Handler, key string) int {
+		r := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader([]byte(`{"n":1}`)))
+		r.Header.Set("Idempotency-Key", key)
+		r = r.WithContext(context.WithValue(r.Context(), helpers.ApiTokenIDContextKey, "tok-1"))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+
+	if code := send(h, "k-too-soon"); code != http.StatusTooManyRequests {
+		t.Fatalf("the first send answered %d, want 429: the test proves nothing", code)
+	}
+	if code := send(h, "k-too-soon"); code != http.StatusCreated || runs != 2 {
+		t.Errorf("the retry after a 429 answered %d after %d runs, want 201 from a second run", code, runs)
+	}
+
+	// Another refusal is kept: the retry is answered from it, not run.
+	send(refuse, "k-refused")
+	if code := send(refuse, "k-refused"); code != http.StatusForbidden || refusals != 1 {
+		t.Errorf("a retry after a 403 answered %d after %d runs, want the kept 403 and one run", code, refusals)
+	}
+}

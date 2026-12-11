@@ -60,6 +60,23 @@ func TestTheWebAppMaySendAnIdempotencyKey(t *testing.T) {
 	}
 }
 
+// The web app reads a conversation ahead of opening it with X-Read-Ahead, so
+// the read leaves the last-seen marker alone (helpers.IsReadAhead): a
+// preflight that didn't allow it would stop every read ahead in the browser.
+func TestTheWebAppMayReadAhead(t *testing.T) {
+	const app = "https://acme.onemana.dev"
+	h := corsFor([]string{app})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	req := httptest.NewRequest(http.MethodOptions, "/dm/latestChat/x", nil)
+	req.Header.Set("Origin", app)
+	req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+	req.Header.Set("Access-Control-Request-Headers", "x-read-ahead,x-requested-with")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if allowed := strings.ToLower(rec.Header().Get("Access-Control-Allow-Headers")); !strings.Contains(allowed, "x-read-ahead") {
+		t.Errorf("a preflight allowed %q, want X-Read-Ahead", rec.Header().Get("Access-Control-Allow-Headers"))
+	}
+}
+
 // The web app reads a download's name from Content-Disposition, and a task
 // list CSV's counts from X-Total-Count and X-Export-Rows, so it can say when
 // the file holds only the first part of the list. Before, the browser hid the

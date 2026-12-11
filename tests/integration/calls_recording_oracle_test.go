@@ -73,8 +73,19 @@ func TestNobodyOutsideAPlaceLearnsWhetherARecordingIsThere(t *testing.T) {
 		"ch_recording": []map[string]any{rec("ch", "recording_channel", "_:ch"), rec("chgone", "recording_channel", "_:ch")}})
 	dg.Mutate(t, map[string]any{"uid": "_:ops", "dgraph.type": "Channel", "ch_uuid": ops, "ch_name": "ops",
 		"ch_members": people, "ch_recording": []map[string]any{rec("ops", "recording_channel", "_:ops")}})
+	// Maya started the direct conversation's recordings: there only she, or a workspace admin, changes them (UXA4-1).
+	byMaya := func(r map[string]any) map[string]any {
+		r["recording_started_by"] = map[string]any{"uid": maya.UserDgraphInfo.Uid}
+		return r
+	}
 	dg.Mutate(t, map[string]any{"uid": "_:dm", "dgraph.type": "Dm", "dm_grouping_id": helpers.GetGroupingId(sam.UserDgraphInfo.Uuid, maya.UserDgraphInfo.Uuid),
-		"dm_participants": people, "dm_recording": []map[string]any{rec("dm", "recording_dm", "_:dm"), rec("dmgone", "recording_dm", "_:dm")}})
+		"dm_participants": people, "dm_recording": []map[string]any{byMaya(rec("dm", "recording_dm", "_:dm")), byMaya(rec("dmgone", "recording_dm", "_:dm"))}})
+	// The list names who started each recording by id: the web offers Delete (and its Undo) in a direct conversation
+	// only to them or a workspace admin, as the server allows (UXA6 item 4).
+	if w := call(t, chatController.GetChatRecordingList, http.MethodGet, "/dm/getRecordingList/"+maya.UserDgraphInfo.Uuid+"?pageIndex=0&pageSize=20",
+		sam, "", map[string]string{"chat_uuid": maya.UserDgraphInfo.Uuid}); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"user_uuid":"`+maya.UserDgraphInfo.Uuid+`"`) {
+		t.Errorf("a direct conversation's recording list doesn't name its starter by id: %d %s", w.Code, w.Body.String())
+	}
 	dg.Mutate(t, map[string]any{"uid": "_:grp", "dgraph.type": "Dm", "dm_grouping_id": group,
 		"dm_participants": people, "dm_recording": []map[string]any{rec("grp", "recording_dm", "_:grp"), rec("grpgone", "recording_dm", "_:grp")}})
 
@@ -233,6 +244,19 @@ func TestNobodyOutsideAPlaceLearnsWhetherARecordingIsThere(t *testing.T) {
 		r := routeNamed(c.route, c.at)
 		if w := call(t, r.h, r.method, r.path, maya, r.body, r.params); w.Code != http.StatusForbidden || msgOf(w) != c.msg {
 			t.Errorf("%s, Maya, a member: %d %q, want 403 %q", c.route, w.Code, msgOf(w), c.msg)
+		}
+	}
+
+	// Sam is in the direct conversation and may watch its recordings, not change
+	// them: Maya started them (UXA4-1). Told so, in the sentence; the group's
+	// stay any of its people's (Maya's, below).
+	for _, c := range []struct{ route, at, msg string }{
+		{"chat delete", "dm", "Only the person who started this recording or a workspace admin can delete it."},
+		{"chat restore", "dmgone", "Only the person who started this recording or a workspace admin can restore it."},
+	} {
+		r := routeNamed(c.route, c.at)
+		if w := call(t, r.h, r.method, r.path, sam, r.body, r.params); w.Code != http.StatusForbidden || msgOf(w) != c.msg {
+			t.Errorf("%s, Sam, the other person in the conversation: %d %q, want 403 %q", c.route, w.Code, msgOf(w), c.msg)
 		}
 	}
 

@@ -292,3 +292,132 @@ func TestBoolsInAnswersManyScopesInOneReadOrNone(t *testing.T) {
 		t.Fatalf("a failed read answered %v", got)
 	}
 }
+
+// ChoicesIn answers several choices over many projects in one read of their
+// values, each as ChoiceIn would: its own where it set one of the choices,
+// else the workspace's, else the default; and a scope whose values can't be
+// read answers the workspace's value, as ChoiceIn does.
+func TestChoicesInAnswersManyScopesAsChoiceInWithOneRead(t *testing.T) {
+	sc := scopedStore{}
+	r := withScopes(t, &store{values: map[string]string{whoEdits.Key: "assigned"}}, sc)
+	own, none, odd := uuid.NewString(), strings.ToUpper(uuid.NewString()), uuid.NewString()
+	sc[Scope{Kind: ScopeProject, ID: own}.cacheKey()] = map[string]string{whoEdits.Key: "members"}
+	sc[Scope{Kind: ScopeProject, ID: odd}.cacheKey()] = map[string]string{whoEdits.Key: "nobody"}
+	other := ChoicePolicy{Key: "test.other.who", Default: "editors", Choices: []string{"editors", "admins"}}
+	oldMany, oldR := readScopedMany, readScoped
+	t.Cleanup(func() { readScopedMany, readScoped = oldMany, oldR })
+	reads := 0
+	readScopedMany = func(_ context.Context, kind string, ids []string) (map[string]map[string]string, error) {
+		reads++
+		out := map[string]map[string]string{}
+		for _, id := range ids {
+			if v, ok := sc[kind+":"+strings.ToLower(id)]; ok {
+				out[strings.ToLower(id)] = v
+			}
+		}
+		return out, nil
+	}
+	readScoped = func(context.Context, Scope) (map[string]string, error) {
+		t.Fatal("a scope was read on its own")
+		return nil, nil
+	}
+	ps := []ChoicePolicy{whoEdits, other}
+	got := r.ChoicesIn(context.Background(), ps, ScopeProject, []string{own, none, odd})
+	if reads != 1 || len(got) != 3 {
+		t.Fatalf("one read, by id as asked: %d reads, %v", reads, got)
+	}
+	for id, want := range map[string]string{own: "members", none: "assigned", odd: "assigned"} {
+		if got[id][whoEdits.Key] != want || got[id][other.Key] != "editors" {
+			t.Errorf("%s: %v, want %s and the other's default", id, got[id], want)
+		}
+		for _, p := range ps {
+			if in := r.ChoiceIn(context.Background(), p, Scope{Kind: ScopeProject, ID: id}); got[id][p.Key] != in {
+				t.Errorf("%s %s: %q, ChoiceIn %q", id, p.Key, got[id][p.Key], in)
+			}
+		}
+	}
+	if reads != 1 {
+		t.Errorf("ChoiceIn read again after ChoicesIn: %d reads", reads)
+	}
+	// The batch's read failing, the scopes it missed are read again together
+	// (never one read each); that failing too, the workspace's value answers.
+	scopedCache.Purge()
+	down := 1
+	readScopedMany = func(_ context.Context, kind string, ids []string) (map[string]map[string]string, error) {
+		if down != 0 {
+			down--
+			return nil, errors.New("down")
+		}
+		out := map[string]map[string]string{}
+		for _, id := range ids {
+			out[id] = sc[kind+":"+id]
+		}
+		return out, nil
+	}
+	readScoped = func(context.Context, Scope) (map[string]string, error) { return nil, errors.New("not asked") }
+	if got := r.ChoicesIn(context.Background(), ps, ScopeProject, []string{own}); got[own][whoEdits.Key] != "members" {
+		t.Errorf("a failed batch answered %v, want the scope's own, read again", got)
+	}
+	scopedCache.Purge()
+	down = -1
+	if got := r.ChoicesIn(context.Background(), ps, ScopeProject, []string{own}); got[own][whoEdits.Key] != "assigned" {
+		t.Errorf("both reads failed: %v, want the workspace's", got)
+	}
+	if got := r.ChoicesIn(context.Background(), ps, ScopeProject, nil); len(got) != 0 {
+		t.Errorf("no scopes: %v", got)
+	}
+}
+
+// A scope the batch didn't keep (its read failed, or the kept values went
+// between priming and asking) is read again, as ChoiceIn reads it, never
+// answered with the workspace's value while it can be read: a project that
+// keeps a choice to its admins still says so. The scopes missed are read again
+// together, in one read, never one read each (a page across fifty projects
+// asks twice at most, not fifty-one times); a scope already kept is never read
+// again; one whose second read fails too answers the workspace's value, as
+// ChoiceIn does when its read fails.
+func TestChoicesInReadsAScopeTheBatchDidNotKeep(t *testing.T) {
+	sc := scopedStore{}
+	r := withScopes(t, &store{values: map[string]string{whoEdits.Key: "members"}}, sc)
+	kept, missed, other := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	sc[Scope{Kind: ScopeProject, ID: kept}.cacheKey()] = map[string]string{whoEdits.Key: "assigned"}
+	sc[Scope{Kind: ScopeProject, ID: missed}.cacheKey()] = map[string]string{whoEdits.Key: "admins"}
+	sc[Scope{Kind: ScopeProject, ID: other}.cacheKey()] = map[string]string{whoEdits.Key: "admins"}
+	oldMany, oldR := readScopedMany, readScoped
+	t.Cleanup(func() { readScopedMany, readScoped = oldMany, oldR })
+	failing := 0
+	var batches [][]string
+	readScopedMany = func(_ context.Context, kind string, ids []string) (map[string]map[string]string, error) {
+		batches = append(batches, append([]string(nil), ids...))
+		if failing > 0 {
+			failing--
+			return nil, errors.New("down")
+		}
+		out := map[string]map[string]string{}
+		for _, id := range ids {
+			out[id] = sc[kind+":"+id]
+		}
+		return out, nil
+	}
+	ownReads := map[string]int{}
+	readScoped = func(_ context.Context, s Scope) (map[string]string, error) {
+		ownReads[s.ID]++
+		return sc[s.cacheKey()], nil
+	}
+	r.PrimeScopes(context.Background(), ScopeProject, []string{kept})
+	batches, failing = nil, 1
+	got := r.ChoicesIn(context.Background(), []ChoicePolicy{whoEdits}, ScopeProject, []string{kept, missed, other})
+	if got[missed][whoEdits.Key] != "admins" || got[other][whoEdits.Key] != "admins" || got[kept][whoEdits.Key] != "assigned" {
+		t.Errorf("scopes the batch didn't keep: %v, want each one's own (and kept's own)", got)
+	}
+	if len(ownReads) != 0 || len(batches) != 2 || len(batches[1]) != 2 {
+		t.Errorf("reads one each %v, batches %v: want none one each, the two missed read again together, once", ownReads, batches)
+	}
+	scopedCache.Purge()
+	r.PrimeScopes(context.Background(), ScopeProject, []string{kept})
+	failing = 2
+	got = r.ChoicesIn(context.Background(), []ChoicePolicy{whoEdits}, ScopeProject, []string{kept, missed})
+	if got[missed][whoEdits.Key] != "members" || got[kept][whoEdits.Key] != "assigned" {
+		t.Errorf("both reads failed: %v, want the workspace's for the missed scope (and kept's own)", got)
+	}
+}

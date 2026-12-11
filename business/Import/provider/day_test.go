@@ -47,3 +47,28 @@ func TestADayIsACalendarDateNeverMidnightUTC(t *testing.T) {
 		t.Error("the zero Day is no day")
 	}
 }
+
+// Where a clock change skips midnight west of UTC (America/Santiago on 6 Sep
+// 2026, America/Havana on 8 Mar 2026: 23:59:59 is followed by 01:00), a day
+// written for a team there starts at its first time that exists, 01:00 that
+// day, and is read back as itself; never 23:00 the day before (CR-643 F4).
+// East of UTC (Beirut, 29 Mar 2026) the day already starts at 01:00.
+func TestADayWhoseMidnightIsSkippedStartsOnThatDay(t *testing.T) {
+	for _, c := range []struct {
+		zone, day string
+	}{
+		{"America/Santiago", "2026-09-06"},
+		{"America/Havana", "2026-03-08"},
+		{"Asia/Beirut", "2026-03-29"},
+	} {
+		loc, err := time.LoadLocation(c.zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, _ := ParseDay(c.day)
+		kept := d.At(loc)
+		if got := kept.In(loc).Format("2006-01-02 15:04"); got != c.day+" 01:00" {
+			t.Errorf("reader in %s, stated %s: kept %s (%s), want %s 01:00, the day's first time", c.zone, c.day, got, kept.Format(time.RFC3339), c.day)
+		}
+	}
+}

@@ -202,7 +202,15 @@ func ResolveCommand(ctx context.Context, command string, teamIDs []uuid.UUID, ch
 
 // --- App + command CRUD (admin) ---
 
-// UpsertCommand inserts or updates a command by (command, scope_type, scope_entity_id).
+// ErrCommandKept is a built-in UpsertCommand didn't write: the scope already
+// has a command of that name of its own (an app's, or one it made), and a
+// built-in never takes it over.
+var ErrCommandKept = errors.New("the scope has its own command of that name")
+
+// UpsertCommand inserts or updates a command by (command, scope_type,
+// scope_entity_id). A built-in (IsBuiltin, no AppId) updates only the
+// build's own row: one an app or the workspace owns is left as it is, and
+// the answer is ErrCommandKept.
 func UpsertCommand(ctx context.Context, c *SlashCommand) error {
 	dbctx, cancel := context.WithTimeout(ctx, postgresInit.DBConn.DBTimeout)
 	defer cancel()
@@ -222,14 +230,20 @@ func UpsertCommand(ctx context.Context, c *SlashCommand) error {
 			handler_url = EXCLUDED.handler_url,
 			response_type = EXCLUDED.response_type,
 			is_enabled = EXCLUDED.is_enabled,
-			updated_at = NOW()`
-	_, err := postgresInit.DBConn.SqlDB.ExecContext(dbctx, q,
+			updated_at = NOW()
+		WHERE NOT (EXCLUDED.is_builtin AND EXCLUDED.app_id IS NULL)
+			OR (slash_commands.is_builtin AND slash_commands.app_id IS NULL)`
+	res, err := postgresInit.DBConn.SqlDB.ExecContext(dbctx, q,
 		c.Command, c.AppId, c.Description, c.UsageHint, c.ExecMode, c.HandlerUrl,
 		c.ScopeType, c.ScopeEntityId, c.ResponseType, c.IsBuiltin, c.IsEnabled)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "models/UpsertCommand err: %+v", err)
+		return err
 	}
-	return err
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+		return ErrCommandKept
+	}
+	return nil
 }
 
 // CreateApp inserts a new installed app and returns its id.

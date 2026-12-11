@@ -106,8 +106,11 @@ func TestAClientsApprovalOnTheirLinkMovesTheTask(t *testing.T) {
 	if got.Status != "done" {
 		t.Errorf("approved by ana and the client, the task is %s", got.Status)
 	}
+	// The approvals view's request is still the one ana opened: decided
+	// last, though Lee's earlier answer is a settled request of its own
+	// since store audit F3.
 	latest, err := model.LatestFor(ctx, mine)
-	if err != nil || latest.State != model.Approved || len(latest.Decisions) != 2 || !latest.Decisions[1].Client || latest.Decisions[1].Name != "Dana" {
+	if err != nil || latest.ID != pending.ID || latest.State != model.Approved || len(latest.Decisions) != 2 || !latest.Decisions[1].Client || latest.Decisions[1].Name != "Dana" {
 		t.Errorf("the request: %+v %v", latest, err)
 	}
 

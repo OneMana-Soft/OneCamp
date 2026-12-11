@@ -21,14 +21,14 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-// DeclineCall POST /calls/{session_id}/decline — a member of a DM or group
-// says no to its call ringing them.
+// DeclineCall POST /calls/{session_id}/decline — a member of a DM or group,
+// or whom a channel's call's invites rang, says no to its call ringing them.
 func DeclineCall(w http.ResponseWriter, r *http.Request) {
 	userInfo, ok := signedIn(w, r)
 	if !ok {
 		return
 	}
-	s, first, err := callStateBusiness.Decline(r.Context(), &userInfo, chi.URLParam(r, "session_id"))
+	s, first, err := callStateBusiness.Decline(r.Context(), &userInfo, chi.URLParam(r, "session_id"), chatBusiness.RangInChannel)
 	switch {
 	case errors.Is(err, callStateBusiness.ErrNothingToDecline):
 		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "There's no call here you can see."})

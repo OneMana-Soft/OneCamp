@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	query "github.com/akashc777/OneCamp/business/QuerySpec"
@@ -133,4 +134,20 @@ func SaidOnTableTopics() (said func() []string, restore func()) {
 		return append([]string(nil), out...)
 	}
 	return said, func() { publishTableRow = saved }
+}
+
+// WaitForLadders waits for the views' ladders being made (ladder.go) to be
+// made.
+func WaitForLadders() { ladderBuilds.Wait() }
+
+// CountLadderBuilds counts the views' ladders made (ladder.go makeLadder)
+// until restore is called; made says how many so far.
+func CountLadderBuilds() (made func() int, restore func()) {
+	var n atomic.Int64
+	saved := makeLadderOf
+	makeLadderOf = func(l listing, ctx context.Context) error {
+		n.Add(1)
+		return saved(l, ctx)
+	}
+	return func() int { return int(n.Load()) }, func() { ladderBuilds.Wait(); makeLadderOf = saved }
 }

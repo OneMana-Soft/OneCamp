@@ -60,7 +60,7 @@ func taskReach(args map[string]any) (string, string) {
 
 // errNoTask is a task the caller can't read, in the API's words: one that
 // isn't there and one kept from them answer alike.
-var errNoTask = v1api.Errorf(http.StatusNotFound, "not_found", "", "task not found or you don't have access")
+var errNoTask = v1api.Refuse(v1api.Unseen, "")
 
 // serveLinks reads the task's links as the token's member. Its id may be the
 // task's key (Q4-12), as on the API's other task routes.

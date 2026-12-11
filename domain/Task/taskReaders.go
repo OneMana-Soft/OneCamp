@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/akashc777/OneCamp/helpers/dgraphquery"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
@@ -26,7 +27,17 @@ import (
 // granted on it (business/WorkAccess LetIn), so a notice about it reaches no
 // one else.
 func Readers(ctx context.Context, taskUUID string, userUUIDs []string) (map[string]bool, error) {
-	_, readers, _, err := readersOf(ctx, taskUUID, userUUIDs)
+	_, readers, _, err := readersOf(ctx, taskUUID, userUUIDs, false)
+	return readers, err
+}
+
+// LiveReaders is Readers of the task as it stands: one deleted, or in a
+// deleted project, is read by no one, as one that isn't there (the task lists
+// drop both; Readers reads a deleted task as it was, for what is said of its
+// deletion). Following a task asks it (business/Follow). Readers' reads, and
+// no restriction read for a deleted one.
+func LiveReaders(ctx context.Context, taskUUID string, userUUIDs []string) (map[string]bool, error) {
+	_, readers, _, err := readersOf(ctx, taskUUID, userUUIDs, true)
 	return readers, err
 }
 
@@ -40,7 +51,7 @@ type Seeing struct {
 // SeeingOf is Seeing for one person (a user id), in the reads Readers makes.
 // A task that isn't there is seen by no one.
 func SeeingOf(ctx context.Context, taskUUID, userUUID string) (Seeing, error) {
-	task, readers, kept, err := readersOf(ctx, taskUUID, []string{userUUID})
+	task, readers, kept, err := readersOf(ctx, taskUUID, []string{userUUID}, false)
 	if err != nil || task == nil {
 		return Seeing{}, err
 	}
@@ -48,9 +59,13 @@ func SeeingOf(ctx context.Context, taskUUID, userUUID string) (Seeing, error) {
 }
 
 // readersOf is Readers, with the task as read and who of the people its
-// restriction kept out.
-func readersOf(ctx context.Context, taskUUID string, userUUIDs []string) (*dgraphStruct.DgraphTask, map[string]bool, map[string]bool, error) {
+// restriction kept out; live, LiveReaders: a deleted task, or one in a
+// deleted project, isn't there.
+func readersOf(ctx context.Context, taskUUID string, userUUIDs []string, live bool) (*dgraphStruct.DgraphTask, map[string]bool, map[string]bool, error) {
 	task, readers, err := projectReaders(ctx, taskUUID, userUUIDs)
+	if err == nil && live && deleted(task) {
+		return nil, map[string]bool{}, nil, nil
+	}
 	if err != nil || task == nil || len(readers) == 0 {
 		return task, readers, nil, err
 	}
@@ -170,7 +185,7 @@ func ReadersOfMany(ctx context.Context, people map[string][]string) (map[string]
 // locked out of their own work), but nothing about the project reaches them.
 // A task in no project has none. One read, as Readers.
 func MemberReaders(ctx context.Context, taskUUID string, userUUIDs []string) (map[string]bool, error) {
-	task, readers, _, err := readersOf(ctx, taskUUID, userUUIDs)
+	task, readers, _, err := readersOf(ctx, taskUUID, userUUIDs, false)
 	if err != nil || task == nil {
 		return map[string]bool{}, err
 	}
@@ -227,19 +242,30 @@ func projectReaders(ctx context.Context, taskUUID string, userUUIDs []string) (*
 }
 
 // readersFields is what a task is read with to decide its readers
-// (ReadersAmong). The project's uid and uuid keep its block from reading as
-// no project when nobody is in it.
+// (ReadersAmong), and whether it or its project is deleted (deleted). The
+// project's uid and uuid keep its block from reading as no project when
+// nobody is in it.
 const readersFields = `
 					task_uuid
+					task_deleted_at
 					task_assignee { user_uuid }
 					task_created_by { user_uuid }
 					task_project {
 						uid
 						project_uuid
+						project_deleted_at
 						project_members { user_uuid }
 						project_admins { user_uuid }
 					}
 				`
+
+// deleted is whether the task, read with readersFields, is deleted or in a
+// deleted project: its time set past the epoch, as dgraphquery.Deleted asks
+// (a live one's is the zero time, or none). Pure.
+func deleted(task *dgraphStruct.DgraphTask) bool {
+	set := func(at *time.Time) bool { return at != nil && at.After(time.Unix(0, 0)) }
+	return task != nil && (set(task.DeletedAt) || task.Project != nil && set(task.Project.DeletedAt))
+}
 
 // TaskReader is how one person stands to a task.
 type TaskReader struct {

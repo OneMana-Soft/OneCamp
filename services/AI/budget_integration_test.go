@@ -34,7 +34,7 @@ func TestAnAICallReadsAndMetersItsBudgetsInOneRoundTripEach(t *testing.T) {
 	t.Setenv("AI_WORKSPACE_DAILY_TOKEN_BUDGET", "1000")
 	t.Setenv("AI_USER_DAILY_TOKEN_BUDGET", "500")
 	hook := &countingHook{}
-	redisInit.RedisClient.AddHook(hook)
+	redisInit.RedisClient.AddHook(integration.OwnRedisHook(hook))
 
 	ctx := WithChannelBudget(WithAgentBudget(WithActor(context.Background(), "u-maya"), "agent-1", 300), "chan-1", 400)
 	hook.n.Store(0)

@@ -1,0 +1,70 @@
+# What a /v1 route answers a caller it refuses: see tests/integration/v1_refusals_test.go.
+# METHOD	PATTERN	FAMILY	UNSEEN	VIEWER	NOTE
+GET	/v1/attention	-	-	-	the caller's own waiting items: names no one thing
+GET	/v1/calendars	-	-	-	a list: the calendars the caller may see
+GET	/v1/calls/recordings/{key}/transcript	transcripts	404	200	a call's recording, by its key
+PATCH	/v1/calls/recordings/{key}/transcript/lines/{line_uid}	transcripts	404	403	a line of a call's transcript
+GET	/v1/docs	-	-	-	a list: the docs the caller can open
+POST	/v1/docs	docs	404	403	the page named by parent_uuid, which the new doc goes under
+GET	/v1/docs/{id}	docs	404	200	a doc
+POST	/v1/docs/{id}/append	docs	404	403	a doc
+GET	/v1/events	calendar	200	200	the calendar named by calendar_id; a filter, not a thing: answers only what the caller may see, alike for every id
+POST	/v1/events	calendar	404	403	the calendar named by calendar_id, which the new event goes on
+POST	/v1/events/find-time	-	-	-	times the caller and the people named are free: names no one thing
+DELETE	/v1/events/{id}	calendar	404	403	an event
+GET	/v1/events/{id}	calendar	404	200	an event
+PATCH	/v1/events/{id}	calendar	404	403	an event
+POST	/v1/events/{id}/restore	calendar	404	404	an event in the trash; a guest doesn't see an event in its creator's trash
+POST	/v1/mcp	-	-	-	the MCP server: each tool answers for itself
+GET	/v1/me	-	-	-	the token's own member
+POST	/v1/messages/channel	messages	404	403	the channel named by channel_uuid
+POST	/v1/messages/dm	messages	404	403	the person named by to_uuid: one who can't be messaged, against an id that names no one
+GET	/v1/openapi.json	-	-	-	the reference
+GET	/v1/projects	-	-	-	a list: the projects the caller is in
+GET	/v1/search	-	-	-	a search of what the caller can see
+POST	/v1/search	-	-	-	a search of what the caller can see
+GET	/v1/tables	-	-	-	a list: the tables the caller can open
+POST	/v1/tables	-	-	-	makes a table: names no one thing
+GET	/v1/tables/trash	-	-	-	a list: the caller's own tables in the trash
+DELETE	/v1/tables/{id}	tables	404	403	a table
+GET	/v1/tables/{id}	tables	404	200	a table
+PATCH	/v1/tables/{id}	tables	404	403	a table
+POST	/v1/tables/{id}/aggregate	tables	404	200	a table
+GET	/v1/tables/{id}/fields	tables	404	200	a table
+POST	/v1/tables/{id}/fields	tables	404	403	a table
+POST	/v1/tables/{id}/fields/batch	tables	404	403	a table
+DELETE	/v1/tables/{id}/fields/{field}	tables	404	403	a table's field
+PATCH	/v1/tables/{id}/fields/{field}	tables	404	403	a table's field
+POST	/v1/tables/{id}/restore	tables	404	404	a table in the trash; the trash shows it to its owner and admins alone
+POST	/v1/tables/{id}/rows	tables	404	403	a table
+POST	/v1/tables/{id}/rows/batch	tables	404	403	a table
+POST	/v1/tables/{id}/rows/get	tables	404	200	a table's rows
+POST	/v1/tables/{id}/rows/query	tables	404	200	a table
+POST	/v1/tables/{id}/rows/restore-to	tables	404	404	a put back: every refusal is the table's unseen answer (LIVE 1b13fb3d2 / 7e2345e34; says less, not more)
+DELETE	/v1/tables/{id}/rows/{row}	tables	404	403	a table's row
+GET	/v1/tables/{id}/rows/{row}	tables	404	200	a table's row
+PATCH	/v1/tables/{id}/rows/{row}	tables	404	403	a table's row
+GET	/v1/tables/{id}/rows/{row}/comments	tables	404	200	a row's comment threads
+POST	/v1/tables/{id}/rows/{row}/comments	tables	404	201	a row's comment threads; a viewer may comment on a row
+GET	/v1/tables/{id}/rows/{row}/history	tables	404	200	a table's row
+POST	/v1/tables/{id}/rows/{row}/restore	tables	404	404	a put back: every refusal is the table's unseen answer (LIVE 1b13fb3d2 / 7e2345e34; says less, not more)
+DELETE	/v1/tables/{id}/rows/{row}/threads/{thread}/comments/{comment}	tables	404	403	a comment in a row's thread
+PATCH	/v1/tables/{id}/rows/{row}/threads/{thread}/comments/{comment}	tables	404	403	a comment in a row's thread
+POST	/v1/tables/{id}/rows/{row}/threads/{thread}/reopen	tables	404	403	a row's comment thread
+POST	/v1/tables/{id}/rows/{row}/threads/{thread}/resolve	tables	404	403	a row's comment thread
+GET	/v1/tables/{id}/trash	tables	404	200	a table's trashed rows
+POST	/v1/tables/{id}/trash/restore	tables	404	403	a table's trashed rows
+GET	/v1/tables/{id}/versions	tables	404	200	a table's named versions
+POST	/v1/tables/{id}/versions	tables	404	404	a table's named versions: every refusal is the table's unseen answer, a viewer's too (says less, not more)
+DELETE	/v1/tables/{id}/versions/{version}	tables	404	404	a table's named version: every refusal is the table's unseen answer, a viewer's too (says less, not more); one not the caller's is unseen too
+PATCH	/v1/tables/{id}/versions/{version}	tables	404	404	a table's named version: every refusal is the table's unseen answer, a viewer's too (says less, not more); one not the caller's is unseen too
+GET	/v1/tables/{id}/views	tables	404	200	a table
+POST	/v1/tables/{id}/views	tables	404	403	a table
+POST	/v1/tables/{id}/views/batch	tables	404	400	a table; a batch's refusal names each item in details (400)
+DELETE	/v1/tables/{id}/views/{view}	tables	404	403	a table's view
+PATCH	/v1/tables/{id}/views/{view}	tables	404	403	a table's view
+GET	/v1/tasks	-	-	-	a list: the caller's own tasks
+POST	/v1/tasks	tasks	404	403	the project named by project_uuid, which the new task goes in
+GET	/v1/tasks/{id}/links	tasks	404	200	a task
+POST	/v1/tasks/{id}/status	tasks	404	403	a task
+GET	/v1/unread	-	-	-	the caller's own unread counts

@@ -21,8 +21,10 @@ import (
 
 	"github.com/akashc777/OneCamp/business/Access/level"
 	docBusiness "github.com/akashc777/OneCamp/business/Doc"
+	_ "github.com/akashc777/OneCamp/business/Follow" // tells a doc's events: its sinks
 	notification "github.com/akashc777/OneCamp/business/Notification"
 	notifylevel "github.com/akashc777/OneCamp/business/NotifyLevel"
+	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 )
 
@@ -33,23 +35,31 @@ func TestADocCommentStillHoldsWhenItIsSent(t *testing.T) {
 		node        string // the doc, in the graph
 		doc, remark uuid.UUID
 	}
+	// docOf starts a private doc of from's, "Launch notes", shared for reading
+	// with readers: its node in the graph.
+	docOf := func(t *testing.T, from person, doc uuid.UUID, readers []person) string {
+		t.Helper()
+		var reading []map[string]any
+		for _, p := range readers {
+			reading = append(reading, map[string]any{"uid": p.UID})
+		}
+		return h.DG.Mutate(t, map[string]any{"uid": "_:d", "dgraph.type": "Doc", "doc_uuid": doc.String(), "doc_title": "Launch notes",
+			"doc_private": true, "doc_deleted_at": "0001-01-01T00:00:00Z", "doc_owner": map[string]any{"uid": from.UID},
+			"doc_created_by": map[string]any{"uid": from.UID}, "doc_reading_users": reading})["d"]
+	}
 	// comment starts a private doc of from's shared for reading with to; then
 	// text is said on it, emailed to to: from's comment, told as the inbox
 	// tells a reply (business/Follow), or a guest's, through the doc's link.
 	comment := func(t *testing.T, from person, to []person, text string, guest bool) commented {
 		t.Helper()
 		c := commented{doc: uuid.New(), remark: uuid.New()}
-		var readers []map[string]any
 		var ids []string
 		var told []notification.NoticeRecipient
 		for _, p := range to {
-			readers = append(readers, map[string]any{"uid": p.UID})
 			ids = append(ids, p.ID.String())
 			told = append(told, notification.NoticeRecipient{UserUUID: p.ID.String(), Reason: "participant"})
 		}
-		c.node = h.DG.Mutate(t, map[string]any{"uid": "_:d", "dgraph.type": "Doc", "doc_uuid": c.doc.String(), "doc_title": "Launch notes",
-			"doc_private": true, "doc_deleted_at": "0001-01-01T00:00:00Z", "doc_owner": map[string]any{"uid": from.UID},
-			"doc_created_by": map[string]any{"uid": from.UID}, "doc_reading_users": readers})["d"]
+		c.node = docOf(t, from, c.doc, to)
 		if guest {
 			grant := uuid.New()
 			h.Exec(t, `INSERT INTO guest_grants (id, token_hash, resource_type, resource_id, capability, created_by) VALUES ($1, $2, 'doc', $3, 'comment', $4)`,
@@ -115,6 +125,47 @@ func TestADocCommentStillHoldsWhenItIsSent(t *testing.T) {
 		h.NotTold(t, got, cy, "nothing quotes this")
 	})
 
+	// A share, and what became of a proposal, are told by business/Follow, as
+	// the doc's events reach it; each email is asked again at the send as the
+	// doc, by the person it is for.
+	unshare := func(t *testing.T, doc uuid.UUID, p person) {
+		t.Helper()
+		if err := docBusiness.ApplySharing(h.Ctx, []string{doc.String()}, docBusiness.SharingChange{
+			People: map[string]level.Level{p.ID.String(): level.None}, Teams: map[string]level.Level{}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("a share is asked again: who was taken off the doc before the send is sent nothing", func(t *testing.T) {
+		ada, bo, cy := h.Person(t, "Ada"), h.Person(t, "Bo"), h.Person(t, "Cy")
+		doc := uuid.New()
+		docOf(t, ada, doc, []person{bo, cy})
+		resourceEventBusiness.Bus.Emit(h.Ctx, resourceEventBusiness.Event{Kind: resourceEventBusiness.DocShared, ResourceKind: "doc",
+			ResourceUUID: doc.String(), Actor: resourceEventBusiness.Actor{UserUUID: ada.ID.String()},
+			Subjects: []string{bo.ID.String(), cy.ID.String()}, Data: map[string]string{"level": "view"}})
+		h.Queued(t, []person{bo, cy})
+		unshare(t, doc, cy)
+		got := h.Send(t)
+		if len(got[bo.Email]) != 1 || !strings.Contains(got[bo.Email][0].Subject, "Launch notes") {
+			t.Errorf("Bo, who still reads the doc, was sent %v, want the share", got[bo.Email])
+		}
+		h.NotTold(t, got, cy, "nothing quotes this")
+	})
+	t.Run("a proposal's answer is asked again: who was taken off the doc before the send is sent nothing", func(t *testing.T) {
+		ada, bo, cy := h.Person(t, "Ada"), h.Person(t, "Bo"), h.Person(t, "Cy")
+		doc := uuid.New()
+		docOf(t, ada, doc, []person{bo, cy})
+		resourceEventBusiness.Bus.Emit(h.Ctx, resourceEventBusiness.Event{Kind: resourceEventBusiness.DocProposalAccepted, ResourceKind: "doc",
+			ResourceUUID: doc.String(), Actor: resourceEventBusiness.Actor{UserUUID: ada.ID.String()},
+			Subjects: []string{bo.ID.String(), cy.ID.String()},
+			Data:     map[string]string{"proposal_id": uuid.NewString(), "author_kind": "person", "status": "accepted"}})
+		h.Queued(t, []person{bo, cy})
+		unshare(t, doc, cy)
+		got := h.Send(t)
+		if len(got[bo.Email]) != 1 || !strings.Contains(got[bo.Email][0].Subject, "Launch notes") {
+			t.Errorf("Bo, who still reads the doc, was sent %v, want the answer", got[bo.Email])
+		}
+		h.NotTold(t, got, cy, "nothing quotes this")
+	})
 	t.Run("a doc deleted before the send is not quoted", func(t *testing.T) {
 		ada, bo := h.Person(t, "Ada"), h.Person(t, "Bo")
 		c := comment(t, ada, []person{bo}, "the launch notes' last section", true)

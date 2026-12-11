@@ -476,8 +476,7 @@ type sseWriter struct {
 func (s *sseWriter) send(v any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	writeSSE(s.w, v)
-	s.flusher.Flush()
+	helpers.WriteSSEFrame(s.w, v)
 }
 
 func (s *sseWriter) ping() {

@@ -67,6 +67,17 @@ func TestClassifyActions(t *testing.T) {
 	}
 }
 
+// A word is found wherever it stands whole, not only where it first appears:
+// "dm" inside "admin" does not hide the "dm" after it (CODE-REVIEWER-725, NB1).
+func TestContainsWholeWordChecksEveryOccurrence(t *testing.T) {
+	if !containsWholeWord("ask the admin to dm Sam", []string{"dm"}) {
+		t.Error(`"dm" inside "admin" hid the "dm" after it`)
+	}
+	if containsWholeWord("ask the admin", []string{"dm"}) {
+		t.Error(`"dm" inside "admin" was found as the word`)
+	}
+}
+
 func TestShouldIncludeTools(t *testing.T) {
 	cases := map[string]bool{
 		// Pure summary/read intents keep tools excluded (token saving, unchanged).

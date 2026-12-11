@@ -14,8 +14,6 @@ import (
 	"fmt"
 	"strings"
 
-	fieldTypes "github.com/akashc777/OneCamp/business/FieldTypes"
-	rowLedger "github.com/akashc777/OneCamp/business/RowLedger"
 	"github.com/akashc777/OneCamp/helpers"
 	model "github.com/akashc777/OneCamp/models/postgres/DataTable"
 	ai "github.com/akashc777/OneCamp/services/AI"
@@ -52,37 +50,13 @@ func GenerateTable(ctx context.Context, actor Actor, prompt string, workspaceCon
 		prompt = prompt[:2000]
 	}
 
-	userUUID := actor.UserID.String()
-	svc := ai.GetService()
-	if svc == nil || !svc.IsEnabled() {
-		return nil, fmt.Errorf("AI is not enabled for this workspace")
-	}
-	llm, cb := svc.ResolveUserModel(ctx, userUUID)
-	if llm == nil {
-		return nil, fmt.Errorf("AI is not enabled for this workspace")
-	}
-	if err := cb.Allow(); err != nil {
-		return nil, err
-	}
-	if err := svc.Resiliency.CheckRateLimit(ctx, userUUID); err != nil {
-		return nil, err
-	}
-
-	userMsg := "Describe the table:\n" + prompt
-	if c := strings.TrimSpace(workspaceContext); c != "" {
-		// Bound the injected context so the prompt stays within the model window.
-		if len(c) > 6000 {
-			c = c[:6000]
-		}
-		userMsg = "Relevant context from the user's workspace (their chats, channels, docs, tasks). Use it to pick the right columns and to seed real example rows when the description refers to existing work; ignore it if it isn't relevant:\n" +
-			c + "\n\n" + userMsg
-	}
-	out, err := ai.ChatJSONWithRetry(ctx, llm, cb, tableGenSystemPrompt(), userMsg,
-		ai.ChatOptions{Temperature: 0.2, MaxTokens: 1500},
-		func(s string) bool { _, e := parseGeneratedTable(s); return e == nil })
+	out, err := askDraft(ctx, actor, draftAsk{
+		what: "the table", system: tableGenSystemPrompt(), ask: "Describe the table:\n" + prompt,
+		workspaceContext: workspaceContext, maxTokens: 1500,
+		valid: func(s string) bool { _, e := parseGeneratedTable(s); return e == nil },
+	})
 	if err != nil {
-		helpers.LogErrorWithContext(ctx, "GenerateTable chat err: %v", err)
-		return nil, fmt.Errorf("could not generate the table")
+		return nil, err
 	}
 
 	gen, perr := parseGeneratedTable(out)
@@ -111,7 +85,7 @@ func GenerateTable(ctx context.Context, actor Actor, prompt string, workspaceCon
 		rowCount := 0
 		// The rows are the AI's, made for the asker.
 		drafted := actor
-		drafted.Kind = rowLedger.ActorAgent
+		drafted.Kind = AIWriteKind(ctx)
 		for _, raw := range gen.Rows {
 			if rowCount >= maxGeneratedRows {
 				break
@@ -149,35 +123,57 @@ func draftInputs(gen *generatedTable) (TableInput, []FieldInput, error) {
 	}
 	fields := make([]FieldInput, 0, len(gen.Fields))
 	for i, f := range gen.Fields {
-		name := strings.TrimSpace(f.Name)
-		if name == "" {
-			continue
+		if in, ok := draftField(f.Name, f.Type, f.Options, i); ok {
+			fields = append(fields, in)
 		}
-		ftype := strings.TrimSpace(f.Type)
-		if !fieldTypes.Kinds.Valid(ftype) {
-			ftype = model.FieldText
-		}
-		// People are members by their ids, which a draft can't know: names
-		// it writes stay text.
-		if ftype == model.FieldPeople {
-			ftype = model.FieldPerson
-		}
-		cfg := map[string]interface{}{}
-		if k, _ := fieldTypes.Kinds.Lookup(ftype); k.HasOptions && len(f.Options) > 0 {
-			opts := make([]map[string]interface{}, 0, len(f.Options))
-			for _, o := range f.Options {
-				if o = strings.TrimSpace(o); o != "" {
-					opts = append(opts, map[string]interface{}{"label": o})
-				}
-			}
-			cfg["options"] = opts
-		}
-		fields = append(fields, FieldInput{Name: name, Type: ftype, Config: cfg, Position: float64(i)})
 	}
 	if len(fields) == 0 {
 		return TableInput{}, nil, fmt.Errorf("could not derive any columns; try describing it differently")
 	}
 	return tableIn, fields, nil
+}
+
+// The AI edition's drafting answers a base from a sentence (baseDraft.go).
+func init() { askModel = askDraft }
+
+// askDraft asks the asker's model for a draft, one JSON object, as every
+// drafting does (a table, GenerateTable; a base, DraftBase): the AI on, their
+// model, its breaker and their rate, then the workspace context (what they
+// can read: their chats, channels, docs and tasks), bounded, ahead of what
+// they asked. Its refusals are the person's words; the model's failure is
+// logged and said as "could not generate".
+func askDraft(ctx context.Context, actor Actor, d draftAsk) (string, error) {
+	userUUID := actor.UserID.String()
+	svc := ai.GetService()
+	if svc == nil || !svc.IsEnabled() {
+		return "", errAIOff
+	}
+	llm, cb := svc.ResolveUserModel(ctx, userUUID)
+	if llm == nil {
+		return "", errAIOff
+	}
+	if err := cb.Allow(); err != nil {
+		return "", err
+	}
+	if err := svc.Resiliency.CheckRateLimit(ctx, userUUID); err != nil {
+		return "", err
+	}
+	userMsg := d.ask
+	if c := strings.TrimSpace(d.workspaceContext); c != "" {
+		// Bound the injected context so the prompt stays within the model window.
+		if len(c) > 6000 {
+			c = c[:6000]
+		}
+		userMsg = "Relevant context from the user's workspace (their chats, channels, docs, tasks). Use it to pick the right columns and to seed real example rows when the description refers to existing work; ignore it if it isn't relevant:\n" +
+			c + "\n\n" + userMsg
+	}
+	out, err := ai.ChatJSONWithRetry(ctx, llm, cb, d.system, userMsg,
+		ai.ChatOptions{Temperature: 0.2, MaxTokens: d.maxTokens}, d.valid)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "draft %s: chat err: %v", d.what, err)
+		return "", fmt.Errorf("could not generate %s", d.what)
+	}
+	return out, nil
 }
 
 func parseGeneratedTable(raw string) (*generatedTable, error) {

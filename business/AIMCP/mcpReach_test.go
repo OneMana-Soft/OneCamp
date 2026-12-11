@@ -19,7 +19,7 @@ func TestAServersReachFollowsWhoAddedIt(t *testing.T) {
 	admin, member := uuid.New(), uuid.New()
 	oldAdmin, oldClient := creatorIsAdmin, newMCPHTTPClient
 	t.Cleanup(func() { creatorIsAdmin, newMCPHTTPClient = oldAdmin, oldClient })
-	creatorIsAdmin = func(_ context.Context, id *uuid.UUID) bool { return id != nil && *id == admin }
+	creatorIsAdmin = func(_ context.Context, id *uuid.UUID) (bool, error) { return id != nil && *id == admin, nil }
 	var got safefetch.Policy
 	newMCPHTTPClient = func(p safefetch.Policy) *http.Client { got = p; return http.DefaultClient }
 
@@ -34,14 +34,14 @@ func TestAServersReachFollowsWhoAddedIt(t *testing.T) {
 			t.Errorf("created by %v: policy %+v; want private=%v on any port", c.by, got, c.private)
 		}
 	}
-	if err := validate(&ServerInput{Name: "x", URL: "http://10.0.0.5:8082/mcp"}, false); err == nil {
+	if err := validate(context.Background(), &ServerInput{Name: "x", URL: "http://10.0.0.5:8082/mcp"}, false, nil); err == nil {
 		t.Error("a member's server on this server's network was accepted")
 	}
-	if err := validate(&ServerInput{Name: "x", URL: "http://10.0.0.5:8082/mcp"}, true); err != nil {
+	if err := validate(context.Background(), &ServerInput{Name: "x", URL: "http://10.0.0.5:8082/mcp"}, true, nil); err != nil {
 		t.Errorf("an admin's server on this server's network: %v", err)
 	}
 	for _, admin := range []bool{false, true} {
-		if err := validate(&ServerInput{Name: "x", URL: "http://169.254.169.254/latest/meta-data/"}, admin); err == nil {
+		if err := validate(context.Background(), &ServerInput{Name: "x", URL: "http://169.254.169.254/latest/meta-data/"}, admin, nil); err == nil {
 			t.Errorf("the metadata address was accepted (admin %v)", admin)
 		}
 	}
@@ -69,10 +69,10 @@ func TestAStaleHeaderNameIsNotADestination(t *testing.T) {
 // such services beside OneCamp, may save it.
 func TestASingleWordHostIsCheckedWhenTheServerIsSaved(t *testing.T) {
 	for _, url := range []string{"http://go-service:8080/mcp", "http://postgres/"} {
-		if err := validate(&ServerInput{Name: "Inside", URL: url}, false); err == nil || !strings.Contains(err.Error(), "Only an admin") {
+		if err := validate(context.Background(), &ServerInput{Name: "Inside", URL: url}, false, nil); err == nil || !strings.Contains(err.Error(), "Only an admin") {
 			t.Errorf("a member saving %s: %v; want it refused", url, err)
 		}
-		if err := validate(&ServerInput{Name: "Inside", URL: url}, true); err != nil {
+		if err := validate(context.Background(), &ServerInput{Name: "Inside", URL: url}, true, nil); err != nil {
 			t.Errorf("an admin saving %s: %v", url, err)
 		}
 	}

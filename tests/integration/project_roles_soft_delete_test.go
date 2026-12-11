@@ -116,7 +116,7 @@ func TestATakenProjectRoleIsKeptWithWhoAndWhen(t *testing.T) {
 		} else if _, ok := all[people[whom]]; ok {
 			seen = append(seen, "Roles")
 		}
-		if mine, err := roleModel.RolesIn(ctx, people[whom], []uuid.UUID{project}); err != nil {
+		if mine, _, err := roleModel.RolesIn(ctx, people[whom], []uuid.UUID{project}); err != nil {
 			t.Fatalf("RolesIn: %v", err)
 		} else if _, ok := mine[project]; ok {
 			seen = append(seen, "RolesIn")

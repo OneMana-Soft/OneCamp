@@ -235,10 +235,42 @@ func TestLinear15APlansPostersChangeItAndItsAdminsChooseTheLead(t *testing.T) {
 	}
 	s.dg.Mutate(t, []map[string]any{{"uid": s.uids["ben"], "user_deleted_at": "0001-01-01T00:00:00Z"}})
 
-	// Archived, the plan stays as it was, even for its admins.
+	// What someone outside it is told while it is live, to hold its archived
+	// answer to.
+	ozCode, _, ozLive := l15Set(s, "oz", `{"priority":"urgent"}`)
+
+	// Archived (project_deleted_at, the one marker archiving sets), the plan
+	// stays as it was, even for its admins: they are told it is archived, not
+	// what their change would need (V-1690: the need refused them first).
+	// Whatever the change, it is the one sentence an archived project tells
+	// whoever posts its updates (V-1692).
+	const archivedPlan = "This project is archived, so it takes no new updates. Restore it first."
 	s.dg.Mutate(t, []map[string]any{{"uid": s.uids["p"], "project_deleted_at": "2026-10-01T00:00:00Z"}})
-	if code, _, out := l15Set(s, "ana", `{"priority":"urgent"}`); code != http.StatusForbidden || !strings.Contains(out, "archived") {
-		t.Fatalf("an admin changes an archived project's plan: %d %s, want a 403 in words", code, out)
+	if code, _, out := l15Set(s, "ana", `{"priority":"urgent"}`); code != http.StatusForbidden || msgFromBody(out) != archivedPlan {
+		t.Errorf("an admin changes an archived project's plan: %d %s, want 403 %q", code, out, archivedPlan)
+	}
+	if code, _, out := l15Set(s, "ana", `{"lead_uuid":"`+ben+`"}`); code != http.StatusForbidden || msgFromBody(out) != archivedPlan {
+		t.Errorf("an admin chooses an archived project's lead: %d %s, want 403 %q", code, out, archivedPlan)
+	}
+	// So is a member who posts its updates: only its being archived refuses
+	// him. Choosing its lead was never his, and keeps its own words.
+	if code, _, out := l15Set(s, "ben", `{"priority":"urgent"}`); code != http.StatusForbidden || msgFromBody(out) != archivedPlan {
+		t.Errorf("a member who posts its updates changes an archived project's plan: %d %s, want 403 %q", code, out, archivedPlan)
+	}
+	if code, _, out := l15Set(s, "ben", `{"lead_uuid":"`+ben+`"}`); code != http.StatusForbidden || !strings.Contains(out, "choose its lead") || strings.Contains(out, "archived") {
+		t.Errorf("a member chooses an archived project's lead: %d %s, want a 403 in the lead's words", code, out)
+	}
+	// Whoever couldn't change it live is still told what it needs, never that
+	// it is archived; and someone outside it still finds nothing, exactly as
+	// before it was archived.
+	for _, who := range []string{"vic", "cal"} {
+		if code, _, out := l15Set(s, who, `{"priority":"urgent"}`); code != http.StatusForbidden ||
+			!strings.Contains(out, "the members who post its updates") || strings.Contains(out, "archived") {
+			t.Errorf("%s changes an archived project's plan: %d %s, want a 403 in the plan's own words", who, code, out)
+		}
+	}
+	if code, _, out := l15Set(s, "oz", `{"priority":"urgent"}`); code != ozCode || out != ozLive || code != http.StatusNotFound {
+		t.Errorf("someone outside an archived project changes its plan: %d %s, want %d %s as while it was live", code, out, ozCode, ozLive)
 	}
 	if code, read, out := l15Get(s, "ana"); code != http.StatusOK || read.CanEdit || read.CanLead || read.Plan.Priority != "high" {
 		t.Fatalf("an archived project's plan: %d %s", code, out)

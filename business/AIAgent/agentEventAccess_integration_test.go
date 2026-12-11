@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	channelBusiness "github.com/akashc777/OneCamp/business/Channel"
+	userDomain "github.com/akashc777/OneCamp/domain/User"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	model "github.com/akashc777/OneCamp/models/postgres/AIAgent"
 	"github.com/akashc777/OneCamp/tests/integration"
@@ -112,5 +113,35 @@ func TestAnAgentHearsOnlyWhatItsSponsorCanSee(t *testing.T) {
 	}
 	if _, err := UpdateAgent(ctx, created.Id, in(general), admin); err != nil {
 		t.Fatalf("an admin pointing it at a public channel: %v", err)
+	}
+
+	// NB4 (V-1286): a scope id that isn't a uuid goes to the graph as a
+	// string and names nothing there: the refusal, never a read that failed.
+	for _, id := range []string{"not-a-uuid", "0x1", " "} {
+		if err := reach.checkReach(ctx, s, model.TriggerMention, `{}`, `{"channel_ids":["`+id+`"]}`); err != errScopeChannel {
+			t.Errorf("scoped to the channel %q: %v, want the refusal", id, err)
+		}
+		if err := reach.checkReach(ctx, s, model.TriggerMention, `{}`, `{"project_ids":["`+id+`"]}`); err != errScopeProject {
+			t.Errorf("scoped to the project %q: %v, want the refusal", id, err)
+		}
+	}
+
+	// V-1285: who added a remote on this network is read for real
+	// (userDomain.ActiveAdmin). The sponsor is no admin, and an id with no
+	// account is no one's: each is the 400 refusal, on a create and on an
+	// edit, never a read that failed (that one is saveReads_test's).
+	prev := creatorIsAdmin
+	creatorIsAdmin = userDomain.ActiveAdmin
+	t.Cleanup(func() { creatorIsAdmin = prev })
+	remote := AgentInput{Name: "Remote", Instructions: "Answer questions.", TriggerType: model.TriggerMention,
+		TriggerConfig: map[string]interface{}{}, IsActive: true, MaxSteps: 4, AGUIEndpoint: "https://10.0.0.5/agent"}
+	const onThisNetwork = "That address is on this server's own network. Only an admin can add a server or agent there."
+	for _, who := range []uuid.UUID{sponsor, uuid.New()} {
+		if _, err := CreateAgent(ctx, remote, who); !refusedInWords(err, onThisNetwork) {
+			t.Errorf("a remote on this network added by %s: %#v, want the 400 refusal", who, err)
+		}
+	}
+	if _, err := UpdateAgent(ctx, created.Id, remote, admin); !refusedInWords(err, onThisNetwork) {
+		t.Errorf("an edit pointing the sponsor's agent at this network: %#v, want the 400 refusal", err)
 	}
 }

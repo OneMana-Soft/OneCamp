@@ -24,6 +24,7 @@ import (
 	taskFieldBusiness "github.com/akashc777/OneCamp/business/TaskField"
 	taskPriority "github.com/akashc777/OneCamp/business/TaskPriority"
 	taskStatusBusiness "github.com/akashc777/OneCamp/business/TaskStatus"
+	triageBusiness "github.com/akashc777/OneCamp/business/Triage"
 	userBusiness "github.com/akashc777/OneCamp/business/User"
 	workAccess "github.com/akashc777/OneCamp/business/WorkAccess"
 	projectaccess "github.com/akashc777/OneCamp/controllers/ProjectAccess"
@@ -72,17 +73,8 @@ func DeleteTaskComment(w http.ResponseWriter, r *http.Request) {
 	dgraphCommentInfo, err := commentBusiness.GetDgraphCommentInfoForUser(ctx, deleteTaskCommentInfoInput.Uuid, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/DeleteTaskCommentBody Failed to get dgraph comment info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't delete the comment. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "comment", "controllers/DeleteTaskComment")
 		return
-
 	}
 
 	commentUUID, err := uuid.Parse(deleteTaskCommentInfoInput.Uuid)
@@ -119,17 +111,8 @@ func DeleteTaskComment(w http.ResponseWriter, r *http.Request) {
 	err = business.ArchiveCommentByCommentUUID(ctx, commentUUID, dgraphCommentInfo)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/DeleteTaskCommentBody Failed to parse commentUUID err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to parse commentUUID",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't delete the comment.", "controllers/DeleteTaskComment")
 		return
-
 	}
 
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "deleted comment!"})
@@ -185,13 +168,7 @@ func UpdateTaskCommentBody(w http.ResponseWriter, r *http.Request) {
 	dgraphCommentInfo, err := commentBusiness.GetDgraphCommentInfoByUUID(ctx, createTaskCommentInfoInput.Uuid)
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskCommentBody Failed to get comment info err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to get comment info",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "comment", "controllers/UpdateTaskCommentBody")
 		return
 	}
 
@@ -233,6 +210,10 @@ func UpdateTaskCommentBody(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mentionsDgraphUsersList, err := userBusiness.GetDgraphUserInfoByUUIDs(ctx, mentions)
+	if err != nil {
+		helpers.WriteWriteFailure(w, r, err, "Couldn't save your edit.", "controllers/UpdateTaskCommentBody")
+		return
+	}
 
 	if len(mentionsDgraphUsersList) != len(mentions) {
 
@@ -249,13 +230,7 @@ func UpdateTaskCommentBody(w http.ResponseWriter, r *http.Request) {
 	err = business.UpdateTaskCommentBody(ctx, commentUUID, &createTaskCommentInfoInput, dgraphCommentInfo, mentionsDgraphUsersList)
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/CreateTaskComment Failed to create comment err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to create comment",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't save your edit.", "controllers/UpdateTaskCommentBody")
 		return
 	}
 
@@ -327,13 +302,7 @@ func CreateTaskComment(w http.ResponseWriter, r *http.Request) {
 	dgraphTaskInfo, err := business.GetDgraphBasicTaskInfo(ctx, createTaskCommentInfoInput.TaskUuid, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/CreateTaskComment Failed to get dgraph task info err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't post the comment. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/CreateTaskComment")
 		return
 	}
 
@@ -355,6 +324,10 @@ func CreateTaskComment(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mentionsDgraphUsersList, err := userBusiness.GetDgraphUserInfoByUUIDs(ctx, mentions)
+	if err != nil {
+		helpers.WriteWriteFailure(w, r, err, "Couldn't post the comment.", "controllers/CreateTaskComment")
+		return
+	}
 
 	if len(mentionsDgraphUsersList) != len(mentions) {
 
@@ -372,13 +345,7 @@ func CreateTaskComment(w http.ResponseWriter, r *http.Request) {
 	createCommentInfo, err := business.CreateTaskComment(ctx, taskUUID, dgraphTaskInfo, &userInfo, &createTaskCommentInfoInput, mentionsDgraphUsersList)
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/CreateTaskComment Failed to create comment err: %+v dgraphdgdg %+v",
-			err, dgraphTaskInfo)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to create comment",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't post the comment.", "controllers/CreateTaskComment")
 		return
 	}
 
@@ -444,17 +411,8 @@ func CreateTask(w http.ResponseWriter, r *http.Request) {
 	dgraphProjectInfo, err := projectBusiness.GetBasicDgraphProjectInfo(ctx, createTaskInfoInput.ProjectUuid, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/CreateTask Failed to get project dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't create the task. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "project", "controllers/CreateTask")
 		return
-
 	}
 
 	if _, ok := projectaccess.Allow(w, r, dgraphProjectInfo, workAccess.NeedCreateTask, ""); !ok {
@@ -483,17 +441,8 @@ func CreateTask(w http.ResponseWriter, r *http.Request) {
 		dgraphAsigneeUser, err := userBusiness.GetDgraphUserInfoByUUID(ctx, createTaskInfoInput.AssigneeUuid)
 
 		if err != nil {
-
-			helpers.LogErrorWithContext(ctx,
-				"controllers/CreateTask Failed to get asignee dgraph info err: %+v",
-				err)
-
-			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-				"msg": "Couldn't find the person to assign it to.",
-				"err": err,
-			})
+			writeAssigneeReadFailure(w, r, err, "controllers/CreateTask")
 			return
-
 		}
 		assigneeDgraphInfo = dgraphAsigneeUser
 	}
@@ -519,19 +468,32 @@ func CreateTask(w http.ResponseWriter, r *http.Request) {
 
 		mentionUsers, err = userBusiness.GetDgraphUserInfoByUUIDs(ctx, mentionsUUIDs)
 		if err != nil {
-
-			helpers.LogErrorWithContext(ctx,
-				"controllers/CreateTask Failed to get users mentions info err: %+v",
-				err)
-
-			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-				"msg": "Failed to get users mentions info",
-				"err": err,
-			})
+			helpers.WriteWriteFailure(w, r, err, "Couldn't create the task.", "controllers/CreateTask")
 			return
-
 		}
 
+	}
+
+	// Sent to the project's triage from a message (the chat door): a message
+	// the caller may read, to a project that takes triage, decided before
+	// anything is made. The author is who asked, as the server reads it.
+	var asker *triageBusiness.Requester
+	if createTaskInfoInput.SendToTriage != nil {
+		r, err := triageBusiness.AskerOf(ctx, &userInfo, projectUUID, *createTaskInfoInput.SendToTriage)
+		switch {
+		case errors.Is(err, triageBusiness.ErrTriageOff):
+			helpers.WriteJSON(w, http.StatusConflict, helpers.Envolope{"msg": "This project doesn't take triage. Make it a task instead."})
+			return
+		case errors.Is(err, triageBusiness.ErrMessageUnseen):
+			helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "That message can't be sent to triage."})
+			return
+		case err != nil:
+			helpers.LogErrorWithContext(ctx, "controllers/CreateTask the message sent to triage couldn't be read err: %+v", err)
+			helpers.WriteJSON(w, http.StatusInternalServerError, helpers.Envolope{"msg": "Couldn't send it to triage. Try again."})
+			return
+		}
+		asker = &r
+		ctx = helpers.WithArrivalDoor(ctx, string(triageBusiness.FromChat))
 	}
 
 	taskUUID, held, err := business.CreateTaskAsked(ctx, projectUUID, &userInfo, dgraphProjectInfo, assigneeDgraphInfo, createTaskInfoInput, mentionUsers)
@@ -554,6 +516,10 @@ func CreateTask(w http.ResponseWriter, r *http.Request) {
 	// The id lets the caller link to what it just made, e.g. a "Made this a
 	// task" reply under the message the task came from.
 	data := helpers.Envolope{"task_uuid": taskUUID.String()}
+	if asker != nil {
+		// Waiting in triage, or the team's work at once if its triage is full.
+		data["triage"] = triageBusiness.Arrive(ctx, "controllers/CreateTask", projectUUID, taskUUID, triageBusiness.FromChat, *asker)
+	}
 	if held != nil {
 		// Made in the default status, its move asked for (RefuseStatus's
 		// codes): "approval" with the request, "status_rule" when none opened.
@@ -625,20 +591,11 @@ func AddAttachmentsToTask(w http.ResponseWriter, r *http.Request) {
 	dgraphTaskInfo, err := business.GetDgraphBasicTaskInfo(ctx, createTaskInfoInput.Uuid, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/AddAttachmentToTask Failed to get task dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't attach the files. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/AddAttachmentsToTask")
 		return
-
 	}
 
-	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedEditTask) {
+	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedSetContent) {
 		return
 	}
 
@@ -650,13 +607,7 @@ func AddAttachmentsToTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/AddAttachmentToTask Failed to add attachment to task err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to add attachment to task",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't attach the files.", "controllers/AddAttachmentsToTask")
 		return
 	}
 
@@ -689,33 +640,15 @@ func RemoveAttachmentFromTask(w http.ResponseWriter, r *http.Request) {
 	attachmentInfo, err := attachmentBusiness.GetAttachmentByObjUUID(ctx, removeTaskAttachmentInput.AttachmentObjKey, postgressStruct.ATTACHMENT_SRC_PROJECT)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/RemoveAttachmentFromTask Failed to get attachment info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to get attachment info",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "file", "controllers/RemoveAttachmentFromTask")
 		return
-
 	}
 
 	dgraphProjectInfo, err := projectBusiness.GetBasicDgraphProjectInfoWithTaskUUID(ctx, attachmentInfo.SrcValue, userInfo.UserDgraphInfo.Uid, removeTaskAttachmentInput.TaskUuid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/RemoveAttachmentFromTask Failed to get project dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't remove the file. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/RemoveAttachmentFromTask")
 		return
-
 	}
 
 	// The file is on a task of its own project, which the person may change.
@@ -723,24 +656,15 @@ func RemoveAttachmentFromTask(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "That file isn't on this task."})
 		return
 	}
-	if _, _, ok := projectaccess.RequireTask(w, r, removeTaskAttachmentInput.TaskUuid, workAccess.NeedEditTask); !ok {
+	if _, _, ok := projectaccess.RequireTask(w, r, removeTaskAttachmentInput.TaskUuid, workAccess.NeedSetContent); !ok {
 		return
 	}
 
 	err = business.RemoveAttachmentFromTask(ctx, attachmentInfo.Uuid, dgraphProjectInfo.Tasks[0].Uid, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/RemoveAttachmentFromTask Failed to delete attachmnet in task err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to delete attachmnet in task ",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't remove the file.", "controllers/RemoveAttachmentFromTask")
 		return
-
 	}
 
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "deleted task's attachment"})
@@ -856,20 +780,11 @@ func UpdateTaskName(w http.ResponseWriter, r *http.Request) {
 	dgraphTaskInfo, err := business.GetDgraphBasicTaskInfo(ctx, createTaskInfoInput.Uuid, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskName Failed to get task dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't rename the task. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/UpdateTaskName")
 		return
-
 	}
 
-	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedEditTask) {
+	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedSetContent) {
 		return
 	}
 
@@ -881,17 +796,8 @@ func UpdateTaskName(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskName Failed to update task name in dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't rename the task. Try again.",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't rename the task.", "controllers/UpdateTaskName")
 		return
-
 	}
 
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Updated task name!"})
@@ -944,20 +850,11 @@ func UpdateTaskDesc(w http.ResponseWriter, r *http.Request) {
 	dgraphTaskInfo, err := business.GetDgraphBasicTaskInfo(ctx, createTaskInfoInput.Uuid, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskDesc Failed to get task dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't save the description. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/UpdateTaskDesc")
 		return
-
 	}
 
-	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedEditTask) {
+	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedSetContent) {
 		return
 	}
 
@@ -982,17 +879,8 @@ func UpdateTaskDesc(w http.ResponseWriter, r *http.Request) {
 
 		mentionUsers, err = userBusiness.GetDgraphUserInfoByUUIDs(ctx, mentionsUUIDs)
 		if err != nil {
-
-			helpers.LogErrorWithContext(ctx,
-				"controllers/UpdateTaskDesc Failed to get users mentions info err: %+v",
-				err)
-
-			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-				"msg": "Failed to get users mentions info",
-				"err": err,
-			})
+			helpers.WriteWriteFailure(w, r, err, "Couldn't save the description.", "controllers/UpdateTaskDesc")
 			return
-
 		}
 
 	}
@@ -1005,17 +893,8 @@ func UpdateTaskDesc(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskDesc Failed to update task desc in dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't save the description. Try again.",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't save the description.", "controllers/UpdateTaskDesc")
 		return
-
 	}
 
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Updated task description!"})
@@ -1083,13 +962,7 @@ func UpdateTaskAssignee(w http.ResponseWriter, r *http.Request) {
 
 		dgraphAssigneeUser, err := userBusiness.GetDgraphUserInfoByUUID(ctx, createTaskInfoInput.AssigneeUuid)
 		if err != nil {
-			helpers.LogErrorWithContext(ctx,
-				"controllers/UpdateTaskAssignee Failed to get task info from dgraph err: %+v",
-				err)
-			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-				"msg": "Couldn't reassign the task. Try again.",
-				"err": err,
-			})
+			writeAssigneeReadFailure(w, r, err, "controllers/UpdateTaskAssignee")
 			return
 		}
 
@@ -1098,17 +971,14 @@ func UpdateTaskAssignee(w http.ResponseWriter, r *http.Request) {
 
 	dgraphTask, err := business.GetDgraphBasicTaskInfo(ctx, createTaskInfoInput.Uuid, userInfo.UserDgraphInfo.Uid)
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskAssignee Failed to get task info from dgraph err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't reassign the task. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/UpdateTaskAssignee")
 		return
 	}
 
-	if !projectaccess.AllowTask(w, r, dgraphTask, workAccess.NeedEditTask) {
+	// A task's assignee who comments on its project hands it on only to
+	// someone who may read it already (AllowTaskHandOver's ctx).
+	ctx, allowed := projectaccess.AllowTaskHandOver(w, r, dgraphTask)
+	if !allowed {
 		return
 	}
 
@@ -1182,20 +1052,11 @@ func UpdateTaskDueDate(w http.ResponseWriter, r *http.Request) {
 	dgraphTaskInfo, err := business.GetDgraphBasicTaskInfo(ctx, createTaskInfoInput.Uuid, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskDueDate Failed to get task dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't change the due date. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/UpdateTaskDueDate")
 		return
-
 	}
 
-	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedEditTask) {
+	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedSetDates) {
 		return
 	}
 
@@ -1221,18 +1082,14 @@ func UpdateTaskDueDate(w http.ResponseWriter, r *http.Request) {
 
 	err = business.UpdateTaskDueDateByTaskUUID(ctx, taskUUID, &taskDueTime, dgraphTaskInfo, &userInfo.UserDgraphInfo)
 
-	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskDueDate Failed to update task due time in dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to update task due time",
-			"err": err,
-		})
+	if errors.Is(err, business.ErrTaskDeleted) {
+		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "That task was deleted."})
 		return
+	}
 
+	if err != nil {
+		helpers.WriteWriteFailure(w, r, err, "Couldn't change the due date.", "controllers/UpdateTaskDueDate")
+		return
 	}
 
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Updated task due time!"})
@@ -1285,20 +1142,11 @@ func UpdateTaskStartDate(w http.ResponseWriter, r *http.Request) {
 	dgraphTaskInfo, err := business.GetDgraphBasicTaskInfo(ctx, createTaskInfoInput.Uuid, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskStartDate Failed to get task dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't change the start date. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/UpdateTaskStartDate")
 		return
-
 	}
 
-	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedEditTask) {
+	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedSetDates) {
 		return
 	}
 
@@ -1324,18 +1172,14 @@ func UpdateTaskStartDate(w http.ResponseWriter, r *http.Request) {
 
 	err = business.UpdateTaskStartDateByTaskUUID(ctx, taskUUID, &taskStartTime, dgraphTaskInfo, &userInfo.UserDgraphInfo)
 
-	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskStartDate Failed to update task start time in dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to update task start time",
-			"err": err,
-		})
+	if errors.Is(err, business.ErrTaskDeleted) {
+		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "That task was deleted."})
 		return
+	}
 
+	if err != nil {
+		helpers.WriteWriteFailure(w, r, err, "Couldn't change the start date.", "controllers/UpdateTaskStartDate")
+		return
 	}
 
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Updated task start time!"})
@@ -1365,15 +1209,12 @@ func CreateOrUpdateReactionOnCommentTask(w http.ResponseWriter, r *http.Request)
 
 	dgraphComment, err := commentBusiness.GetDgraphTaskCommentInfoByUUID(ctx, commentTaskReactionInfo.Uuid, userInfo.UserDgraphInfo.Uid)
 
-	if err != nil || dgraphComment == nil || !dgraphComment.Task.Project.DeletedAt.IsZero() {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/CreateOrUpdateReactionOnCommentTask Failed to comment dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to add reaction",
-			"err": err,
-		})
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "comment", "controllers/CreateOrUpdateReactionOnCommentTask")
+		return
+	}
+	if dgraphComment == nil || !dgraphComment.Task.Project.DeletedAt.IsZero() {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Reactions can't change in an archived project."})
 		return
 	}
 
@@ -1424,15 +1265,12 @@ func DeleteTaskCommentReaction(w http.ResponseWriter, r *http.Request) {
 
 	commentInfo, err := commentBusiness.GetDgraphTaskCommentInfoByUUID(ctx, commentReactionInfo.Uuid, userInfo.UserDgraphInfo.Uid)
 
-	if err != nil || !commentInfo.Task.Project.DeletedAt.IsZero() {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/DeleteTaskCommentReaction Failed to get dgraph comment info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't remove the reaction. Try again.",
-			"err": err,
-		})
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "comment", "controllers/DeleteTaskCommentReaction")
+		return
+	}
+	if !commentInfo.Task.Project.DeletedAt.IsZero() {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Reactions can't change in an archived project."})
 		return
 	}
 
@@ -1504,22 +1342,13 @@ func UpdateTaskStatus(w http.ResponseWriter, r *http.Request) {
 	dgraphTaskInfo, err := business.GetDgraphBasicTaskInfo(ctx, createTaskInfoInput.Uuid, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskStatus Failed to get project dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't change the status. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/UpdateTaskStatus")
 		return
-
 	}
 
 	// The check's facts go down with ctx: what follows doesn't read the
 	// task's restriction again (projectaccess.AllowTaskOpen).
-	ctx, allowed := projectaccess.AllowTaskOpen(w, r, dgraphTaskInfo, workAccess.NeedEditTask)
+	ctx, allowed := projectaccess.AllowTaskOpen(w, r, dgraphTaskInfo, workAccess.NeedSetStatus)
 	if !allowed {
 		return
 	}
@@ -1541,17 +1370,8 @@ func UpdateTaskStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskStatus Failed to update task status in dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to update task status",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't change the status.", "controllers/UpdateTaskStatus")
 		return
-
 	}
 
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Updated task status!"})
@@ -1613,20 +1433,11 @@ func UpdateTaskPriority(w http.ResponseWriter, r *http.Request) {
 	dgraphTaskInfo, err := business.GetDgraphBasicTaskInfo(ctx, createTaskInfoInput.Uuid, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskPriority Failed to get task dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't change the priority. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/UpdateTaskPriority")
 		return
-
 	}
 
-	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedEditTask) {
+	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedSetPlan) {
 		return
 	}
 
@@ -1638,17 +1449,8 @@ func UpdateTaskPriority(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskPriority Failed to update task priority in dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to update task priority",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't change the priority.", "controllers/UpdateTaskPriority")
 		return
-
 	}
 
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Updated task priority!"})
@@ -1701,35 +1503,18 @@ func UpdateTaskLabel(w http.ResponseWriter, r *http.Request) {
 	dgraphTaskInfo, err := business.GetDgraphBasicTaskInfo(ctx, createTaskInfoInput.Uuid, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskLabel Failed to get project dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't change the tags. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/UpdateTaskLabel")
 		return
-
 	}
 
-	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedEditTask) {
+	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedSetPlan) {
 		return
 	}
 
 	err = business.UpdateTaskLabelByTaskUUID(ctx, taskUUID, createTaskInfoInput.Label, dgraphTaskInfo, &userInfo.UserDgraphInfo)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateTaskLabel Failed to update task label in dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to update task label",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't change the tags.", "controllers/UpdateTaskLabel")
 		return
 	}
 
@@ -1761,17 +1546,8 @@ func CreateSubTask(w http.ResponseWriter, r *http.Request) {
 	dgraphProjectInfo, err := projectBusiness.GetBasicDgraphProjectInfoWithTaskUUID(ctx, createSubTaskInfoInput.ProjectUuid, userInfo.UserDgraphInfo.Uid, createSubTaskInfoInput.Uuid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/CreateSubTask Failed to get project dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't add the subtask. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/CreateSubTask")
 		return
-
 	}
 
 	if len(dgraphProjectInfo.Tasks) == 0 {
@@ -1796,17 +1572,8 @@ func CreateSubTask(w http.ResponseWriter, r *http.Request) {
 		dgraphAsigneeUser, err := userBusiness.GetDgraphUserInfoByUUID(ctx, createSubTaskInfoInput.AssigneeUuid)
 
 		if err != nil {
-
-			helpers.LogErrorWithContext(ctx,
-				"controllers/CreateTask Failed to get asignee dgraph info err: %+v",
-				err)
-
-			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-				"msg": "Couldn't find the person to assign it to.",
-				"err": err,
-			})
+			writeAssigneeReadFailure(w, r, err, "controllers/CreateSubTask")
 			return
-
 		}
 		assigneeDgraphInfo = dgraphAsigneeUser
 	}
@@ -1891,17 +1658,8 @@ func GetTaskActivityList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/GetTaskActivityList Failed to get task dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't load the task's activity.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/GetTaskActivityList")
 		return
-
 	}
 
 	if !projectaccess.AllowTask(w, r, dgraphTask, workAccess.NeedView) {
@@ -1947,17 +1705,8 @@ func GetTaskActivityInfo(w http.ResponseWriter, r *http.Request) {
 	dgraphTask, err := business.GetDgraphTaskActivityInfo(ctx, taskUUIDString, taskActivityUUIDString, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/GetTaskActivityList Failed to get task dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't load that activity.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/GetTaskActivityInfo")
 		return
-
 	}
 
 	if !projectaccess.AllowTask(w, r, dgraphTask, workAccess.NeedView) {
@@ -2000,17 +1749,8 @@ func ArchiveTask(w http.ResponseWriter, r *http.Request) {
 
 	dgraphTaskInfo, err := business.GetDgraphBasicTaskInfoWithAttachmentsByUUID(ctx, taskInfoInput.Uuid, userInfo.UserDgraphInfo.Uid)
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/ArchiveTask Failed to get project dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't archive the task. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/ArchiveTask")
 		return
-
 	}
 
 	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedDeleteTask) {
@@ -2020,13 +1760,7 @@ func ArchiveTask(w http.ResponseWriter, r *http.Request) {
 	err = business.ArchiveTaskByTaskUUID(ctx, taskUUID, dgraphTaskInfo, &userInfo.UserDgraphInfo)
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/ArchiveTask Failed to archive task err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to archive task",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't archive the task.", "controllers/ArchiveTask")
 		return
 	}
 
@@ -2067,17 +1801,8 @@ func UnArchiveTask(w http.ResponseWriter, r *http.Request) {
 	dgraphTaskInfo, err := business.GetDgraphBasicTaskInfoWithAttachmentsByUUID(ctx, taskInfoInput.Uuid, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UnArchiveTask Failed to get project dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't restore the task. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/UnArchiveTask")
 		return
-
 	}
 
 	if !projectaccess.AllowTask(w, r, dgraphTaskInfo, workAccess.NeedDeleteTask) {
@@ -2087,13 +1812,7 @@ func UnArchiveTask(w http.ResponseWriter, r *http.Request) {
 	err = business.UnArchiveTaskByTaskUUID(ctx, taskUUID, dgraphTaskInfo, &userInfo.UserDgraphInfo)
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UnArchiveTask Failed to unarchive task err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to archive task",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't restore the task.", "controllers/UnArchiveTask")
 		return
 	}
 
@@ -2137,7 +1856,11 @@ func LinkTaskToGitHub(w http.ResponseWriter, r *http.Request) {
 	}
 
 	integration, err := integrationDomain.GetIntegration(ctx, "org", uuid.Nil, "github")
-	if err != nil || integration == nil || integration.AccessToken == nil {
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "GitHub connection", "controllers/LinkTaskToGitHub")
+		return
+	}
+	if integration == nil || integration.AccessToken == nil {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "GitHub not connected"})
 		return
 	}
@@ -2145,8 +1868,12 @@ func LinkTaskToGitHub(w http.ResponseWriter, r *http.Request) {
 	// Auto-refreshing client. Falls back to the raw token only if the
 	// refresh path is unconfigured (legacy non-rotating OAuth App).
 	client, err := githubBusiness.GitHubHTTPClient(ctx)
-	if err != nil {
+	if errors.Is(err, githubBusiness.ErrGitHubNotConnected) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "GitHub not connected"})
+		return
+	}
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "GitHub connection", "controllers/LinkTaskToGitHub")
 		return
 	}
 
@@ -2258,21 +1985,33 @@ func CreateGitHubBranchForTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	integration, err := integrationDomain.GetIntegration(ctx, "org", uuid.Nil, "github")
-	if err != nil || integration == nil || integration.AccessToken == nil {
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "GitHub connection", "controllers/CreateGitHubBranchForTask")
+		return
+	}
+	if integration == nil || integration.AccessToken == nil {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "GitHub not connected"})
 		return
 	}
 
 	client, err := githubBusiness.GitHubHTTPClient(ctx)
-	if err != nil {
+	if errors.Is(err, githubBusiness.ErrGitHubNotConnected) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "GitHub not connected"})
+		return
+	}
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "GitHub connection", "controllers/CreateGitHubBranchForTask")
 		return
 	}
 
 	// Find the linked repo for this task's project
 	projectUUID, _ := uuid.Parse(taskInfo.Project.Uuid)
 	links, err := githubBusiness.GetLinkedRepos(ctx, projectUUID)
-	if err != nil || len(links) == 0 {
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "project's repositories", "controllers/CreateGitHubBranchForTask")
+		return
+	}
+	if len(links) == 0 {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "No GitHub repo linked to this project"})
 		return
 	}
@@ -2433,27 +2172,43 @@ func searchProjectRepo(w http.ResponseWriter, r *http.Request, taskUUID uuid.UUI
 	}
 
 	projectID, err := taskDomain.GetTaskProjectID(ctx, taskUUID)
-	if err != nil || projectID == uuid.Nil {
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/searchProjectRepo")
+		return
+	}
+	if projectID == uuid.Nil {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Task has no project"})
 		return
 	}
 
 	links, err := githubBusiness.GetLinkedRepos(ctx, projectID)
-	if err != nil || len(links) == 0 {
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "project's repositories", "controllers/searchProjectRepo")
+		return
+	}
+	if len(links) == 0 {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "No linked GitHub repo for project"})
 		return
 	}
 	link := links[0]
 
 	integration, err := integrationDomain.GetIntegration(ctx, "org", uuid.Nil, "github")
-	if err != nil || integration == nil || integration.AccessToken == nil || *integration.AccessToken == "" {
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "GitHub connection", "controllers/searchProjectRepo")
+		return
+	}
+	if integration == nil || integration.AccessToken == nil || *integration.AccessToken == "" {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "GitHub not connected"})
 		return
 	}
 
 	client, err := githubBusiness.GitHubHTTPClient(ctx)
-	if err != nil {
+	if errors.Is(err, githubBusiness.ErrGitHubNotConnected) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "GitHub not connected"})
+		return
+	}
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "GitHub connection", "controllers/searchProjectRepo")
 		return
 	}
 
@@ -2752,10 +2507,9 @@ func CreateGitHubPRForTask(w http.ResponseWriter, r *http.Request) {
 
 	pr, err := githubBusiness.CreatePullRequestForTask(ctx, taskUUID, input.Title, input.Body, *dgraphTaskInfo.GitHubBranch)
 	if err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/CreateGitHubPRForTask Failed err: %+v", err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": err.Error(),
-		})
+		// What the person can act on is a helpers.Refused (400 in its own
+		// words); a read that failed, or GitHub not answering, a 503.
+		helpers.WriteWriteFailure(w, r, err, "Couldn't open the pull request.", "controllers/CreateGitHubPRForTask")
 		return
 	}
 
@@ -2785,7 +2539,11 @@ func RetryGitHubSync(w http.ResponseWriter, r *http.Request) {
 
 	// Get current task info to determine what to sync.
 	dgraphTaskInfo, err := business.GetDgraphTaskInfo(helpers.WithSystemRead(ctx), taskUUIDStr, "")
-	if err != nil || dgraphTaskInfo == nil {
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/RetryGitHubSync")
+		return
+	}
+	if dgraphTaskInfo == nil {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
 			"msg": "Task not found",
 		})
@@ -2912,11 +2670,15 @@ func UpdateTaskDates(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	task, err := business.GetDgraphBasicTaskInfo(ctx, in.Uuid, userInfo.UserDgraphInfo.Uid)
-	if err != nil || task == nil || task.Uuid == "" || task.Project == nil {
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/UpdateTaskDates")
+		return
+	}
+	if task == nil || task.Uuid == "" || task.Project == nil {
 		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "Task not found"})
 		return
 	}
-	if !projectaccess.AllowTask(w, r, task, workAccess.NeedEditTask) {
+	if !projectaccess.AllowTask(w, r, task, workAccess.NeedSetDates) {
 		return
 	}
 	start, startErr := dateOrUnset(in.StartDate)
@@ -3068,11 +2830,15 @@ func UpdateTaskEstimate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	task, err := business.GetDgraphBasicTaskInfo(ctx, in.Uuid, userInfo.UserDgraphInfo.Uid)
-	if err != nil || task == nil || task.Uuid == "" || task.Project == nil {
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/UpdateTaskEstimate")
+		return
+	}
+	if task == nil || task.Uuid == "" || task.Project == nil {
 		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "Task not found"})
 		return
 	}
-	if !projectaccess.AllowTask(w, r, task, workAccess.NeedEditTask) {
+	if !projectaccess.AllowTask(w, r, task, workAccess.NeedSetPlan) {
 		return
 	}
 	switch err := business.UpdateTaskEstimate(ctx, taskUUID, in.Minutes, task, &userInfo.UserDgraphInfo); {
@@ -3109,7 +2875,7 @@ func UpdateTaskPoints(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "That change couldn't be read."})
 		return
 	}
-	taskUUID, task, ok := projectaccess.RequireTask(w, r, in.Uuid, workAccess.NeedEditTask)
+	taskUUID, task, ok := projectaccess.RequireTask(w, r, in.Uuid, workAccess.NeedSetPlan)
 	if !ok {
 		return
 	}
@@ -3126,4 +2892,16 @@ func UpdateTaskPoints(w http.ResponseWriter, r *http.Request) {
 		helpers.LogErrorWithContext(ctx, "controllers/UpdateTaskPoints err: %+v", err)
 		helpers.WriteRetryLater(w, "The points couldn't be saved just now.")
 	}
+}
+
+// writeAssigneeReadFailure answers a read of the person a task is to be given
+// to that gave no one: nobody by the id the asker sent is theirs to correct
+// (400, in words that say so), and a read that failed is the server's, logged
+// under where and answered as one to try again (503).
+func writeAssigneeReadFailure(w http.ResponseWriter, r *http.Request, err error, where string) {
+	if errors.Is(err, helpers.ErrNotFound) {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Couldn't find the person to assign it to."})
+		return
+	}
+	helpers.WriteReadFailure(w, r, err, "person", where)
 }

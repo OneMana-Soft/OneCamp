@@ -169,7 +169,7 @@ func handOn(ctx context.Context, channelUUID, heir uuid.UUID, from *userModels.U
 		helpers.LogWarnWithContext(ctx, "SlackImport channel %s: could not hand it on: %+v", channelUUID, err)
 		return ""
 	}
-	if err := channelBusiness.AddChannelModeratorEdge(ctx, channelUUID.String(), heirNode.Uid); err != nil {
+	if err := channelBusiness.AddChannelModeratorEdge(ctx, channelUUID.String(), heirNode); err != nil {
 		return ""
 	}
 	if err := channelBusiness.DeleteChannelModeratorEdge(ctx, ch.Uid, from.UserDgraphInfo.Uid, channelUUID.String()); err != nil {

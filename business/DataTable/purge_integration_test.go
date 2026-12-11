@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	accessBusiness "github.com/akashc777/OneCamp/business/Access"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	tableAccess "github.com/akashc777/OneCamp/business/TableAccess"
 	"github.com/akashc777/OneCamp/helpers"
@@ -223,10 +222,6 @@ func (w *relationWorld) seePurges() (pages func() []uuid.UUID, events func() []r
 			defer mu.Unlock()
 			return append([]resourceEventBusiness.Event(nil), got...)
 		}
-}
-
-func subjectOf(a Actor) accessBusiness.Subject {
-	return accessBusiness.Subject{UserUUID: a.UserID.String(), Admin: a.IsAdmin}
 }
 
 // The owner deletes a table in the trash for good: everything it holds goes

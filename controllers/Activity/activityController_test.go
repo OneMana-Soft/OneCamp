@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -54,6 +56,43 @@ func TestTheFeedReadsAtMostAPage(t *testing.T) {
 		// The page's limit drives the notices too (limit+1 of them).
 		if asked.Limit != c.want || !asked.Notices {
 			t.Errorf("limit %q asked for %+v; want a page of %d with the notices", c.limit, asked, c.want)
+		}
+	}
+}
+
+// The feed's ?tz= is read as every ?tz= is (helpers.Location): whatever the
+// app sends, the feed answers, in the zone it named or else UTC, never the
+// server's own ("Local"), so what is due is the reader's one today
+// (business TestTheFeedZoneNeverWidensDue).
+func TestTheFeedReadsTheZoneTheAppNamesOrUTC(t *testing.T) {
+	prevFeed := unifiedActivity
+	t.Cleanup(func() { unifiedActivity = prevFeed })
+	var asked business.FeedQuery
+	unifiedActivity = func(_ context.Context, q business.FeedQuery) (dgraphModels.UnifiedActivityPagination, error) {
+		asked = q
+		return dgraphModels.UnifiedActivityPagination{}, nil
+	}
+	for _, c := range []struct{ tz, want string }{
+		{"", "UTC"},
+		{"Asia/Kolkata", "Asia/Kolkata"},
+		{"Not/AZone", "UTC"},
+		{"+05:30", "UTC"},
+		{strings.Repeat("A", 300), "UTC"},
+		{"../etc", "UTC"},
+		{"Local", "UTC"},
+		{" Asia/Kolkata ", "Asia/Kolkata"},
+	} {
+		asked = business.FeedQuery{}
+		req := httptest.NewRequest(http.MethodGet, "/activity/unified?notices=1&tz="+url.QueryEscape(c.tz), nil).
+			WithContext(context.WithValue(context.Background(), helpers.UserInfoContextKey, userModels.UserInfo{}))
+		rec := httptest.NewRecorder()
+		GetUnifiedActivity(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("?tz=%.40q answered %d %s; want 200", c.tz, rec.Code, rec.Body.String())
+		}
+		// The zone the feed was asked in, by its name.
+		if got := fmt.Sprint(asked.TZ); got != c.want {
+			t.Errorf("?tz=%.40q asked the feed in %.40q; want %q", c.tz, got, c.want)
 		}
 	}
 }
