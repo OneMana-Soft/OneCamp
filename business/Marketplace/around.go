@@ -47,33 +47,11 @@ type InstallOptions struct {
 	ProjectTeam string `json:"project_team_uuid,omitempty"`
 }
 
-// Refusal is an install refused in words, with its HTTP status.
-type Refusal struct {
-	Status int
-	Msg    string
-}
-
-func (r *Refusal) Error() string { return r.Msg }
-
-// AsRefusal is err as a Refusal, when it is one: the install's own, or what
-// the kind's create refused in the person's words (a helpers.Refusal: an
-// agent's model or remote, a workflow's scope, a table's name), with its
-// status (403 when it names none) and only its words (CR-444 D1).
-func AsRefusal(err error) (*Refusal, bool) {
-	var r *Refusal
-	if errors.As(err, &r) {
-		return r, true
-	}
-	var kind *helpers.Refusal
-	if !errors.As(err, &kind) {
-		return nil, false
-	}
-	status := kind.Status
-	if status == 0 {
-		status = http.StatusForbidden
-	}
-	return &Refusal{status, kind.Msg}, true
-}
+// An install refused in words is a helpers.Refusal with its status, the same
+// type as what a kind's create refuses (an agent's model or remote, a
+// workflow's scope, a table's name), so the route answers both with
+// helpers.WriteRefusal: its status (403 when it names none), its code and
+// only its words (CR-444 D1, V-1282).
 
 // numberedNamesTried is how many numbered names ("CRM 2" ...) one read asks
 // after; past them a name taken just now is a refusal, not a guess.
@@ -140,14 +118,14 @@ type around struct {
 func planAround(ctx context.Context, who *userModels.UserInfo, teamUUID, name string) (*around, error) {
 	teamID, err := uuid.Parse(strings.TrimSpace(teamUUID))
 	if err != nil {
-		return nil, &Refusal{http.StatusBadRequest, "Choose a team for the project."}
+		return nil, &helpers.Refusal{Status: http.StatusBadRequest, Msg: "Choose a team for the project."}
 	}
 	team, may, err := mayMakeProjectIn(ctx, teamID.String(), who)
 	if err != nil {
 		return nil, fmt.Errorf("couldn't read the team: %w", err)
 	}
 	if !may || team == nil {
-		return nil, &Refusal{http.StatusForbidden, "Only a team's admins can make projects in it. Use the template without a project, or ask one of them."}
+		return nil, &helpers.Refusal{Status: http.StatusForbidden, Msg: "Only a team's admins can make projects in it. Use the template without a project, or ask one of them."}
 	}
 	name = strings.TrimSpace(name)
 	names := make([]string, 0, numberedNamesTried+1)
@@ -166,7 +144,7 @@ func planAround(ctx context.Context, who *userModels.UserInfo, teamUUID, name st
 	a := &around{who: who, team: team, teamID: teamID,
 		project: helpers.UniqueName(name, lower(projects)), channel: helpers.UniqueName(name, lower(channels))}
 	if !helpers.IsValidName(a.channel) {
-		return nil, &Refusal{http.StatusBadRequest, "A channel can't be named “" + a.channel + "”. Use the template without a project and a channel."}
+		return nil, &helpers.Refusal{Status: http.StatusBadRequest, Msg: "A channel can't be named “" + a.channel + "”. Use the template without a project and a channel."}
 	}
 	return a, nil
 }
@@ -243,7 +221,7 @@ func (a *around) make(ctx context.Context, tables []madeTable, res *InstallResul
 // one the installer can act on.
 func named(err error, kind, name string) error {
 	if helpers.IsUniqueViolation(err) {
-		return &Refusal{http.StatusConflict, "A " + kind + " named “" + name + "” was made just now. Try again."}
+		return &helpers.Refusal{Status: http.StatusConflict, Msg: "A " + kind + " named “" + name + "” was made just now. Try again."}
 	}
 	return fmt.Errorf("couldn't make the %s: %w", kind, err)
 }
@@ -288,4 +266,4 @@ func withAround(ctx context.Context, who *userModels.UserInfo, opts InstallOptio
 
 // errAroundNotTable is a project and channel asked of a template that isn't
 // a table's.
-var errAroundNotTable = &Refusal{http.StatusBadRequest, "Only a table template makes a project and a channel."}
+var errAroundNotTable = &helpers.Refusal{Status: http.StatusBadRequest, Msg: "Only a table template makes a project and a channel."}

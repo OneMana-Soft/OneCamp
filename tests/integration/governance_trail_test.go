@@ -145,6 +145,7 @@ func TestEveryBoardShareAndExportIsInTheAuditLog(t *testing.T) {
 			{"GenerateBoardDiagramStream", boardController.GenerateBoardDiagramStream, inBody, nil, ""},
 			{"RefineBoardDiagram", boardController.RefineBoardDiagram, inBody, nil, ""},
 			{"ClusterBoard", boardController.ClusterBoard, inBody, nil, ""},
+			{"AskBoard", boardController.AskBoard, inBody, nil, ""},
 			{"GenerateBoardUI", boardController.GenerateBoardUI, inBody, nil, ""},
 			{"RefineBoardUI", boardController.RefineBoardUI, inBody, nil, ""},
 		}
@@ -156,6 +157,7 @@ func TestEveryBoardShareAndExportIsInTheAuditLog(t *testing.T) {
 			"PlanBoardDiagram":           "/board/aiPlan",
 			"RefineBoardDiagram":         "/board/aiRefineDiagram",
 			"ClusterBoard":               "/board/aiCluster",
+			"AskBoard":                   "/board/aiAsk",
 			"GenerateBoardUI":            "/board/aiGenerateUI",
 			"RefineBoardUI":              "/board/aiRefineUI",
 		}

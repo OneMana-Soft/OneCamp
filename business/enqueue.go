@@ -34,7 +34,13 @@ var SyncSignal = make(chan struct{}, 1)
 // GitHub renaming an issue made OneCamp PATCH the same title back. See
 // helpers.GitHubOriginContextKey.
 //
-// GUARD 3: NOT A CHANGE THAT STAYS IN THE WORKSPACE. An upgrade's repair takes
+// GUARD 3: NOT AN AGENT'S COMMENT. A linked task's comment thread is copied
+// onto the issue, which is often public, and an agent's reply there is written
+// for the people in the workspace from what they can see. It stays in the
+// workspace. The agent's other changes to the task, its status say, still sync.
+// See helpers.WithAgentWrite.
+//
+// GUARD 4: NOT A CHANGE THAT STAYS IN THE WORKSPACE. An upgrade's repair takes
 // someone off tasks they can't read in OneCamp. The issue's own assignees are
 // shared with everyone who sees the issue, and the repair leaves them as they
 // are. See helpers.WithWorkspaceOnly.
@@ -54,6 +60,9 @@ func EnqueueGitHubSync(ctx context.Context, taskID uuid.UUID, syncType string, p
 	}()
 
 	if helpers.IsGitHubOrigin(ctx) || helpers.IsWorkspaceOnly(ctx) {
+		return
+	}
+	if helpers.IsAgentWrite(ctx) && commentSyncs[syncType] {
 		return
 	}
 
@@ -84,6 +93,9 @@ func EnqueueGitHubSync(ctx context.Context, taskID uuid.UUID, syncType string, p
 	default:
 	}
 }
+
+// commentSyncs are the sync types that carry a comment to GitHub.
+var commentSyncs = map[string]bool{"comment": true, "comment_edit": true, "comment_delete": true}
 
 // TaskHasGitHubLink reports whether a task points at a GitHub issue or PR.
 //

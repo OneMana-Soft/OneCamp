@@ -12,3 +12,11 @@ package domain
 func Scheduled(project string) string {
 	return `EXISTS (SELECT 1 FROM cycle_schedules WHERE project_uuid = ` + project + `)`
 }
+
+// CurrentAmong is which of the tasks $1 (uuids) are in a current cycle at
+// $2: a live cycle that has started, not ended and not been completed
+// (business/Cycle State "current"). task_cycles' key (task_uuid) serves it:
+// one read for a whole list (My work's focus order).
+const CurrentAmong = `SELECT tc.task_uuid FROM task_cycles tc
+	  JOIN project_cycles c ON c.id = tc.cycle_id AND c.deleted_at IS NULL
+	 WHERE tc.task_uuid = ANY($1::uuid[]) AND c.completed_at IS NULL AND c.starts_at <= $2 AND c.ends_at > $2`

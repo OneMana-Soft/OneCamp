@@ -39,6 +39,11 @@ const DemoDeviceTestMsg = "The demo is shared by everyone who opens it, so a tes
 const DemoSeededMsg = "Everyone who opens the demo shares this, so it can't be archived or deleted here. " +
 	"Anything you make yourself, you can archive or delete."
 
+// DemoSharingMsg is why the demo keeps who can open its own docs and boards,
+// and their owners and locks, from its shared visitor (controllers/httpx).
+const DemoSharingMsg = "Everyone who opens the demo shares this, so who can open it can't be changed here. " +
+	"Anything you make yourself, you can share."
+
 // DemoOutsideMsg is why the demo connects to nothing outside itself: no MCP
 // server, no remote agent. Their tools act with whoever set them up's
 // credentials, and everyone who opens the demo shares it.

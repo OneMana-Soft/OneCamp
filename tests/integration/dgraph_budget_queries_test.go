@@ -126,7 +126,7 @@ var budgetRunners = map[string]budgetRunner{
 	// §1.5 4: the sidebar's first page of the viewer's channels, each with its
 	// newest post (#general's among them).
 	"sidebar.channels": func(ctx context.Context, f *dgfixture.Fixture) (int, error) {
-		chs, _, err := channelDomain.GetUserActiveChannelListWithLatestPost(ctx, f.ViewerUID(), nil, 0, 50)
+		chs, _, err := channelDomain.ChannelList(ctx, f.ViewerUID(), channelDomain.ListOptions{Scope: channelDomain.ListMine, State: channelDomain.ListActive, Size: 50})
 		return nonEmpty("the list", len(chs), err)
 	},
 	// §1.5 5: every DM and group of the viewer's, each with its newest message.

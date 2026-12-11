@@ -15,6 +15,7 @@ import (
 	auditBusiness "github.com/akashc777/OneCamp/business/AdminAudit"
 	appBusiness "github.com/akashc777/OneCamp/business/App"
 	dataTableBusiness "github.com/akashc777/OneCamp/business/DataTable"
+	v1api "github.com/akashc777/OneCamp/business/PublicAPI"
 	rowLedger "github.com/akashc777/OneCamp/business/RowLedger"
 	"github.com/akashc777/OneCamp/helpers"
 	dataTableModel "github.com/akashc777/OneCamp/models/postgres/DataTable"
@@ -36,17 +37,16 @@ func actor(r *http.Request) dataTableBusiness.Actor {
 	}
 }
 
-func tableErr(w http.ResponseWriter, err error) {
-	switch {
-	case dataTableBusiness.IsReadOnly(err):
-		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": dataTableBusiness.ReadOnlyWords, "read_only": true})
-	case dataTableBusiness.IsForbidden(err):
-		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": "no access to this table"})
-	case dataTableBusiness.IsNotFound(err):
-		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "table not found"})
-	default:
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": err.Error()})
+// tableErr answers a table route's error: a refusal as the API's one refusal
+// (dataTableBusiness.APIRefusal, with the keys this answer always carried:
+// "locked" for an edit rule's refusal, "read_only" for a viewer's write),
+// anything else in the business's words (400).
+func tableErr(w http.ResponseWriter, r *http.Request, table uuid.UUID, err error) {
+	if e, legacy := dataTableBusiness.APIRefusal(r.Context(), table, actor(r), err); e != nil {
+		v1api.WriteRefusal(w, e, legacy)
+		return
 	}
+	helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": err.Error()})
 }
 
 // Me GET /v1/me — the authenticated identity behind the token.
@@ -82,7 +82,7 @@ func GetTable(w http.ResponseWriter, r *http.Request) {
 	}
 	bundle, berr := dataTableBusiness.GetBundle(r.Context(), id, actor(r))
 	if berr != nil {
-		tableErr(w, berr)
+		tableErr(w, r, id, berr)
 		return
 	}
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": bundle})
@@ -105,7 +105,7 @@ func AggregateTable(w http.ResponseWriter, r *http.Request) {
 	}
 	res, _, aerr := dataTableBusiness.AggregateTable(r.Context(), id, actor(r), spec)
 	if aerr != nil {
-		tableErr(w, aerr)
+		tableErr(w, r, id, aerr)
 		return
 	}
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": res})
@@ -125,7 +125,7 @@ func CreateRow(w http.ResponseWriter, r *http.Request) {
 	}
 	row, rerr := dataTableBusiness.CreateRow(r.Context(), id, body, actor(r))
 	if rerr != nil {
-		tableErr(w, rerr)
+		tableErr(w, r, id, rerr)
 		return
 	}
 	auditBusiness.Record(r, "api.create_table_row", auditBusiness.CategoryIntegration,

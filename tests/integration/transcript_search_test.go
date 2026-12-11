@@ -47,6 +47,7 @@ import (
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	openSearchStruct "github.com/akashc777/OneCamp/models/openSearch"
 	callStateModel "github.com/akashc777/OneCamp/models/postgres/CallState"
+	userModel "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/akashc777/OneCamp/tests/integration"
 )
 
@@ -281,7 +282,12 @@ func TestTranscriptSearch(t *testing.T) {
 			return recordingDomain.BulkArchiveRecordings(ctx, []string{"EG_budgetcall01"})
 		},
 			func() error {
-				_, err := archiveBusiness.RestoreItems(ctx, "recordings", []string{"EG_budgetcall01"})
+				// As a workspace admin in #launch: the archive restores a
+				// recording only for an admin in its place (CODE-REVIEWER-888 N1).
+				var admin userModel.UserInfo
+				admin.UserPostgresInfo.IsAdmin = true
+				admin.UserDgraphInfo = dgraphStruct.DgraphUser{Uid: sam.uid, Uuid: sam.id}
+				_, err := archiveBusiness.RestoreItems(context.WithValue(ctx, helpers.UserInfoContextKey, admin), "recordings", []string{"EG_budgetcall01"})
 				return err
 			}},
 	} {

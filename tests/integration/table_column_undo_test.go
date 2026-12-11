@@ -8,13 +8,12 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 
 	dataTableBusiness "github.com/akashc777/OneCamp/business/DataTable"
-	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	dataTableModel "github.com/akashc777/OneCamp/models/postgres/DataTable"
+	"github.com/akashc777/OneCamp/tests/integration"
 )
 
 // V-455: a column's change (made, renamed, deleted) is a change set of the
@@ -262,32 +261,14 @@ func TestAColumnsChangeIsWhatUndoTakesBack(t *testing.T) {
 }
 
 // rowsRead is how many of the rows Postgres has read, through or by index,
-// once its counts have held still for a second (a backend reports a
-// transaction's counts up to half a second after it ends, later when loaded).
+// once the work handed off so far has run (Settle: a connection it holds when
+// SettledTableStats ends the idle ones keeps counts Postgres 12 hasn't sent)
+// and every transaction so far is in its counts (SettledTableStats).
 func rowsRead(ctx context.Context, t *testing.T) int64 {
 	t.Helper()
-	once := func() int64 {
-		if _, err := postgresInit.DBConn.SqlDB.ExecContext(ctx, `SELECT pg_stat_clear_snapshot()`); err != nil {
-			t.Fatal(err)
-		}
-		var n int64
-		if err := postgresInit.DBConn.SqlDB.QueryRowContext(ctx, `SELECT COALESCE(SUM(seq_tup_read + COALESCE(idx_tup_fetch, 0)), 0)
-			FROM pg_stat_user_tables WHERE relname = 'data_table_rows'`).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-	last, since, start := once(), time.Now(), time.Now()
-	for time.Since(since) < time.Second {
-		if time.Since(start) > 20*time.Second {
-			t.Fatal("the counts never held still")
-		}
-		time.Sleep(100 * time.Millisecond)
-		if n := once(); n != last {
-			last, since = n, time.Now()
-		}
-	}
-	return last
+	integration.Settle(t)
+	s := integration.SettledTableStats(ctx, t, "data_table_rows")
+	return s.SeqTuples + s.IndexFetches
 }
 
 // A column retyped so that every cell is kept as it was (text of ISO days to

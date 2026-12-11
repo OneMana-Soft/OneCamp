@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	LiveKitBusiness "github.com/akashc777/OneCamp/business/LiveKit"
 	mqttBusiness "github.com/akashc777/OneCamp/business/Mqtt"
 	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
+	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	userBusiness "github.com/akashc777/OneCamp/business/User"
 	userChannelNotificationBusiness "github.com/akashc777/OneCamp/business/UserChannelNotification"
 	webhookBusiness "github.com/akashc777/OneCamp/business/Webhook"
@@ -26,7 +28,6 @@ import (
 	dgraphChannelModels "github.com/akashc777/OneCamp/models/dgraph/Channel"
 	mqttStruct "github.com/akashc777/OneCamp/models/mqtt"
 	openSearchStruct "github.com/akashc777/OneCamp/models/openSearch"
-	postgressStruct "github.com/akashc777/OneCamp/models/postgres"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/google/uuid"
 )
@@ -37,7 +38,7 @@ func CreateChannel(ctx context.Context, channelInfo *adapter.InputCreateChannel,
 	channelUUID = uuid.New()
 
 	// create channel in postgres
-	err = domain.CreateChannel(ctx, channelInfo.ChannelName, userInfo.UserPostgresInfo.Id, channelInfo.ChannelPrivate, channelUUID)
+	err = nameTakenOn(ctx, domain.CreateChannel(ctx, channelInfo.ChannelName, userInfo.UserPostgresInfo.Id, channelInfo.ChannelPrivate, channelUUID), channelInfo.ChannelName)
 
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
@@ -116,7 +117,7 @@ func CreateChannel(ctx context.Context, channelInfo *adapter.InputCreateChannel,
 		return
 	}
 
-	go userChannelNotificationBusiness.CreateChannelNotificationType(userInfo.UserDgraphInfo.Uuid, channelUUID.String(), postgressStruct.NOTIFICATION_TYPE_ALL)
+	go userChannelNotificationBusiness.CreateChannelNotificationType(userInfo.UserDgraphInfo.Uuid, channelUUID.String(), userChannelNotificationBusiness.DefaultLevel)
 
 	go domain.CreateChannelInOpenSearch(&openSearchStruct.OpenSearchChannel{
 		Uuid:             channelUUID.String(),
@@ -207,6 +208,7 @@ func UpdateChannelInfo(ctx context.Context, channelUpdateInfo *adapter.UpdateCha
 	} else {
 		err = domain.SoftDeleteChannelInfo(ctx, channelUpdateInfo.ChannelName, channelUpdateInfo.ChannelPrivate, currentTime, channelUUID)
 	}
+	err = nameTakenOn(ctx, err, channelUpdateInfo.ChannelName)
 
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
@@ -223,16 +225,26 @@ func UpdateChannelInfo(ctx context.Context, channelUpdateInfo *adapter.UpdateCha
 		IsPrivate: &channelUpdateInfo.ChannelPrivate,
 		IconObj:   channelUpdateInfo.ChannelProfileKey,
 		Uuid:      channelUpdateInfo.ChannelUuid,
-		About:     channelUpdateInfo.ChannelAbout,
 		UpdatedAt: &currentTime,
 		DeletedAt: &zeroUnixTime,
+	}
+	// The topic: not sent (nil) is left as it is, sent empty is taken away
+	// in the same write (an empty About alone is left out of it).
+	topicGone := false
+	if about := channelUpdateInfo.ChannelAbout; about != nil {
+		dgraphChannel.About = *about
+		topicGone = *about == ""
 	}
 
 	if channelUpdateInfo.ChannelArchived {
 		dgraphChannel.DeletedAt = &currentTime
 	}
 
-	_, err = CreateOrUpdateDgraphChannel(ctx, &dgraphChannel)
+	if topicGone {
+		_, err = domain.UpdateDgraphChannelTopicGone(ctx, &dgraphChannel)
+	} else {
+		_, err = CreateOrUpdateDgraphChannel(ctx, &dgraphChannel)
+	}
 
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
@@ -391,22 +403,6 @@ func GetDgraphChannelInfoByUUIDAndMemberInfo(ctx context.Context, channelUUID uu
 		return
 	}
 
-	return
-}
-
-func GetChannelCallActiveStatus(ctx context.Context, channelId string) (exists bool, err error) {
-	// Use human-participant detection, not room existence: the transcriber
-	// agent and LiveKit's EmptyTimeout both keep the room object alive after
-	// the last human leaves, which would otherwise keep the call dot lit.
-	exists, err = LiveKitBusiness.IsCallActive(ctx, channelId)
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/GetChannelCallActiveStatus Failed ro check channel call room err: %+v",
-			err,
-		)
-		return
-	}
 	return
 }
 
@@ -619,84 +615,55 @@ func GetChannelListWithMemberFlag(ctx context.Context, userDgraphID string, chan
 	return
 }
 
+// The channel lists below are each one ChannelList query
+// (domain/Channel/channelList.go); searchText comes sanitised and
+// regex-escaped from the controller, and "" filters nothing.
+
+// GetChannelListWithLatestPostWithUserIdAndSearchText: every channel the
+// reader may see, live or archived, whose name holds searchText.
 func GetChannelListWithLatestPostWithUserIdAndSearchText(ctx context.Context, userDgraphId string, searchText string, pageIndex int, pageSize int) (channelsInfo []*dgraphStruct.DgraphChannel, totalCount int64, err error) {
-	channelsInfo, totalCount, err = domain.GetChannelListWithLatestPostWithUserIdAndSearchText(ctx, userDgraphId, searchText, pageIndex, pageSize)
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/GetChannelListWithLatestPostWithUserIdAndSearchText Failed to get users channels list err: %+v",
-			err)
-		return
-	}
-
-	return
+	return domain.ChannelList(ctx, userDgraphId, domain.ListOptions{Scope: domain.ListVisible, State: domain.ListAny, Search: searchText, Page: pageIndex, Size: pageSize})
 }
 
+// GetAllActiveChannelListWithLatestPost: every live channel the reader may see.
 func GetAllActiveChannelListWithLatestPost(ctx context.Context, userDgraphId string, pageIndex int, pageSize int) (channelsInfo []*dgraphStruct.DgraphChannel, totalCount int64, err error) {
-	channelsInfo, totalCount, err = domain.GetAllActiveChannelListWithLatestPost(ctx, userDgraphId, pageIndex, pageSize)
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/GetAllActiveChannelListWithLatestPost Failed to get channels list err: %+v",
-			err)
-		return
-	}
-
-	return
+	return domain.ChannelList(ctx, userDgraphId, domain.ListOptions{Scope: domain.ListVisible, State: domain.ListActive, Page: pageIndex, Size: pageSize})
 }
 
+// GetActiveChannelListWithLatestPostWithUserIdAndSearchText: every live
+// channel the reader may see whose name holds searchText.
 func GetActiveChannelListWithLatestPostWithUserIdAndSearchText(ctx context.Context, userDgraphId string, searchText string, pageIndex int, pageSize int) (channelsInfo []*dgraphStruct.DgraphChannel, totalCount int64, err error) {
-	channelsInfo, totalCount, err = domain.GetActiveChannelListWithLatestPostWithUserIdAndSearchText(ctx, userDgraphId, searchText, pageIndex, pageSize)
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/GetActiveChannelListWithLatestPostWithUserIdAndSearchText Failed to get users channels list err: %+v",
-			err)
-		return
-	}
-
-	return
+	return domain.ChannelList(ctx, userDgraphId, domain.ListOptions{Scope: domain.ListVisible, State: domain.ListActive, Search: searchText, Page: pageIndex, Size: pageSize})
 }
 
+// GetArchivedChannelListWithLatestPostWithUserIdAndSearchText: every archived
+// channel the reader may see whose name holds searchText, each saying
+// whether the reader may restore it.
 func GetArchivedChannelListWithLatestPostWithUserIdAndSearchText(ctx context.Context, userDgraphId string, searchText string, pageIndex int, pageSize int) (channelsInfo []*dgraphStruct.DgraphChannel, totalCount int64, err error) {
-	channelsInfo, totalCount, err = domain.GetArchivedChannelListWithLatestPostWithUserIdAndSearchText(ctx, userDgraphId, searchText, pageIndex, pageSize)
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/GetArchivedChannelListWithLatestPostWithUserIdAndSearchText Failed to get users channels list err: %+v",
-			err)
-		return
-	}
-
-	return
+	return domain.ChannelList(ctx, userDgraphId, domain.ListOptions{Scope: domain.ListVisible, State: domain.ListArchived, Search: searchText, Page: pageIndex, Size: pageSize})
 }
 
+// GetUserArchivedChannelListWithLatestPost: the reader's own archived
+// channels, each saying whether the reader may restore it.
 func GetUserArchivedChannelListWithLatestPost(ctx context.Context, userDgraphId string, userID uuid.UUID, pageIndex int, pageSize int) (channelsInfo []*dgraphStruct.DgraphChannel, totalCount int64, err error) {
-	lastSeenTimestamps := make(map[string]int)
-	channelsInfo, totalCount, err = domain.GetUserArchivedChannelListWithLatestPost(ctx, userDgraphId, lastSeenTimestamps, pageIndex, pageSize)
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/GetUserArchivedChannelListWithLatestPost Failed to get users channels list err: %+v",
-			err)
-		return
-	}
-
-	return
+	return domain.ChannelList(ctx, userDgraphId, domain.ListOptions{Scope: domain.ListMine, State: domain.ListArchived, Page: pageIndex, Size: pageSize})
 }
 
+// GetUserActiveChannelListWithLatestPost: the reader's own live channels
+// (the sidebar's), each with its unread post count.
 func GetUserActiveChannelListWithLatestPost(ctx context.Context, userDgraphId string, userID uuid.UUID, pageIndex int, pageSize int) (channelsInfo []*dgraphStruct.DgraphChannel, totalCount int64, err error) {
-	lastSeenTimestamps := make(map[string]int)
-	channelsInfo, totalCount, err = domain.GetUserActiveChannelListWithLatestPost(ctx, userDgraphId, lastSeenTimestamps, pageIndex, pageSize)
-
+	channelsInfo, totalCount, err = domain.ChannelList(ctx, userDgraphId, domain.ListOptions{Scope: domain.ListMine, State: domain.ListActive, Page: pageIndex, Size: pageSize})
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/GetUserActiveChannelListWithLatestPost Failed to get users channels list err: %+v",
-			err)
 		return
 	}
 
-	err, channelPostCount := postDomain.GetLatestPostInChannelCountByUserID(ctx, userID)
+	pageChannels := make([]string, 0, len(channelsInfo))
+	for _, ch := range channelsInfo {
+		if ch != nil {
+			pageChannels = append(pageChannels, ch.Uuid)
+		}
+	}
+	err, channelPostCount := postDomain.GetLatestPostInChannelCountByUserID(ctx, userID, pageChannels)
 
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
@@ -777,7 +744,17 @@ func DeleteChannelModeratorEdge(ctx context.Context, channelDgraphUID string, us
 	return
 }
 
-func AddChannelModeratorEdge(ctx context.Context, channelUUID string, userUUID string) (err error) {
+// AddChannelModeratorEdge makes u (their graph node, as read with the
+// channel: uid, uuid, name and whether they are a bot, from outside or
+// deactivated) one of the channel's managers. A manager is a live member of
+// the workspace (principalBusiness.MayBeGiven, asked before the edge is
+// written): someone deactivated is refused with a 409 in words that say so,
+// and someone from outside or a bot with principalBusiness.ErrNotAMember.
+func AddChannelModeratorEdge(ctx context.Context, channelUUID string, u *dgraphStruct.DgraphUser) (err error) {
+	if err = principalBusiness.MayBeGiven(ctx, u, principalBusiness.Promoted); err != nil {
+		return err
+	}
+	userUUID := u.Uid
 	dgraphChannel := dgraphStruct.DgraphChannel{
 		Uid:   "uid(ch)",
 		DType: []string{"Channel"},
@@ -845,7 +822,7 @@ func AddChannelMemberEdge(ctx context.Context, channelUUID uuid.UUID, userDgraph
 		return
 	}
 
-	go userChannelNotificationBusiness.CreateChannelNotificationType(userDgraphInfo.Uuid, channelUUID.String(), postgressStruct.NOTIFICATION_TYPE_ALL)
+	go userChannelNotificationBusiness.CreateChannelNotificationType(userDgraphInfo.Uuid, channelUUID.String(), userChannelNotificationBusiness.DefaultLevel)
 
 	if helpers.IsBulkImport(ctx) {
 		// Skip the user.joined webhook fan-out during a bulk Slack
@@ -869,9 +846,37 @@ func AddChannelMemberEdge(ctx context.Context, channelUUID uuid.UUID, userDgraph
 	return
 }
 
+// The steps of taking someone out of a channel, as seams for the unit tests.
+var (
+	removeFromConversation = conversationDomain.Remove
+	retireLevel            = userChannelNotificationBusiness.RetireLevel
+	putBackLevel           = userChannelNotificationBusiness.PutBackLevel
+	dropMemberEdge         = domain.DeleteChannelMemberEdge
+	tellRemoved            = memberRemoved
+)
+
+// DeleteChannelMemberEdge takes a person out of a channel. Their level row
+// goes in the same write step as the graph edge, so once this answers
+// Members() no longer counts them and nothing about the channel is sent to
+// them. The row goes first: when it can't, the graph is never touched and
+// they stay a member, row and all; when the graph then refuses, the row is
+// put back as it was.
 func DeleteChannelMemberEdge(ctx context.Context, channelDgraphUID string, userDgraphUID string, memberUUID string, channelUUID string) (err error) {
 
-	err = conversationDomain.Remove(ctx, conversationDomain.KindChannel, channelUUID, []string{memberUUID}, func() error { return domain.DeleteChannelMemberEdge(ctx, channelDgraphUID, userDgraphUID) })
+	err = removeFromConversation(ctx, conversationDomain.KindChannel, channelUUID, []string{memberUUID}, func() error {
+		was, err := retireLevel(ctx, memberUUID, channelUUID)
+		if err != nil {
+			return err
+		}
+		if err := dropMemberEdge(ctx, channelDgraphUID, userDgraphUID); err != nil {
+			// Even when the graph failed because the call's ctx is gone.
+			if perr := putBackLevel(context.WithoutCancel(ctx), was); perr != nil {
+				helpers.LogErrorWithContext(ctx, "business/DeleteChannelMemberEdge could not put their level row back: %+v", perr)
+			}
+			return err
+		}
+		return nil
+	})
 
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
@@ -880,6 +885,13 @@ func DeleteChannelMemberEdge(ctx context.Context, channelDgraphUID string, userD
 		return
 	}
 
+	tellRemoved(ctx, channelUUID, memberUUID, userDgraphUID)
+	return
+}
+
+// memberRemoved is what follows a removal the graph took: caches, the broker,
+// webhooks, open apps and the channel's call.
+func memberRemoved(ctx context.Context, channelUUID, memberUUID, userDgraphUID string) {
 	// Before any of the best-effort fan-out below, and synchronously: until this
 	// runs, every permission gate still reads a cached "yes", and search still
 	// covers the channel for them.
@@ -889,9 +901,6 @@ func DeleteChannelMemberEdge(ctx context.Context, channelDgraphUID string, userD
 	// broker never asks again about a topic a client holds.
 	mqttBusiness.DropConversation(mqttStruct.CONVERSATION_KIND_CHANNEL, channelUUID, memberUUID)
 
-	helpers.GoSafeNamed("userChannelNotificationBusiness.DeleteNotificationTypeWhenUserIsRemovedFormChannel", func() {
-		userChannelNotificationBusiness.DeleteNotificationTypeWhenUserIsRemovedFormChannel(memberUUID, channelUUID)
-	})
 	go webhookBusiness.DispatchEvent(context.WithoutCancel(ctx), "user.left", map[string]interface{}{
 		"user_id":    memberUUID,
 		"channel_id": channelUUID,
@@ -907,8 +916,6 @@ func DeleteChannelMemberEdge(ctx context.Context, channelDgraphUID string, userD
 			helpers.LogErrorWithContext(ctx, "business/DeleteChannelMemberEdge could not put them out of the channel's call: %+v", err)
 		}
 	})
-
-	return
 }
 
 // AddChannelBotMemberEdge makes a bot principal (an AI agent's bot user) a real
@@ -1025,42 +1032,87 @@ func PublishChannelCallStop(channelId string) {
 	helpers.GoSafeNamed("mqttBusiness.PublishChannelCall", func() { mqttBusiness.PublishChannelCall(&mqttChannelCall, channelId) })
 }
 
-// tellCall is the router's notice of a call started in a channel (business/
-// Notify Tell, with cause chat.call: those who hear everything in it, by push
-// and desktop notice, each recorded once), answering whom it told. The router
-// can't be imported here (it reads business/Reach, which reads this package),
-// so business/Post gives it at init (TellCallsWith); until then nobody is
-// told.
-var tellCall = func(context.Context, string, string, string, map[string]string) []string { return nil }
+// tellCall is the router's notice of a call in a channel (business/Notify
+// Tell, with cause chat.call: of those its invite names (mentions), whoever
+// is in it, at all or mention (V-1419), by push and desktop notice, each
+// recorded once), answering whom it told and whom its push reaches now. The
+// router can't be imported here (it reads business/Reach, which reads this
+// package), so business/Post gives it at init (TellCallsWith); until then
+// nobody is told.
+var tellCall = func(context.Context, string, string, string, []string, map[string]string) (told, pushed []string) {
+	return nil, nil
+}
 
 // TellCallsWith gives this package the router's call notice.
-func TellCallsWith(tell func(ctx context.Context, eventID, channelID, actor string, push map[string]string) []string) {
+func TellCallsWith(tell func(ctx context.Context, eventID, channelID, actor string, mentions []string, push map[string]string) (told, pushed []string)) {
 	tellCall = tell
 }
 
-// sendChannelCallNotification tells a channel's people a call started,
-// through the one door (tellCall; each call rings anew, so its notice is
-// named by when it started), and emails those it told.
-func sendChannelCallNotification(title string, body string, channelId string, channelName string, userDgraph *dgraphStruct.DgraphUser) {
-	ctx := context.Background()
-	icon := userBusiness.GetSignedProfileURL(ctx, userDgraph.ProfileKey)
-	told := tellCall(ctx, fmt.Sprintf("channel_call:%s:%d", channelId, time.Now().UnixMilli()), channelId, userDgraph.Uuid, map[string]string{
+// TellCallInvite tells those a channel call's invite names (V-1436, from
+// business/Chat's ring) that caller rings them, through the one door
+// (tellCall, under the call's ring id, so an invite after the first tells
+// nobody twice), and emails, of those it told, the ones first rung now. Its
+// push says caller started the call when they did (started), else that they
+// invite. It answers who of named its push reaches now by the router's plan,
+// whom the ring is loud for.
+func TellCallInvite(ctx context.Context, ring, channelID string, caller *dgraphStruct.DgraphUser, named, first []string, started bool) []string {
+	id, err := uuid.Parse(channelID)
+	if err != nil || caller == nil || len(named) == 0 {
+		return nil
+	}
+	ch, err := domain.GetChannelInfoByUUID(ctx, id)
+	if err != nil || ch == nil {
+		helpers.LogErrorWithContext(ctx, "business/Channel could not read the channel whose call rings (%s): %+v", channelID, err)
+		return nil
+	}
+	icon := userBusiness.GetSignedProfileURL(ctx, caller.ProfileKey)
+	told, pushed := tellCall(ctx, ring, channelID, caller.Uuid, named, map[string]string{
 		firebaseInit.FIREBASE_PUSH_DATA_TYPE:     firebaseInit.FIREBASE_PUSH_DATA_TYPE_CHANNEL_CALL,
-		firebaseInit.FIREBASE_PUSH_DATA_TYPE_ID:  channelId,
-		firebaseInit.FIREBASE_PUSH_DATA_TITLE:    title,
-		firebaseInit.FIREBASE_PUSH_DATA_BODY:     body,
-		firebaseInit.FIREBASE_PUSH_DATA_USERNAME: userDgraph.DisplayName(),
+		firebaseInit.FIREBASE_PUSH_DATA_TYPE_ID:  channelID,
+		firebaseInit.FIREBASE_PUSH_DATA_TITLE:    fmt.Sprintf("#%s - %s", ch.Name, caller.DisplayName()),
+		firebaseInit.FIREBASE_PUSH_DATA_BODY:     callInviteBody(started),
+		firebaseInit.FIREBASE_PUSH_DATA_USERNAME: caller.DisplayName(),
 		firebaseInit.FIREBASE_PUSH_DATA_ICON:     icon,
 	})
-	if len(told) == 0 {
-		return
+	var mail []string // of those told, the ones rung for the first time
+	for _, who := range told {
+		if slices.ContainsFunc(first, func(f string) bool { return strings.EqualFold(f, who) }) {
+			mail = append(mail, who)
+		}
 	}
-	// Email stays the site's.
-	notificationBusiness.DispatchChannelCall(userDgraph.Uuid, userDgraph.DisplayName(), icon, channelId, channelName, told)
+	if len(mail) > 0 {
+		// Email stays the site's.
+		notificationBusiness.DispatchChannelCall(caller.Uuid, caller.DisplayName(), icon, channelID, ch.Name, mail)
+	}
+	return pushed
+}
+
+// callInviteBody is a channel call invite's push text (mobile and desktop
+// show it): its starter's "started call", anyone else's invite. Pure.
+func callInviteBody(started bool) string {
+	if started {
+		return "started call"
+	}
+	return "invites you to a huddle"
 }
 
 // GetDiscoverableChannels is a page of the public channels the person could
 // join and isn't in, by name, searched on the server (domain).
 func GetDiscoverableChannels(ctx context.Context, userDgraphId string, searchText string, pageIndex int, pageSize int) ([]*dgraphStruct.DgraphChannel, int64, error) {
 	return domain.GetDiscoverableChannels(ctx, userDgraphId, searchText, pageIndex, pageSize)
+}
+
+// ErrExternalMember is a channel's refusal of anyone from outside the
+// workspace, a bot included (an app's bot never holds a person's place),
+// answered 400 "Cannot add external users to channels". It is
+// principalBusiness.ErrNotAMember, so errors.Is holds for either.
+var ErrExternalMember = principalBusiness.ErrNotAMember
+
+// MayAdd is whether u may be added to a channel: the one check,
+// principalBusiness.MayBeGiven, as a place (principalBusiness.Added): nil for
+// a live member, ErrExternalMember for someone from outside or a bot, and for
+// someone deactivated a 409 ("Sam Rivera can't be added: their account is
+// deactivated.").
+func MayAdd(ctx context.Context, u *dgraphStruct.DgraphUser) error {
+	return principalBusiness.MayBeGiven(ctx, u, principalBusiness.Added)
 }

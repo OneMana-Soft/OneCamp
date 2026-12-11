@@ -42,7 +42,7 @@ func TestAFormulaItsReaderWaitsOnIsFilledAtOnce(t *testing.T) {
 	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	statementsGetAMinute(t)
+	integration.StatementsGetAMinute(t)
 	integration.SetupDgraph(t)
 	me := uuid.New()
 	if _, err := postgresInit.DBConn.SqlDB.ExecContext(ctx, `INSERT INTO users (id, email_id, username, display_name, created_at, updated_at)

@@ -67,9 +67,10 @@ type ImportPeople struct {
 	Email          EmailRoom         `json:"email"`
 }
 
-// emailRoom is today's room for invitation emails.
+// emailRoom is today's room for invitation emails: on by the one send rule
+// (EssentialEmailEnabled, so never on the public demo).
 func emailRoom() EmailRoom {
-	room := EmailRoom{On: emailService.IsEmailEnabled()}
+	room := EmailRoom{On: emailService.EssentialEmailEnabled()}
 	if left, capped := emailService.InvitationsLeftToday(); capped {
 		room.Left = &left
 	}

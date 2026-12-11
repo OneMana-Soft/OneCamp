@@ -320,6 +320,45 @@ func ConnectOpenSearch(config *OpenSearchConfig) (err error) {
 				}
 			}
 		}`,
+		// A table and each of its rows (business/DataTable searchEntries.go):
+		// who finds them is the table's (its creator, or everyone while it is
+		// shown to the workspace), written on each entry and kept in step
+		// with the table by update-by-query; its trash marks them deleted.
+		"tables": `{
+			"settings": { "index": { "number_of_shards": 1, "number_of_replicas": 0 } },
+			"mappings": {
+				"properties": {
+					"table_uuid": { "type": "keyword", "index": true },
+					"table_name": { "type": "text", "index": true },
+					"table_description": { "type": "text", "index": true },
+					"table_icon": { "type": "keyword", "index": false },
+					"table_public": { "type": "boolean", "index": true },
+					"table_created_by": { "type": "keyword", "index": true },
+					"created_date": { "type": "date", "format": "epoch_second", "index": true },
+					"updated_date": ` + dateCopy + `,
+					"deleted_date": { "type": "date", "format": "epoch_second", "index": true },
+					"deleted_by": { "type": "keyword", "index": true }
+				}
+			}
+		}`,
+		"table_rows": `{
+			"settings": { "index": { "number_of_shards": 1, "number_of_replicas": 0 } },
+			"mappings": {
+				"properties": {
+					"row_uuid": { "type": "keyword", "index": true },
+					"row_table_id": { "type": "keyword", "index": true },
+					"row_title": { "type": "text", "index": true },
+					"row_text": { "type": "text", "index": true },
+					"row_table_public": { "type": "boolean", "index": true },
+					"row_table_created_by": { "type": "keyword", "index": true },
+					"row_created_by_user_id": { "type": "keyword", "index": true },
+					"created_date": { "type": "date", "format": "epoch_second", "index": true },
+					"updated_date": ` + dateCopy + `,
+					"deleted_date": { "type": "date", "format": "epoch_second", "index": true },
+					"deleted_by": { "type": "keyword", "index": true }
+				}
+			}
+		}`,
 		"tasks": `{
 			"settings": { "index": { "number_of_shards": 1, "number_of_replicas": 0 } },
 			"mappings": {

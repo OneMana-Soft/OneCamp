@@ -159,7 +159,7 @@ func (s *service) syncLink(ctx context.Context, link *models.SyncLink, provider 
 			helpers.LogErrorWithContext(ctx, "business/Calendar: calendar sync couldn't read %q: %v", c.RemoteID, err)
 			continue
 		}
-		if !s.applyPulled(ctx, who, link.ID, c, changes, byExternal, whole) {
+		if !s.applyPulled(ctx, who, link.ID, link.Provider, c, changes, byExternal, whole) {
 			held[c.RemoteID] = true
 			continue
 		}
@@ -258,7 +258,7 @@ func (s *service) pushChanged(ctx context.Context, provider calendarSyncBusiness
 	if len(changed) == 0 {
 		return nil
 	}
-	evs, err := s.icsOf(ctx, link.PersonID, changed)
+	evs, err := s.icsOf(ctx, icsForReader(link.PersonID), changed)
 	if err != nil {
 		return err
 	}
@@ -335,6 +335,43 @@ func (s *service) breakLink(ctx context.Context, link *models.SyncLink, why erro
 	return s.ledger.breakLink(ctx, link.ID, syncWithOf(link.Provider).brokenWhy)
 }
 
+// copiedTo is the Google event "Add to Google Calendar too" made of e before
+// two-way sync carried it (events.google_event_id; that copy is always on the
+// person's primary calendar), so Google holds e once (F2): the sync takes it
+// over when it sends e to the primary calendar (adopt), and deletes it once
+// e is on another (drop, CR-782 F3). Both "" for another provider. Pure.
+func copiedTo(provider calendarSyncBusiness.Adapter, remote calendarSyncBusiness.Remote, e *models.Event) (adopt, drop string) {
+	if provider.Provider() != "google" {
+		return "", ""
+	}
+	if remote.Primary {
+		return e.GoogleEventID, ""
+	}
+	return "", e.GoogleEventID
+}
+
+// dropCopy deletes e's one-event copy gid from the person's primary calendar
+// once the sync has e on another one (copiedTo), and forgets it; a copy not
+// deleted is tried again at e's next push (CR-782 F3).
+func (s *service) dropCopy(ctx context.Context, provider calendarSyncBusiness.Adapter, remote calendarSyncBusiness.Remote, e *models.Event, gid string) {
+	if gid == "" {
+		return
+	}
+	primary := calendarSyncBusiness.Remote{Link: remote.Link, ID: "primary", Primary: true}
+	if _, err := provider.Push(ctx, calendarSyncBusiness.Op{Kind: "delete", Remote: primary, EventUUID: e.ID, ExternalID: gid}); err != nil {
+		helpers.LogErrorWithContext(ctx, "business/Calendar: calendar sync couldn't delete %s's one-event copy: %v", e.ID, err)
+		return
+	}
+	s.forgetCopy(ctx, e.ID, gid)
+}
+
+// forgetCopy forgets e's one-event copy gid, while it is still that copy.
+func (s *service) forgetCopy(ctx context.Context, id uuid.UUID, gid string) {
+	if err := s.store.forgetGoogleCopy(ctx, id, gid); err != nil {
+		helpers.LogErrorWithContext(ctx, "business/Calendar: event %s's Google copy wasn't forgotten: %v", id, err)
+	}
+}
+
 // pushOne sends one event (a series with its changed instances) to Google,
 // and keeps where it is there. An event on a calendar the person may only
 // read isn't sent; a change Google refused waits (refuse), and a 403 for
@@ -364,6 +401,11 @@ func (s *service) pushOne(ctx context.Context, provider calendarSyncBusiness.Ada
 		s.refuse(ctx, link, e.ID, tries, err)
 		return nil
 	}
+	adopt, drop := copiedTo(provider, remote, e)
+	adopted := !has && adopt != ""
+	if adopted {
+		ref.ExternalID, has = adopt, true // the one-event copy, taken over: never made twice (F2)
+	}
 	if e.DeletedAt != nil {
 		if has {
 			if _, err := provider.Push(ctx, calendarSyncBusiness.Op{Kind: "delete", Remote: remote, EventUUID: e.ID, ExternalID: ref.ExternalID}); err != nil {
@@ -371,6 +413,7 @@ func (s *service) pushOne(ctx context.Context, provider calendarSyncBusiness.Ada
 			}
 			_ = s.ledger.dropRefs(ctx, link, []uuid.UUID{e.ID})
 		}
+		s.dropCopy(ctx, provider, remote, e, drop)
 		return nil
 	}
 	op := calendarSyncBusiness.Op{Kind: "create", Remote: remote, EventUUID: e.ID, Event: evs[0]}
@@ -378,6 +421,14 @@ func (s *service) pushOne(ctx context.Context, provider calendarSyncBusiness.Ada
 		op.Kind, op.ExternalID = "update", ref.ExternalID
 	}
 	got, err := provider.Push(ctx, op)
+	if adopted && errors.Is(err, calendarSyncBusiness.ErrGone) {
+		// The copy taken over isn't at Google (deleted there, or made in an
+		// account since replaced): forget it and make e there once, so where
+		// e is is kept (CR-782 F1).
+		s.forgetCopy(ctx, e.ID, adopt)
+		op.Kind, op.ExternalID, ref.ExternalID = "create", "", ""
+		got, err = provider.Push(ctx, op)
+	}
 	if err != nil {
 		return failed("send", err)
 	}
@@ -399,6 +450,7 @@ func (s *service) pushOne(ctx context.Context, provider calendarSyncBusiness.Ada
 	if err := s.ledger.keepRefs(ctx, []models.SyncRef{{LinkID: link, RemoteID: remote.ID, ExternalID: external, EventID: e.ID, ETag: got.ETag}}); err != nil {
 		helpers.LogErrorWithContext(ctx, "business/Calendar: calendar sync couldn't keep where %s is: %v", e.ID, err)
 	}
+	s.dropCopy(ctx, provider, remote, e, drop)
 	if instanceErr != nil {
 		return failed("send an instance of", instanceErr)
 	}
@@ -454,7 +506,7 @@ func (s *service) roomTakenAtGoogle(ctx context.Context, link uuid.UUID, e *mode
 // it. It says whether a whole read's privacy landed here (a read from a
 // cursor always does): when not, nothing is sent to the calendar and it is
 // read whole again (syncLink).
-func (s *service) applyPulled(ctx context.Context, who *model.UserInfo, link uuid.UUID, c models.SyncCalendar, changes []calendarSyncBusiness.Change, byExternal map[string]models.SyncRef, whole bool) bool {
+func (s *service) applyPulled(ctx context.Context, who *model.UserInfo, link uuid.UUID, provider string, c models.SyncCalendar, changes []calendarSyncBusiness.Change, byExternal map[string]models.SyncRef, whole bool) bool {
 	me := personOf(who)
 	now := s.now()
 	// Where the page's events are at Google is kept, and the deleted ones'
@@ -484,6 +536,10 @@ func (s *service) applyPulled(ctx context.Context, who *model.UserInfo, link uui
 	// writes announce nothing (graphNodes.go). New ones go through the
 	// import, which tells it of its own.
 	var touched []string
+	// lost are the owners' versions the provider's later changes replaced,
+	// kept in one write after the page (syncConflicts.go).
+	var lost []models.SyncConflict
+	lostOnce := map[uuid.UUID]bool{}
 	for _, ch := range changes {
 		if ch.SeriesID != "" {
 			continue // instances after their series, below
@@ -521,7 +577,8 @@ func (s *service) applyPulled(ctx context.Context, who *model.UserInfo, link uui
 			ev.Class = classOf(visibilityPrivate)
 		}
 		// Both sides changed it: the later change wins, and is sent private
-		// when either side had it so.
+		// when either side had it so. The provider's winning keeps
+		// OneCamp's losing version (below).
 		if e.UpdatedAt.After(ref.UpdatedAt) && !ev.Stamp.IsZero() && ev.Stamp.Before(e.UpdatedAt) {
 			if private && e.Visibility != visibilityPrivate {
 				madePrivate = append(madePrivate, privateNow(e, now))
@@ -529,13 +586,24 @@ func (s *service) applyPulled(ctx context.Context, who *model.UserInfo, link uui
 			}
 			continue
 		}
-		changed, err := s.takeRemote(ctx, e, ev)
+		changed, err := s.takeRemote(ctx, e, ev, guestChange{}, nil, nil)
 		// Google moved it onto a time its room is booked: OneCamp keeps its
 		// own version, its ref stays (so the change isn't taken as in step,
 		// which would end the refusal), and its organiser is told once.
 		roomTaken := s.roomTakenAtGoogle(ctx, link, e, err)
 		if changed {
 			touched = append(touched, e.ID.String())
+			// OneCamp's version had changed since it was last in step, and
+			// the provider's later change replaced it: it is kept for its
+			// owner to put back (syncConflicts.go).
+			// One per event: a second change of it in the page finds
+			// Google's first already taken.
+			if e.UpdatedAt.After(ref.UpdatedAt) && !lostOnce[e.ID] {
+				lostOnce[e.ID] = true
+				if c, err := conflictOf(link, provider, e, ev.Stamp, now); err == nil {
+					lost = append(lost, c)
+				}
+			}
 		}
 		// Private here only: it is sent so, so it isn't in step yet.
 		if private && !privateThere {
@@ -561,7 +629,13 @@ func (s *service) applyPulled(ctx context.Context, who *model.UserInfo, link uui
 		}
 	}
 	if len(madePrivate) > 0 {
-		if err := s.store.apply(ctx, batch{updates: madePrivate, now: now}); err != nil {
+		// Stamped at their write, not the pass's start: a write stamped long
+		// before it commits can sit behind a sync token (caldavReport.go).
+		at := s.now()
+		for _, u := range madePrivate {
+			u.e.UpdatedAt = at
+		}
+		if err := s.store.apply(ctx, batch{updates: madePrivate, now: at}); err != nil {
 			helpers.LogErrorWithContext(ctx, "business/Calendar: calendar sync couldn't make %q's events private: %v", c.RemoteID, err)
 			landed = false
 		} else {
@@ -570,6 +644,7 @@ func (s *service) applyPulled(ctx context.Context, who *model.UserInfo, link uui
 			}
 		}
 	}
+	s.keepConflicts(ctx, lost)
 	// New events come in as an import does, with their instances.
 	if len(fresh) > 0 {
 		cal := ICS.Calendar{Name: c.Name}
@@ -606,7 +681,7 @@ func (s *service) applyPulled(ctx context.Context, who *model.UserInfo, link uui
 		if err != nil || series == nil || series.RRule == "" || series.DeletedAt != nil {
 			continue
 		}
-		switch s.takeRemoteInstance(ctx, link, series, ch.Event, now, whole) {
+		switch s.takeRemoteInstance(ctx, link, series, ch.Event, s.now(), whole) {
 		case instanceInStep:
 			// In step with Google now: nothing of this to send back.
 			if newer, ok := kept[ref.RemoteID+"\x00"+ref.ExternalID]; ok {
@@ -649,19 +724,58 @@ func privateNow(e *models.Event, now time.Time) rowUpdate {
 	next := cloneEvent(e)
 	next.Visibility, next.UpdatedAt = visibilityPrivate, now
 	read := e.Sequence
-	return rowUpdate{e: next, expect: &read}
+	return changeOf(e, next, &read)
 }
 
 // takeRemote writes Google's version of an event onto its row, and says
 // whether anything changed: an event already as Google has it is left
-// alone, so what was just sent never comes back as a change. err is why the
-// write was refused (logged), as a room booked then (*RoomTakenError).
-func (s *service) takeRemote(ctx context.Context, e *models.Event, ev ICS.Event) (changed bool, err error) {
+// alone, so what was just sent never comes back as a change. guests is a
+// change to its guests written with it (guestsFor's: a CalDAV organiser's
+// PUT; none from Google). expect is the sequence the write holds to, the
+// store's optimistic check (a CalDAV If-Match; nil for Google's pull).
+// mover is whose edit it is when that is a member here (a CalDAV PUT's token
+// member): their move leaves their own answer standing, as a move on the web
+// does (keepFor, V-816). Google's pull and a subscription pass nil: their
+// edit was made on the other side, by no one whose answer here is theirs, so
+// a move there asks every guest again. err is why the write was refused
+// (logged), as a room booked then (*RoomTakenError) or models.ErrStale.
+func (s *service) takeRemote(ctx context.Context, e *models.Event, ev ICS.Event, guests guestChange, expect *int, mover *remoteMover) (changed bool, err error) {
+	next, differs, ok := remoteTakeable(e, ev)
+	if !ok || !differs && !guests.changed() {
+		return false, nil // one OneCamp can't take is skipped
+	}
+	next.UpdatedAt = s.now()
+	w := guests.writes()
+	// The keep's time is the write's: keepAnswer holds to times_set_at.
+	if w.moved = timeMoved(e, next); w.moved && mover != nil {
+		w.keep = keepFor(e, mover.guests, mover.person, e.ID, e.ID, nil, &next.UpdatedAt)
+	}
+	if _, err := s.store.update(ctx, next, expect, w); err != nil {
+		helpers.LogErrorWithContext(ctx, "business/Calendar: calendar sync couldn't write %s: %v", e.ID, err)
+		return false, err
+	}
+	return true, nil
+}
+
+// remoteMover is the member here whose remote edit takeRemote writes, and
+// the event's guests as they read them: a move of theirs keeps their own
+// answer (keepFor).
+type remoteMover struct {
+	person uuid.UUID
+	guests []models.Attendee
+}
+
+// remoteVersion is e as another calendar's version ev has it: its details,
+// times and repeat, the one mapping a remote edit takes (takeRemote; a
+// CalDAV guest's PUT is checked against it, davGuestAnswer). differs says
+// whether anything changed; ok is false for a version that can't be read
+// as e's. Pure.
+func remoteVersion(e *models.Event, ev ICS.Event) (next *models.Event, differs, ok bool) {
 	row, why := importedRow(ev, e.TZ)
 	if why != "" {
-		return false, nil
+		return nil, false, false
 	}
-	next := cloneEvent(e)
+	next = cloneEvent(e)
 	next.Title, next.Notes, next.Location, next.Transparency, next.Visibility = row.Title, row.Notes, row.Location, row.Transparency, row.Visibility
 	if e.Source == sourceSubscribed {
 		next.Transparency = transparencyTransparent // never busy (calendar B8)
@@ -669,23 +783,50 @@ func (s *service) takeRemote(ctx context.Context, e *models.Event, ev ICS.Event)
 	next.StartAt, next.EndAt, next.StartDate, next.EndDate, next.TZ, next.EndTZ = row.StartAt, row.EndAt, row.StartDate, row.EndDate, row.TZ, row.EndTZ
 	if next.RRule != "" || ev.RRule != "" {
 		if err := setRule(next, ev.RRule); err != nil {
-			return false, nil
+			return nil, false, false
 		}
 		next.Exdates = append([]time.Time{}, ev.ExDates...)
 		next.Rdates = append([]time.Time{}, ev.RDates...)
 	}
-	if len(changesOf(e, next)) == 0 && next.RRule == e.RRule && slices.EqualFunc(next.Exdates, e.Exdates, time.Time.Equal) && slices.EqualFunc(next.Rdates, e.Rdates, time.Time.Equal) {
-		return false, nil
+	same := len(changesOf(e, next)) == 0 && next.RRule == e.RRule && slices.EqualFunc(next.Exdates, e.Exdates, time.Time.Equal) && slices.EqualFunc(next.Rdates, e.Rdates, time.Time.Equal)
+	return next, !same, true
+}
+
+// remoteTakeable is remoteVersion when OneCamp can take it: readable (ok)
+// and within the rules for its kind (check). Google's pull skips one that
+// isn't (takeRemote); a CalDAV edit is refused (davEdit). Pure.
+func remoteTakeable(e *models.Event, ev ICS.Event) (next *models.Event, differs, ok bool) {
+	next, differs, ok = remoteVersion(e, ev)
+	if !ok || check(next) != nil {
+		return nil, false, false
 	}
-	next.UpdatedAt = s.now()
-	if err := check(next); err != nil {
-		return false, nil
+	return next, differs, true
+}
+
+// instanceRid is the instance of series ev's RECURRENCE-ID names: at
+// midnight UTC for an all-day series. Pure.
+func instanceRid(series *models.Event, ev ICS.Event) time.Time {
+	rid := ev.RecurrenceID.UTC()
+	if series.AllDay() {
+		rid = time.Date(rid.Year(), rid.Month(), rid.Day(), 0, 0, 0, 0, time.UTC)
 	}
-	if _, err := s.store.update(ctx, next, nil, guestWrites{}); err != nil {
-		helpers.LogErrorWithContext(ctx, "business/Calendar: calendar sync couldn't write %s: %v", e.ID, err)
-		return false, err
-	}
-	return true, nil
+	return rid
+}
+
+// instanceAt is the instance of series ev's RECURRENCE-ID names, and
+// whether series has it: one of its instances, or one it skips. Pure.
+func instanceAt(series *models.Event, ev ICS.Event) (time.Time, bool) {
+	rid := instanceRid(series, ev)
+	return rid, isInstance(series, rid) || slices.ContainsFunc(series.Exdates, rid.Equal)
+}
+
+// instanceRow is ev, not cancelled, as a row of series' instance, and
+// whether OneCamp can take it as one: readable (importedRow), and all-day
+// as its series is. takeInstance takes none it refuses; a CalDAV PUT is
+// refused for one before anything is written (davEdit). Pure.
+func instanceRow(series *models.Event, ev ICS.Event) (*models.Event, bool) {
+	row, why := importedRow(ev, series.TZ)
+	return row, why == "" && row.AllDay() == series.AllDay()
 }
 
 // instanceTake is what takeRemoteInstance did with Google's version of an
@@ -702,6 +843,9 @@ const (
 	instanceToSend
 	// instanceFailed: read whole, a private instance's write didn't land.
 	instanceFailed
+	// instanceNotWritten: a write didn't land (logged); Google's pull goes
+	// on as for instanceAsIs, a CalDAV PUT answers the error (davEdit).
+	instanceNotWritten
 )
 
 // takeRemoteInstance writes Google's version of one instance of a series:
@@ -716,15 +860,21 @@ const (
 // told once), keyed on the instance's own row here or, with none yet, on
 // its series. A subscription passes no link: it holds no rooms.
 func (s *service) takeRemoteInstance(ctx context.Context, link uuid.UUID, series *models.Event, ev ICS.Event, now time.Time, whole bool) instanceTake {
-	rid := ev.RecurrenceID.UTC()
-	if series.AllDay() {
-		rid = time.Date(rid.Year(), rid.Month(), rid.Day(), 0, 0, 0, 0, time.UTC)
-	}
-	if !isInstance(series, rid) && !slices.ContainsFunc(series.Exdates, rid.Equal) {
+	have, err := s.store.overrideAt(ctx, series.ID, instanceRid(series, ev))
+	if err != nil {
 		return instanceAsIs
 	}
-	have, err := s.store.overrideAt(ctx, series.ID, rid)
-	if err != nil {
+	return s.takeInstance(ctx, link, series, have, ev, now, whole, nil)
+}
+
+// takeInstance is takeRemoteInstance with the instance's own row here
+// (have, nil for none) already read: a CalDAV PUT reads a series' rows once
+// (davTags) and takes each of its instances through here. mover is
+// takeRemote's: a move of the instance by a member here keeps their own
+// answer on it, as the web's move of one instance does (moversKeep).
+func (s *service) takeInstance(ctx context.Context, link uuid.UUID, series, have *models.Event, ev ICS.Event, now time.Time, whole bool, mover *remoteMover) instanceTake {
+	rid, ok := instanceAt(series, ev)
+	if !ok {
 		return instanceAsIs
 	}
 	if cancelled(ev) {
@@ -736,15 +886,23 @@ func (s *service) takeRemoteInstance(ctx context.Context, link uuid.UUID, series
 		next.UpdatedAt = now
 		if _, err := s.store.update(ctx, next, nil, guestWrites{}); err != nil {
 			helpers.LogErrorWithContext(ctx, "business/Calendar: calendar sync couldn't skip an instance of %s: %v", series.ID, err)
-			return instanceAsIs
+			return instanceNotWritten
 		}
 		return instanceInStep
 	}
-	row, why := importedRow(ev, series.TZ)
-	if why != "" || row.AllDay() != series.AllDay() {
+	row, ok := instanceRow(series, ev)
+	if !ok {
 		return instanceAsIs
 	}
 	inst := madeInstance(series, rid)
+	// keep is the mover's answer their move of the instance (was, now row)
+	// leaves standing, written with row at the write's time, now.
+	keep := func(was instance, row *models.Event) (*keptAnswer, error) {
+		if mover == nil || !timeMoved(was.Event, row) {
+			return nil, nil
+		}
+		return s.moversKeep(ctx, was, mover.guests, mover.person, row.ID, &now)
+	}
 	if have != nil {
 		sendPrivate := false
 		if whole && have.Visibility == visibilityPrivate {
@@ -758,7 +916,12 @@ func (s *service) takeRemoteInstance(ctx context.Context, link uuid.UUID, series
 		}
 		next.Changed = changesOf(inst.Event, next)
 		next.UpdatedAt = now
-		if _, err := s.store.update(ctx, next, nil, guestWrites{}); err != nil {
+		k, err := keep(instance{Event: have, ref: instanceRef(series.ID, rid, series.AllDay()), series: series, rid: &rid, override: true}, next)
+		if err != nil {
+			helpers.LogErrorWithContext(ctx, "business/Calendar: calendar sync couldn't read the answers of an instance of %s: %v", series.ID, err)
+			return instanceNotWritten
+		}
+		if _, err := s.store.update(ctx, next, nil, guestWrites{moved: timeMoved(have, next), keep: k}); err != nil {
 			if link != uuid.Nil && s.roomTakenAtGoogle(ctx, link, next, err) {
 				return instanceAsIs
 			}
@@ -766,7 +929,7 @@ func (s *service) takeRemoteInstance(ctx context.Context, link uuid.UUID, series
 			if whole && row.Visibility == visibilityPrivate {
 				return instanceFailed
 			}
-			return instanceAsIs
+			return instanceNotWritten
 		}
 		if sendPrivate {
 			return instanceToSend
@@ -776,12 +939,17 @@ func (s *service) takeRemoteInstance(ctx context.Context, link uuid.UUID, series
 	if !s.overrideFromRemote(row, series, rid, now) {
 		return instanceAsIs
 	}
-	if err := s.store.apply(ctx, batch{inserts: []*models.Event{row}, now: now, by: &series.CreatedBy}); err != nil {
+	k, err := keep(inst, row)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "business/Calendar: calendar sync couldn't read the answers of an instance of %s: %v", series.ID, err)
+		return instanceNotWritten
+	}
+	if err := s.store.apply(ctx, batch{inserts: []*models.Event{row}, now: now, by: &series.CreatedBy, keep: k}); err != nil {
 		if link != uuid.Nil && s.roomTakenAtGoogle(ctx, link, series, err) {
 			return instanceAsIs
 		}
 		helpers.LogErrorWithContext(ctx, "business/Calendar: calendar sync couldn't add an instance of %s: %v", series.ID, err)
-		return instanceAsIs
+		return instanceNotWritten
 	}
 	return instanceInStep
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	"github.com/akashc777/OneCamp/models/pgexec"
+	prefModels "github.com/akashc777/OneCamp/models/postgres/UserNotificationPreference"
 	"github.com/google/uuid"
 )
 
@@ -33,7 +34,27 @@ type QueueItem struct {
 	Metadata     []byte
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
+	// To is who the row is for as the claim read them (FetchAndLockPending).
+	To Recipient
 }
+
+// Recipient is who a claimed row is for, as they stand at the claim: Removed
+// when they are no longer in the workspace (no user, or deleted), and Prefs
+// their preference row (nil when they have none: the defaults). Requested is
+// the row's own: they asked for this email by itself (the dispatch's
+// Event.Requested, carried in its metadata). Unreadable is a preference row
+// the claim couldn't decode (Prefs is then nil): only that row's email is
+// closed for it, never the claim.
+type Recipient struct {
+	Removed    bool
+	Requested  bool
+	Unreadable bool
+	Prefs      *prefModels.UserNotificationPreference
+}
+
+// Skip is, for a row the claim read, why the person it is for no longer
+// wants it ("" when they do): business/Notification's rule.
+type Skip func(*QueueItem) string
 
 // EnqueueInput is the pre-rendered payload handed to the queue. Rendering
 // happens at enqueue time (not at send time) so the email reflects the state
@@ -116,11 +137,14 @@ type Mates struct {
 	Max    int
 }
 
-// FetchAndLockPending atomically claims up to `limit` pending rows.
+// FetchAndLockPending atomically claims up to `limit` pending rows, with who
+// each is for as they stand now (the same statements read them).
 // Uses SELECT ... FOR UPDATE SKIP LOCKED so multiple workers don't fight
-// over the same rows. Items are flipped to 'processing' inside the same
-// transaction, with attempts++.
-func FetchAndLockPending(limit int, mates Mates) ([]*QueueItem, error) {
+// over the same rows. A row skip says the person no longer wants is closed,
+// suppressed with its why, and answered in closed; the rest are flipped to
+// 'processing', with attempts++, and answered in items. One UPDATE settles
+// both, inside the same transaction. A nil skip closes none.
+func FetchAndLockPending(limit int, mates Mates, skip Skip) (items, closed []*QueueItem, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), postgresInit.DBConn.DBTimeout*5)
 	defer cancel()
 
@@ -128,7 +152,7 @@ func FetchAndLockPending(limit int, mates Mates) ([]*QueueItem, error) {
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
 			"models/NotificationEmailQueue/FetchAndLockPending begin tx err: %+v", err)
-		return nil, err
+		return nil, nil, err
 	}
 	committed := false
 	defer func() {
@@ -137,47 +161,67 @@ func FetchAndLockPending(limit int, mates Mates) ([]*QueueItem, error) {
 		}
 	}()
 
-	items, err := scanItems(tx.QueryContext(ctx, queueDomain.Due, limit))
+	read, err := scanItems(tx.QueryContext(ctx, queueDomain.Due, limit))
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
 			"models/NotificationEmailQueue/FetchAndLockPending select err: %+v", err)
-		return nil, err
+		return nil, nil, err
 	}
-	if len(items) == 0 {
+	if len(read) == 0 {
 		_ = tx.Commit()
 		committed = true
-		return nil, nil
+		return nil, nil, nil
 	}
-	if users := mates.of(items); len(users) > 0 {
+	if users := mates.of(read); len(users) > 0 {
 		more, err := scanItems(tx.QueryContext(ctx, queueDomain.WindowMates, pgexec.Array(users), pgexec.Array(mates.Kinds),
-			pgexec.Array(helpers.UUIDStrings(IDsOf(items))), fmt.Sprintf("%d seconds", int(mates.Window.Seconds())), mates.Max))
+			pgexec.Array(helpers.UUIDStrings(IDsOf(read))), fmt.Sprintf("%d seconds", int(mates.Window.Seconds())), mates.Max))
 		if err != nil {
 			helpers.LogErrorWithContext(ctx,
 				"models/NotificationEmailQueue/FetchAndLockPending window-mates err: %+v", err)
-			return nil, err
+			return nil, nil, err
 		}
-		items = append(items, more...)
+		read = append(read, more...)
 	}
 
-	if _, err := tx.ExecContext(ctx, queueDomain.Claim, pgexec.Array(helpers.UUIDStrings(IDsOf(items)))); err != nil {
+	whys := make([]string, len(read))
+	if skip != nil {
+		for i, it := range read {
+			whys[i] = skip(it)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, queueDomain.Claim, pgexec.Array(helpers.UUIDStrings(IDsOf(read))), pgexec.Array(whys)); err != nil {
 		helpers.LogErrorWithContext(ctx,
 			"models/NotificationEmailQueue/FetchAndLockPending update err: %+v", err)
-		return nil, err
+		return nil, nil, err
 	}
 
 	if err := tx.Commit(); err != nil {
 		helpers.LogErrorWithContext(ctx,
 			"models/NotificationEmailQueue/FetchAndLockPending commit err: %+v", err)
-		return nil, err
+		return nil, nil, err
 	}
 	committed = true
 
-	// Reflect the bump locally so the caller sees the right attempts count.
-	for _, it := range items {
+	// Reflect the claim locally so the caller sees each row as it now stands.
+	unreadable := 0
+	for i, it := range read {
+		if it.To.Unreadable {
+			unreadable++
+		}
+		if why := whys[i]; why != "" {
+			it.Status, it.ErrorMessage = "suppressed", &why
+			closed = append(closed, it)
+			continue
+		}
 		it.Attempts++
 		it.Status = "processing"
+		items = append(items, it)
 	}
-	return items, nil
+	if unreadable > 0 {
+		helpers.LogErrorWithContext(ctx,
+			"models/NotificationEmailQueue/FetchAndLockPending %d claimed rows' settings couldn't be read", unreadable)
+	}
+	return items, closed, nil
 }
 
 // of is the people among items with a row of m's kinds: those whose
@@ -204,7 +248,8 @@ func IDsOf(items []*QueueItem) []uuid.UUID {
 	return ids
 }
 
-// scanItems reads the queue rows a query answered (queueDomain's columns).
+// scanItems reads the queue rows the claim answered (queueDomain's claimed),
+// with who each is for.
 func scanItems(rows *sql.Rows, err error) ([]*QueueItem, error) {
 	if err != nil {
 		return nil, err
@@ -214,15 +259,19 @@ func scanItems(rows *sql.Rows, err error) ([]*QueueItem, error) {
 	for rows.Next() {
 		var it QueueItem
 		var ctaURL sql.NullString
-		var metadata []byte
+		var metadata, prefs []byte
 		if err := rows.Scan(
 			&it.ID, &it.UserID, &it.ToEmail, &it.EventType, &it.Subject,
 			&it.HTMLBody, &it.TextBody, &ctaURL, &it.DedupKey, &it.Status,
 			&it.Attempts, &it.NextRetryAt, &it.ErrorMessage, &metadata,
-			&it.CreatedAt, &it.UpdatedAt,
+			&it.CreatedAt, &it.UpdatedAt, &it.To.Removed, &it.To.Requested, &prefs,
 		); err != nil {
 			return nil, err
 		}
+		// Settings that can't be decoded close only this row's email (the
+		// claim's skip), never the claim.
+		prefRow, perr := prefModels.FromRow(prefs)
+		it.To.Prefs, it.To.Unreadable = prefRow, perr != nil
 		if ctaURL.Valid {
 			s := ctaURL.String
 			it.CTAURL = &s

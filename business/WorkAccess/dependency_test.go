@@ -3,6 +3,7 @@ package business
 import (
 	"context"
 	"errors"
+	roleModel "github.com/akashc777/OneCamp/models/postgres/ProjectRole"
 	"strings"
 	"testing"
 
@@ -125,9 +126,9 @@ func TestJudgeTasksReadsOnceAndTokensActAsMembers(t *testing.T) {
 		rolesIn, editWho, restrictionsOf, viaToken, primeEditWho = oldRoles, oldWho, oldRes, oldTok, oldPrime
 	})
 	roleReads, resReads := 0, 0
-	rolesIn = func(_ context.Context, _ uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]string, error) {
+	rolesIn = func(_ context.Context, _ uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]roleModel.Held, bool, error) {
 		roleReads++
-		return map[uuid.UUID]string{}, nil
+		return rolesOnly(map[uuid.UUID]string{}), false, nil
 	}
 	editWho = func(_ context.Context, project string) string {
 		if project == p2.String() {
@@ -191,7 +192,9 @@ func TestKeepSeenEndsDropsHiddenEndsWhole(t *testing.T) {
 	t.Cleanup(func() {
 		rolesIn, editWho, restrictionsOf, viaToken, primeEditWho = oldRoles, oldWho, oldRes, oldTok, oldPrime
 	})
-	rolesIn = func(context.Context, uuid.UUID, []uuid.UUID) (map[uuid.UUID]string, error) { return nil, nil }
+	rolesIn = func(context.Context, uuid.UUID, []uuid.UUID) (map[uuid.UUID]roleModel.Held, bool, error) {
+		return rolesOnly(nil), false, nil
+	}
 	editWho = func(context.Context, string) string { return EditMembers }
 	primeEditWho = func(context.Context, []string) {}
 	viaToken = func(context.Context) bool { return false }

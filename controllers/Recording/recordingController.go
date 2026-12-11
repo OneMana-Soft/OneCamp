@@ -47,7 +47,8 @@ func HandleRestoreChannelRecording(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandleDeleteChatRecording deletes a DM's or a group's recording, softly, as
-// a channel's. DM: both participants can delete. Group: any member can delete.
+// a channel's. DM: the person who started it or a workspace admin in it
+// (inChat). Group: any member can delete.
 func HandleDeleteChatRecording(w http.ResponseWriter, r *http.Request) {
 	changeRecording(w, r, "HandleDeleteChatRecording", liveChatRecording, inChat, "delete",
 		deleteRecording, "Recording deleted", "Recording not found")
@@ -81,9 +82,21 @@ func inChannel(rec *dgraphStruct.DgraphRecording, who *userModel.UserInfo, verb 
 	return true, "Only the channel's moderators can " + verb + " its recordings."
 }
 
-// inChat: anyone in the conversation; anyone else can't see its recordings.
-func inChat(rec *dgraphStruct.DgraphRecording, _ *userModel.UserInfo, _ string) (bool, string) {
-	return rec.Dm != nil && rec.ReaderIsIn(""), ""
+// inChat: anyone in the conversation sees its recordings; anyone else can't.
+// In a group any of its people may change them. In a direct conversation
+// (its grouping id names two people) only the person who started the
+// recording or a workspace admin in it may (UXA4-1): the other person could
+// delete a recording they hadn't made, and its Undo was theirs too. A
+// recording read with no starter is changed by an admin only.
+func inChat(rec *dgraphStruct.DgraphRecording, who *userModel.UserInfo, verb string) (bool, string) {
+	if rec.Dm == nil || !rec.ReaderIsIn("") {
+		return false, ""
+	}
+	if _, _, direct := helpers.DMPeople(rec.Dm.GroupingId); !direct || who.UserPostgresInfo.IsAdmin ||
+		(rec.RecordingStartedBy != nil && rec.RecordingStartedBy.Uid != "" && rec.RecordingStartedBy.Uid == who.UserDgraphInfo.Uid) {
+		return true, ""
+	}
+	return true, "Only the person who started this recording or a workspace admin can " + verb + " it."
 }
 
 // changeRecording is all four: read the recording in the state the change

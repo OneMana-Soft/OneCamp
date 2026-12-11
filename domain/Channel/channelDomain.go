@@ -58,24 +58,38 @@ func TakenChannelNames(ctx context.Context, names []string) (map[string]bool, er
 	return taken, nil
 }
 
-func CheckIfChannelExist(ctx context.Context, uname *string) (exist bool, err error) {
-	query := `
-        SELECT EXISTS (
-            SELECT 1
-            FROM channels
-            WHERE ch_name = $1
-        );
-    `
+// ChannelName is who holds a channel name: no one (Taken false), a live
+// channel, or an archived one (Archived), with its id. An archived channel
+// keeps its name (Slack): only HardDeleteChannel frees one.
+type ChannelName struct {
+	Taken    bool
+	Archived bool
+	ID       uuid.UUID
+}
 
-	exist, err = models.CheckIfChannelExist(query, *uname)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"domain/CheckIfChannelExist Failed to check channel by name err: %+v",
-			err)
+// channelNameHolderQuery is the channel holding a name, live or archived
+// (ch_name is unique over both: channels_ch_name_key).
+const channelNameHolderQuery = `SELECT id, deleted_at IS NOT NULL FROM channels WHERE ch_name = $1`
+
+// NameHolder is who holds a channel name, in one read: whether it is taken,
+// and by an archived channel or a live one.
+func NameHolder(ctx context.Context, name string) (ChannelName, error) {
+	held, found, err := pgexec.QueryOne(ctx, channelNameHolderQuery, func(r pgexec.Row) (h ChannelName, err error) {
+		err = r.Scan(&h.ID, &h.Archived)
 		return
+	}, name)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "domain/NameHolder Failed to check channel by name err: %+v", err)
+		return ChannelName{}, err
 	}
+	held.Taken = found
+	return held, nil
+}
 
-	return
+// CheckIfChannelExist is whether a channel, live or archived, has the name.
+func CheckIfChannelExist(ctx context.Context, uname *string) (exist bool, err error) {
+	held, err := NameHolder(ctx, *uname)
+	return held.Taken, err
 }
 
 func GetChannelByName(ctx context.Context, channelName string) (channelInfo *models.Channel, err error) {
@@ -306,7 +320,21 @@ func SetChannelAITokenCap(ctx context.Context, channelUUID uuid.UUID, cap int) e
 }
 
 func CreateOrUpdateDgraphChannel(ctx context.Context, dgraphChannel *dgraphStruct.DgraphChannel) (channelUid string, err error) {
-	channelUid, err = writeDgraphChannel(ctx, dgraphChannel)
+	return updateDgraphChannel(ctx, dgraphChannel, "")
+}
+
+// channelTopicGone takes the topic off the channel the upsert finds (ch).
+const channelTopicGone = `uid(ch) <ch_about> * .`
+
+// UpdateDgraphChannelTopicGone writes the channel as CreateOrUpdateDgraphChannel
+// does and takes its topic away in the same request: an empty About is left
+// out of the write (omitempty), so the write alone never removed a topic.
+func UpdateDgraphChannelTopicGone(ctx context.Context, dgraphChannel *dgraphStruct.DgraphChannel) (channelUid string, err error) {
+	return updateDgraphChannel(ctx, dgraphChannel, channelTopicGone)
+}
+
+func updateDgraphChannel(ctx context.Context, dgraphChannel *dgraphStruct.DgraphChannel, delNquads string) (channelUid string, err error) {
+	channelUid, err = writeDgraphChannelDel(ctx, dgraphChannel, delNquads)
 	if err != nil {
 		return
 	}
@@ -319,12 +347,18 @@ func CreateOrUpdateDgraphChannel(ctx context.Context, dgraphChannel *dgraphStruc
 // writeDgraphChannel upserts the channel's graph node, found by its uuid, and
 // leaves the cache to its caller.
 func writeDgraphChannel(ctx context.Context, dgraphChannel *dgraphStruct.DgraphChannel) (channelUid string, err error) {
+	return writeDgraphChannelDel(ctx, dgraphChannel, "")
+}
+
+// writeDgraphChannelDel is writeDgraphChannel removing delNquads (on uid(ch))
+// in the same request.
+func writeDgraphChannelDel(ctx context.Context, dgraphChannel *dgraphStruct.DgraphChannel, delNquads string) (channelUid string, err error) {
 	dgraphChannel.DType = []string{"Channel"}
 	query := fmt.Sprintf(`query {
 									  ch as var(func: eq(ch_uuid, "%+v"))
 								  }`, dgraphChannel.Uuid)
 
-	channelUid, err = dgraphModels.CreateOrUpdateDgraphChannel(ctx, dgraphChannel, query)
+	channelUid, err = dgraphModels.CreateOrUpdateDgraphChannel(ctx, dgraphChannel, query, delNquads)
 
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
@@ -383,7 +417,7 @@ func GetDgraphChannelInfoByUUIDAndMemberInfo(ctx context.Context, channelUUID st
 
 	variables := make(map[string]string)
 	variables["$id"] = channelUUID
-	variables["$userId"] = dgraphUIDOrNone(userDgraphUUID)
+	variables["$userId"] = dgraphquery.UIDOrNone(userDgraphUUID)
 	variables["$memberId"] = memberUUID
 
 	query := `query ChannelInfo($id: string, $userId: string, $memberId: string){
@@ -399,7 +433,11 @@ func GetDgraphChannelInfoByUUIDAndMemberInfo(ctx context.Context, channelUUID st
 						uid
 						user_uuid
 						user_name
+						user_full_name
 						user_email_id
+						is_bot
+						is_external
+						user_deleted_at
 					}
 					ch_created_by {
 						user_uuid
@@ -476,7 +514,7 @@ func GetBasicDgraphChannelInfoByUUID(ctx context.Context, channelUUID string, us
 	// A caller reading the channel as nobody in particular (a Slack import's
 	// workers) passes "", which uid() refuses: every imported message failed
 	// on "ID can't be empty".
-	variables["$userId"] = dgraphUIDOrNone(userDgraphUUID)
+	variables["$userId"] = dgraphquery.UIDOrNone(userDgraphUUID)
 	query := `query ChannelInfo($id: string, $userId: string){
 				channelInfo(func: eq(ch_uuid, $id)) {
 					uid
@@ -499,6 +537,7 @@ func GetBasicDgraphChannelInfoByUUID(ctx context.Context, channelUUID string, us
 					ch_about
 					ch_private
 					ch_post_policy
+					ch_idle_exempt
 					ch_created_at
 					ch_updated_at
 					ch_deleted_at
@@ -661,7 +700,7 @@ func GetDgraphChannelInfoByUUID(ctx context.Context, channelUUID string, userDgr
 
 	variables := make(map[string]string)
 	variables["$id"] = channelUUID
-	variables["$userId"] = dgraphUIDOrNone(userDgraphUUID)
+	variables["$userId"] = dgraphquery.UIDOrNone(userDgraphUUID)
 	query := `query ChannelInfo($id: string, $userId: string){
 				channelInfo(func: eq(ch_uuid, $id)) {
 					uid
@@ -715,17 +754,6 @@ func GetDgraphChannelInfoByUUID(ctx context.Context, channelUUID string, userDgr
 	}
 
 	return
-}
-
-// dgraphUIDOrNone returns uid if it is non-empty, otherwise a placeholder UID
-// that matches no real node. Dgraph's uid() function refuses an empty string,
-// so callers that do not need membership counts (and pass "") still need a
-// valid, non-matching value for the query to execute.
-func dgraphUIDOrNone(uid string) string {
-	if strings.TrimSpace(uid) == "" {
-		return "0x1"
-	}
-	return uid
 }
 
 func GetChannelListWithSearchText(ctx context.Context, userUUID string, searchText string) (dgraphChannels []*dgraphStruct.DgraphChannel, err error) {
@@ -790,358 +818,6 @@ func GetChannelListWithMemberFlag(ctx context.Context, userDgraphID string, chan
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
 			"domain/GetChannelListWithMemberFlag Failed to get channels from dgraph err: %+v",
-			err,
-		)
-		return
-	}
-
-	return
-}
-
-func GetArchivedChannelListWithLatestPostWithUserIdAndSearchText(ctx context.Context, userUUID string, searchText string, pageIndex int, pageSize int) (dgraphChannels []*dgraphStruct.DgraphChannel, totalCount int64, err error) {
-
-	offset := pageIndex * pageSize
-	firstVal := strconv.Itoa(pageSize)
-	offsetVal := strconv.Itoa(offset)
-
-	variables := make(map[string]string)
-	variables["$user_id"] = userUUID
-	filter := fmt.Sprintf(`(uid_in(~user_channels, $user_id) OR not eq(ch_private, true)) AND regexp(ch_name,  /.*%s.*/i) AND gt(ch_deleted_at, "1970-01-01T00:00:00Z")`, searchText)
-	query := fmt.Sprintf(`query ChannelInfo($user_id: string){
-			    var(func: has(ch_name)) @filter(%s) {
-                    totalCountVar as count(uid)
-                }
-				channelInfo(func: has(ch_name), first: %v, offset: %v) @filter(%s) {
-					ch_uuid
-					ch_icon
-					ch_name
-					ch_created_at
-					ch_updated_at
-					ch_deleted_at
-					ch_private
-					# Whether the reader may restore it: its admins (and workspace admins) can.
-					ch_is_admin: count(ch_moderators @filter(uid($user_id)))
-					ch_created_by {
-						user_name
-						user_uuid
-					}
-					ch_posts @filter(not gt(post_deleted_at, "1970-01-01T00:00:00Z")) (orderdesc: post_created_at, first: 1) {
-					  post_text
-					  post_created_at
-					  post_by {
-						user_uuid
-						user_name
-						user_full_name
-						is_bot
-					  }
-					post_attachments {
-						attachment_file_name
-					}
-					}
-			  	}
-				totalCount() {
-                    count: sum(val(totalCountVar))
-                }
-			}`, filter, firstVal, offsetVal, filter)
-
-	dgraphChannels, totalCount, err = dgraphModels.GetDgraphChannelsInfoAndCount(ctx, query, variables)
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"domain/GetArchivedChannelListWithLatestPostWithUserIdAndSearchText Failed to get channel from dgraph err: %+v",
-			err,
-		)
-		return
-	}
-
-	return
-}
-
-func GetAllActiveChannelListWithLatestPost(ctx context.Context, userDgraphId string, pageIndex int, pageSize int) (dgraphChannels []*dgraphStruct.DgraphChannel, totalCount int64, err error) {
-
-	offset := pageIndex * pageSize
-	firstVal := strconv.Itoa(pageSize)
-	offsetVal := strconv.Itoa(offset)
-
-	variables := make(map[string]string)
-	variables["$user_id"] = userDgraphId
-	filter := fmt.Sprintf(`(uid_in(~user_channels, $user_id) OR not eq(ch_private, true)) AND not gt(ch_deleted_at, "1970-01-01T00:00:00Z")`)
-	query := fmt.Sprintf(`query ChannelInfo($user_id: string){
-				var(func: has(ch_name)) @filter(%s) {
-                    totalCountVar as count(uid)
-                }
-				channelInfo(func: has(ch_name), first: %v, offset: %v) @filter(%s) {
-					ch_uuid
-					ch_icon
-					ch_name
-					ch_created_at
-					ch_updated_at
-					ch_deleted_at
-					ch_private
-					ch_created_by {
-						user_name
-						user_uuid
-					}
-					ch_posts @filter(not gt(post_deleted_at, "1970-01-01T00:00:00Z")) (orderdesc: post_created_at, first: 1) {
-					  post_text
-					  post_created_at
-					  post_by {
-						user_uuid
-						user_name
-						user_full_name
-						is_bot
-					  }
-					post_attachments {
-						attachment_file_name
-					}
-					}
-			  	}
-				totalCount() {
-                    count: sum(val(totalCountVar))
-                }
-			}`, filter, firstVal, offsetVal, filter)
-
-	dgraphChannels, totalCount, err = dgraphModels.GetDgraphChannelsInfoAndCount(ctx, query, variables)
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"domain/GetAllActiveChannelListWithLatestPost Failed to get channel from dgraph err: %+v",
-			err,
-		)
-		return
-	}
-
-	return
-}
-
-func GetActiveChannelListWithLatestPostWithUserIdAndSearchText(ctx context.Context, userUUID string, searchText string, pageIndex int, pageSize int) (dgraphChannels []*dgraphStruct.DgraphChannel, totalCount int64, err error) {
-	offset := pageIndex * pageSize
-	firstVal := strconv.Itoa(pageSize)
-	offsetVal := strconv.Itoa(offset)
-
-	variables := make(map[string]string)
-	variables["$user_id"] = userUUID
-	filter := fmt.Sprintf(`(uid_in(~user_channels, $user_id) OR not eq(ch_private, true)) AND regexp(ch_name,  /.*%s.*/i) AND not gt(ch_deleted_at, "1970-01-01T00:00:00Z")`, searchText)
-	query := fmt.Sprintf(`query ChannelInfo($user_id: string){
-				var(func: has(ch_name)) @filter(%s) {
-                    totalCountVar as count(uid)
-                }
-				channelInfo(func: has(ch_name), first: %v, offset: %v) @filter(%s) {
-					ch_uuid
-					ch_icon
-					ch_name
-					ch_created_at
-					ch_updated_at
-					ch_deleted_at
-					ch_private
-					ch_created_by {
-						user_name
-						user_uuid
-					}
-					ch_posts @filter(not gt(post_deleted_at, "1970-01-01T00:00:00Z")) (orderdesc: post_created_at, first: 1) {
-					  post_text
-					  post_created_at
-					  post_by {
-						user_uuid
-						user_name
-						user_full_name
-						is_bot
-					  }
-					post_attachments {
-						attachment_file_name
-					}
-					}
-			  	}
-				totalCount() {
-                    count: sum(val(totalCountVar))
-                }
-			}`, filter, firstVal, offsetVal, filter)
-
-	dgraphChannels, totalCount, err = dgraphModels.GetDgraphChannelsInfoAndCount(ctx, query, variables)
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"domain/GetActiveChannelListWithLatestPostWithUserIdAndSearchText Failed to get channel from dgraph err: %+v",
-			err,
-		)
-		return
-	}
-
-	return
-}
-
-func GetChannelListWithLatestPostWithUserIdAndSearchText(ctx context.Context, userUUID string, searchText string, pageIndex int, pageSize int) (dgraphChannels []*dgraphStruct.DgraphChannel, totalCount int64, err error) {
-
-	offset := pageIndex * pageSize
-	firstVal := strconv.Itoa(pageSize)
-	offsetVal := strconv.Itoa(offset)
-
-	variables := make(map[string]string)
-	variables["$user_id"] = userUUID
-	filter := fmt.Sprintf(`(uid_in(~user_channels, $user_id) OR not eq(ch_private, true)) AND regexp(ch_name,  /.*%s.*/i)`, searchText)
-	query := fmt.Sprintf(`query ChannelInfo($user_id: string){
-				var(func: has(ch_name)) @filter(%s) {
-                    totalCountVar as count(uid)
-                }
-				channelInfo(func: has(ch_name), first: %v, offset: %v) @filter(%s) {
-					ch_uuid
-					ch_icon
-					ch_name
-					ch_created_at
-					ch_updated_at
-					ch_deleted_at
-					ch_private
-					ch_created_by {
-						user_name
-						user_uuid
-					}
-					ch_posts @filter(not gt(post_deleted_at, "1970-01-01T00:00:00Z")) (orderdesc: post_created_at, first: 1) {
-					  post_text
-					  post_created_at
-					  post_by {
-						user_uuid
-						user_name
-						user_full_name
-						is_bot
-					  }
-					post_attachments {
-						attachment_file_name
-					}
-					}
-			  	}
-				totalCount() {
-                    count: sum(val(totalCountVar))
-                }
-			}`, filter, firstVal, offsetVal, filter)
-
-	dgraphChannels, totalCount, err = dgraphModels.GetDgraphChannelsInfoAndCount(ctx, query, variables)
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"domain/GetChannelListWithLatestPostWithUserIdAndSearchText Failed to get channel from dgraph err: %+v",
-			err,
-		)
-		return
-	}
-
-	return
-}
-
-func GetUserArchivedChannelListWithLatestPost(ctx context.Context, userDgraphId string, lastSeenTimestamps map[string]int, pageIndex int, pageSize int) (dgraphChannels []*dgraphStruct.DgraphChannel, totalCount int64, err error) {
-
-	offset := pageIndex * pageSize
-	firstVal := strconv.Itoa(pageSize)
-	offsetVal := strconv.Itoa(offset)
-
-	variables := make(map[string]string)
-	variables["$user_id"] = userDgraphId
-
-	query := fmt.Sprintf(`query ChannelInfo($user_id: string){
-			    # The reader's own channels, from their node, not every channel's.
-			    var(func: uid($user_id)) {
-					mine as user_channels @filter(has(ch_uuid) AND gt(ch_deleted_at, "1970-01-01T00:00:00Z"))
-				}
-			    var(func: uid(mine)) {
-                    totalCountVar as count(uid)
-                }
-				channelInfo(func: uid(mine), first: %v, offset: %v) {
-					ch_uuid
-					ch_icon
-					ch_name
-					ch_created_at
-					ch_updated_at
-					ch_deleted_at
-					ch_private
-					# Whether the reader may restore it: its admins (and workspace admins) can.
-					ch_is_admin: count(ch_moderators @filter(uid($user_id)))
-					ch_created_by {
-						user_name
-						user_uuid
-					}
-					ch_posts @filter(not gt(post_deleted_at, "1970-01-01T00:00:00Z")) (orderdesc: post_created_at, first: 1) {
-					  post_text
-					  post_created_at
-					  post_by {
-						user_uuid
-						user_name
-						user_full_name
-						is_bot
-					  }
-						post_attachments {
-							attachment_file_name
-						}
-					}
-			  	}
-				totalCount() {
-                    count: sum(val(totalCountVar))
-                }
-			}`, firstVal, offsetVal)
-
-	dgraphChannels, totalCount, err = dgraphModels.GetDgraphChannelsInfoAndCount(ctx, query, variables)
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"domain/GetUserArchivedChannelListWithLatestPost Failed to get user in dgraph err: %+v",
-			err,
-		)
-		return
-	}
-
-	return
-}
-
-func GetUserActiveChannelListWithLatestPost(ctx context.Context, userDgraphId string, lastSeenTimestamps map[string]int, pageIndex int, pageSize int) (dgraphChannels []*dgraphStruct.DgraphChannel, totalCount int64, err error) {
-	offset := pageIndex * pageSize
-	firstVal := strconv.Itoa(pageSize)
-	offsetVal := strconv.Itoa(offset)
-
-	variables := make(map[string]string)
-	variables["$user_id"] = userDgraphId
-
-	query := fmt.Sprintf(`query ChannelInfo($user_id: string){
-				# The reader's own channels, from their node, not every channel's.
-				var(func: uid($user_id)) {
-					mine as user_channels @filter(has(ch_uuid) AND not gt(ch_deleted_at, "1970-01-01T00:00:00Z"))
-				}
-				var(func: uid(mine)) {
-                    totalCountVar as count(uid)
-                }
-				channelInfo(func: uid(mine), first: %v, offset: %v) {
-					ch_uuid
-					ch_icon
-					ch_name
-					ch_created_at
-					ch_updated_at
-					ch_deleted_at
-					ch_private
-					ch_created_by {
-						user_name
-						user_uuid
-					}
-					ch_posts @filter(not gt(post_deleted_at, "1970-01-01T00:00:00Z")) (orderdesc: post_created_at, first: 1) {
-					  post_text
-					  post_created_at
-					  post_by {
-						user_uuid
-						user_name
-						user_full_name
-						is_bot
-					  }
-						post_attachments {
-							attachment_file_name
-						}
-					}
-			  	}
-				totalCount() {
-                    count: sum(val(totalCountVar))
-                }
-			}`, firstVal, offsetVal)
-
-	dgraphChannels, totalCount, err = dgraphModels.GetDgraphChannelsInfoAndCount(ctx, query, variables)
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"domain/GetUserActiveChannelListWithLatestPost Failed to get user in dgraph err: %+v",
 			err,
 		)
 		return

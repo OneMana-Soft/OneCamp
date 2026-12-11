@@ -16,7 +16,9 @@ import (
 )
 
 type decideWorld struct {
-	a       *model.Approval
+	a *model.Approval
+	// own is the requests clients' answers made of their own (clientVerdict).
+	own     []*model.Approval
 	moved   []string
 	said    []string
 	told    []string

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	formDomain "github.com/akashc777/OneCamp/domain/Form"
 	"github.com/akashc777/OneCamp/models/pgexec"
 	softDelete "github.com/akashc777/OneCamp/models/postgres/SoftDelete"
 	"github.com/google/uuid"
@@ -56,7 +57,7 @@ type Submission struct {
 // A table's own form has no project: it reads as uuid.Nil.
 const columns = `f.id, COALESCE(f.project_uuid, '00000000-0000-0000-0000-000000000000'::uuid), f.token, f.title, f.description, f.fields, f.title_field, f.priority,
 	f.assignee_uuid, f.active, f.confirmation, f.target_table, f.redirect_url, f.cover_id, f.logo_id, f.created_by, f.updated_at,
-	(SELECT COUNT(*) FROM form_submissions s WHERE s.form_id = f.id)`
+	(SELECT COUNT(*) FROM form_submissions s WHERE s.form_id = f.id AND (s.task_uuid IS NOT NULL OR s.row_id IS NOT NULL))`
 
 func scan(row pgexec.Row) (*Form, error) {
 	var f Form
@@ -210,9 +211,48 @@ func Record(ctx context.Context, form uuid.UUID, task, row *uuid.UUID, answers j
 		`INSERT INTO form_submissions (form_id, task_uuid, row_id, answers) VALUES ($1, $2, $3, $4) RETURNING id`, form, task, row, []byte(answers))
 }
 
-// Latest is a form's newest submissions, at most n.
+// SubmissionsLockKey names the transaction lock a form's submissions are
+// counted against its hourly cap and claimed under.
+func SubmissionsLockKey(form uuid.UUID) string { return "form_submissions:" + form.String() }
+
+// ClaimSubmission keeps a submission's answers, with no task or row yet, when
+// count (of the form's submissions this hour) is under limit, and answers its
+// id and whether there was room. The count and the insert hold the form's lock
+// (pgexec.Capped): two submissions at once can't each see room for the last
+// place. The claim is the submission's place under the cap while its task or
+// row is made; Keep links what was made, Unclaim gives the place back. Until
+// then (or for good, if its server stops between) it counts only against its
+// hour's cap: the form's lists and its count of answers skip it.
+func ClaimSubmission(ctx context.Context, form uuid.UUID, limit int, count func(context.Context) (int, error), answers json.RawMessage) (uuid.UUID, bool, error) {
+	var id uuid.UUID
+	room, err := pgexec.Capped(ctx, SubmissionsLockKey(form), limit, count, func(ctx context.Context) error {
+		var err error
+		id, err = Record(ctx, form, nil, nil, answers)
+		return err
+	})
+	return id, room, err
+}
+
+// Keep links claimed submission id to the task it made or the row it added,
+// with its answers as they were filed (a file answer's names, which the claim
+// came before).
+func Keep(ctx context.Context, id uuid.UUID, task, row *uuid.UUID, answers json.RawMessage) error {
+	_, err := pgexec.Exec(ctx, formDomain.KeepSubmission, id, task, row, []byte(answers))
+	return err
+}
+
+// Unclaim takes back claimed submission id, which made no task or row: its
+// place under the form's hourly cap is free again.
+func Unclaim(ctx context.Context, id uuid.UUID) error {
+	_, err := pgexec.Exec(ctx, formDomain.UnclaimSubmission, id)
+	return err
+}
+
+// Latest is a form's newest submissions that made their task or row (a claim
+// still making one is not yet an answer to list), at most n.
 func Latest(ctx context.Context, form uuid.UUID, n int) ([]Submission, error) {
-	out, err := pgexec.Query(ctx, `SELECT id, task_uuid, row_id, answers, created_at FROM form_submissions WHERE form_id = $1 ORDER BY created_at DESC LIMIT $2`,
+	out, err := pgexec.Query(ctx, `SELECT id, task_uuid, row_id, answers, created_at FROM form_submissions
+		WHERE form_id = $1 AND (task_uuid IS NOT NULL OR row_id IS NOT NULL) ORDER BY created_at DESC LIMIT $2`,
 		func(r pgexec.Row) (Submission, error) {
 			var s Submission
 			err := r.Scan(&s.Id, &s.TaskUUID, &s.RowID, &s.Answers, &s.CreatedAt)
@@ -224,8 +264,8 @@ func Latest(ctx context.Context, form uuid.UUID, n int) ([]Submission, error) {
 	return out, err
 }
 
-// CountSince is how many submissions a form took since a moment: the brake
-// on a form being flooded.
+// CountSince is how many submissions a form took since a moment, claims
+// (ClaimSubmission) among them: the brake on a form being flooded.
 func CountSince(ctx context.Context, form uuid.UUID, since time.Time) (int, error) {
 	return pgexec.Scalar[int](ctx, `SELECT COUNT(*) FROM form_submissions WHERE form_id = $1 AND created_at > $2`, form, since)
 }

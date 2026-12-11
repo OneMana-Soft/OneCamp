@@ -210,9 +210,12 @@ func notesAsText(e *models.Event) string {
 // guest as its one attendee, with their answer. conference is the event's
 // call's plain link (no key: a calendar file is shared and synced), "" for none.
 func (s *service) calendarFile(ctx context.Context, method string, e *models.Event, guest models.Attendee, organiser ICS.Address, seq int, now time.Time, conference string) ([]byte, error) {
-	attendee := ICS.Attendee{Address: ICS.Address{Name: guest.Name, Email: guest.Email}, Optional: guest.Role == roleOptional,
-		PartStat: partStatOf(guest.Response), RSVP: guest.Response == responseNeedsAction}
 	base := func(row *models.Event) ICS.Event {
+		// The guest's answer as it stands for this VEVENT's own row (V-816):
+		// an occurrence moved on its own awaits, as the export says.
+		g := standingAnswer(row, guest)
+		attendee := ICS.Attendee{Address: ICS.Address{Name: g.Name, Email: g.Email}, Optional: g.Role == roleOptional,
+			PartStat: partStatOf(g.Response), RSVP: g.Response == responseNeedsAction}
 		ev := ICS.Event{UID: e.ICalUID, Sequence: seq, Stamp: now, Summary: row.Title, Description: plainNotes(row), Location: row.Location,
 			Organizer: organiser, Attendees: []ICS.Attendee{attendee}, Transparent: row.Transparency == transparencyTransparent, Conference: conference}
 		if conference != "" && !strings.Contains(ev.Description, conference) {

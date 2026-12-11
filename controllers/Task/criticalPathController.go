@@ -127,7 +127,9 @@ func ProjectForecasts(w http.ResponseWriter, r *http.Request) {
 
 // TaskImpact handles GET /task/{task_uuid}/impact?start=&due=&tz=: what moving
 // the task to those dates would push along, before the move is made. Nothing
-// is written. For whoever may change the task.
+// is written. For whoever may move the task: it asks what the move asks of it
+// (NeedSetDates, planMove), so its assignee who comments on the project sees
+// her move first (P1-AW); what it would push keeps its own need.
 func TaskImpact(w http.ResponseWriter, r *http.Request) {
 	user, signedIn := httpx.MustUser(w, r)
 	if !signedIn {
@@ -140,11 +142,15 @@ func TaskImpact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	task, err := business.GetDgraphBasicTaskInfo(ctx, taskUUID.String(), user.UserDgraphInfo.Uid)
-	if err != nil || task == nil || task.Uuid == "" || task.Project == nil {
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "task", "controllers/TaskImpact")
+		return
+	}
+	if task == nil || task.Uuid == "" || task.Project == nil {
 		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "Task not found"})
 		return
 	}
-	if !projectaccess.AllowTask(w, r, task, workAccess.NeedEditTask) {
+	if !projectaccess.AllowTask(w, r, task, workAccess.NeedSetDates) {
 		return
 	}
 	q := r.URL.Query()

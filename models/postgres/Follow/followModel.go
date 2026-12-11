@@ -9,8 +9,10 @@ import (
 	"errors"
 	"time"
 
+	followDomain "github.com/akashc777/OneCamp/domain/Follow"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
+	"github.com/akashc777/OneCamp/models/pgexec"
 	"github.com/google/uuid"
 )
 
@@ -115,9 +117,9 @@ func FollowModes(ctx context.Context, kind, resourceUUID string) (map[string]str
 	return out, rows.Err()
 }
 
-// ForgetResources removes every follow, notice and mention of these things,
-// and the record of their mentions' first keeping, for when they are gone for
-// good: a batch of names at a time (a whole table's rows go at once). Each
+// ForgetResources removes every follow and notice of these things, for when
+// they are gone for good (a doc's mentions are on its Mention node in the
+// graph, which stays as a deleted post's does): a batch of names at a time (a whole table's rows go at once). Each
 // table is tried on its own.
 func ForgetResources(ctx context.Context, kind string, resourceUUIDs []string) error {
 	var first error
@@ -141,8 +143,6 @@ func forgetResources(ctx context.Context, kind string, resourceUUIDs []string) e
 	for _, q := range []string{
 		`DELETE FROM resource_follows WHERE resource_kind = $1 AND resource_uuid = ANY($2)`,
 		`DELETE FROM resource_notices WHERE resource_kind = $1 AND resource_uuid = ANY($2)`,
-		`DELETE FROM resource_mentions WHERE resource_kind = $1 AND resource_uuid = ANY($2)`,
-		`DELETE FROM resource_mention_syncs WHERE resource_kind = $1 AND resource_uuid = ANY($2)`,
 	} {
 		if _, err := postgresInit.DBConn.SqlDB.ExecContext(c, q, kind, resourceUUIDs); err != nil {
 			helpers.LogErrorWithContext(ctx, "models/Follow ForgetResources err: %+v", err)
@@ -152,4 +152,38 @@ func forgetResources(ctx context.Context, kind string, resourceUUIDs []string) e
 		}
 	}
 	return first
+}
+
+// FollowersOfMany is, for each of many things of one kind, who follows it with
+// the mode given (by person, in no order): one read for them all. A thing
+// nobody follows so is left out.
+func FollowersOfMany(ctx context.Context, kind string, resourceUUIDs []string, mode string) (map[string][]string, error) {
+	out := map[string][]string{}
+	if len(resourceUUIDs) == 0 {
+		return out, nil
+	}
+	type follow struct{ res, who string }
+	got, err := pgexec.Query(ctx, followDomain.FollowersOfMany, func(r pgexec.Row) (follow, error) {
+		var f follow
+		err := r.Scan(&f.res, &f.who)
+		return f, err
+	}, kind, pgexec.Array(resourceUUIDs), mode)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range got {
+		out[f.res] = append(out[f.res], f.who)
+	}
+	return out, nil
+}
+
+// MoveThreadChoices moves the chat-thread follow choices made before they were
+// resource_follows rows (followDomain.MoveThreadChoices), and says how many
+// it wrote: none on a second run, and none over a choice made since.
+func MoveThreadChoices(ctx context.Context) (int64, error) {
+	n, err := pgexec.Exec(ctx, followDomain.MoveThreadChoices)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "models/Follow MoveThreadChoices err: %+v", err)
+	}
+	return n, err
 }

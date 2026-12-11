@@ -13,14 +13,19 @@ package Calendar
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
 	"strings"
+	"time"
 
 	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
 	userDomain "github.com/akashc777/OneCamp/domain/User"
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
+	userDgraphModels "github.com/akashc777/OneCamp/models/dgraph/User"
 	bookingModel "github.com/akashc777/OneCamp/models/postgres/Booking"
+	model "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/google/uuid"
 )
 
@@ -47,9 +52,7 @@ func checkTeam(in PageInput) (string, []uuid.UUID, error) {
 			return "", nil, &AvailabilityError{Msg: "Only a team page has hosts: make it a team page, or take its hosts off."}
 		}
 		return teamSolo, nil, nil
-	case teamCollective:
-	case teamRoundRobin:
-		return "", nil, &AvailabilityError{Msg: "Round robin pages aren't open yet. Make it a team page where every host meets the guest."}
+	case teamCollective, teamRoundRobin:
 	default:
 		return "", nil, &AvailabilityError{Msg: "A page is yours alone or a team's."}
 	}
@@ -68,7 +71,7 @@ func checkTeam(in PageInput) (string, []uuid.UUID, error) {
 	if len(hosts) > maxHosts {
 		return "", nil, &AvailabilityError{Msg: fmt.Sprintf("A team page has up to %d hosts besides you.", maxHosts)}
 	}
-	return teamCollective, hosts, nil
+	return mode, hosts, nil
 }
 
 // pageKeptFrom is the owner's stored page when an update leaves out its team
@@ -122,8 +125,8 @@ func checkHosts(ctx context.Context, owner uuid.UUID, hosts []uuid.UUID) error {
 	return nil
 }
 
-// hostsOf is pages' host rows with their names: one read of the rows, one of
-// the names.
+// hostsOf is pages' host rows with their names and who of them has left the
+// workspace (named): one read of the rows, one of the people.
 func hostsOf(ctx context.Context, pages []uuid.UUID) ([]bookingModel.Host, error) {
 	hosts, err := bookingModel.HostsOfPages(ctx, pages)
 	if err != nil || len(hosts) == 0 {
@@ -133,14 +136,46 @@ func hostsOf(ctx context.Context, pages []uuid.UUID) ([]bookingModel.Host, error
 	for _, h := range hosts {
 		ids = append(ids, h.UserId.String())
 	}
-	names, err := namesOf(ctx, ids)
+	people, err := userDomain.GetPeopleByUUIDs(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
+	return named(hosts, people), nil
+}
+
+// named is hosts with each one's name from people, and Departed for one who
+// has left the workspace or isn't found (departed, CR-517 F1). Pure.
+func named(hosts []bookingModel.Host, people []*dgraphStruct.DgraphUser) []bookingModel.Host {
+	byID := firstNodes(people)
 	for i := range hosts {
-		hosts[i].Name = names[hosts[i].UserId.String()]
+		p := byID[hosts[i].UserId.String()]
+		if p != nil {
+			hosts[i].Name = bookingOwnerName(p)
+		}
+		hosts[i].Departed = departed(p)
 	}
-	return hosts, nil
+	return hosts
+}
+
+// firstNodes is people by uuid: a person's own node comes first, an import's
+// later copies are not read. Pure.
+func firstNodes(people []*dgraphStruct.DgraphUser) map[string]*dgraphStruct.DgraphUser {
+	byID := make(map[string]*dgraphStruct.DgraphUser, len(people))
+	for _, p := range people {
+		if p == nil {
+			continue
+		}
+		if _, seen := byID[p.Uuid]; !seen {
+			byID[p.Uuid] = p
+		}
+	}
+	return byID
+}
+
+// departed is whether a person as read (nil: not found) has left the
+// workspace, as bookingHost reads them. Pure.
+func departed(p *dgraphStruct.DgraphUser) bool {
+	return p == nil || helpers.IsSoftDeleted(p.DeletedAt)
 }
 
 // namesOf is each person's display name by uuid, in one read.
@@ -155,11 +190,12 @@ func namesOf(ctx context.Context, ids []string) (map[string]string, error) {
 	return out, err
 }
 
-// accepted is the hosts whose time counts: they accepted and haven't left.
+// accepted is the hosts whose time counts: they accepted and haven't left the
+// page nor the workspace (Departed).
 func accepted(hosts []bookingModel.Host) []bookingModel.Host {
 	out := []bookingModel.Host{}
 	for _, h := range hosts {
-		if h.State == bookingModel.HostAccepted {
+		if h.State == bookingModel.HostAccepted && !h.Departed {
 			out = append(out, h)
 		}
 	}
@@ -167,8 +203,12 @@ func accepted(hosts []bookingModel.Host) []bookingModel.Host {
 }
 
 // people is whose calendars the page's free time is cut from: its owner,
-// then every host who accepted.
+// then every host who accepted (a round-robin page's pool, in turn order); a
+// move's, its booking's own people alone (only).
 func (l *livePage) people() []string {
+	if l.only != nil {
+		return l.only
+	}
 	out := []string{l.page.UserId.String()}
 	for _, h := range accepted(l.hosts) {
 		out = append(out, h.UserId.String())
@@ -188,13 +228,15 @@ func (l *livePage) hostNames() []string {
 	return out
 }
 
-// teamBusy is when any of people is busy, read is each one's. Each person is
+// busyRead is one person's busy time, read for a page's answer.
+type busyRead func(ctx context.Context, who string) (Busy, error)
+
+// readEach is each of people's busy time and its read's error. Each person is
 // one provider call (their own calendars, their own Google token: no read
 // spans two people's), so the calls run side by side, at most teamBusyReads
-// at once, under one timeout from ctx (CR-452 F4). A calendar that can't be
-// read makes the whole answer read in part; a read that fails, or never
-// answers, fails it.
-func teamBusy(ctx context.Context, people []string, read func(ctx context.Context, who string) (Busy, error)) (Busy, error) {
+// at once, under one timeout from ctx (CR-452 F4); a read that never answers
+// is ErrCalendarUnread.
+func readEach(ctx context.Context, people []string, read busyRead) ([]Busy, []error) {
 	ctx, cancel := context.WithTimeout(ctx, teamBusyTimeout)
 	defer cancel()
 	each := make([]Busy, len(people))
@@ -206,6 +248,17 @@ func teamBusy(ctx context.Context, people []string, read func(ctx context.Contex
 	helpers.EachBounded("calendar.team-busy", at, teamBusyReads, func(i int) {
 		each[i], errs[i] = read(ctx, people[i])
 	})
+	return each, errs
+}
+
+// teamBusy is when any of people is busy: a solo or a collective page's, all
+// of whom meet the guest. Any one read that fails, or never answers, fails
+// the whole answer; anyone's Google calendar that can't be read marks it
+// GoogleUnread, which a booking or a move refuses (ErrCalendarUnread) and a
+// public page shows but never keeps. A round-robin page reads each person
+// alone instead (freeSlotsOf).
+func teamBusy(ctx context.Context, people []string, read busyRead) (Busy, error) {
+	each, errs := readEach(ctx, people, read)
 	var all Busy
 	for i, b := range each {
 		if errs[i] != nil {
@@ -313,4 +366,209 @@ func tellInvited(ctx context.Context, p *bookingModel.Page, owner *dgraphStruct.
 		HostUUIDs: hosts, OwnerName: name, PageID: p.Id.String(),
 		PageTitle: p.Title, InvitedAt: p.UpdatedAt,
 	})
+}
+
+// freeSet is free slots and whose they are.
+type freeSet struct {
+	who   []string
+	slots []Interval
+}
+
+// together is whether l's people are free only when all of them are, an
+// unread calendar refusing: a solo or a collective page's, and a move that
+// checks several people (a collective booking's on a page since switched to
+// round robin, CR-518 F2). A round-robin pool, and a round-robin booking's
+// host alone, are each read alone.
+func (l *livePage) together() bool {
+	return l.page.TeamMode != teamRoundRobin || len(l.only) > 1
+}
+
+// freeSlotsOf is the page's free slots in from..to by its people's busy time
+// (read): together, one set, everyone's at once; else one per pool member,
+// theirs. partial is an answer read without someone's calendar: a pool
+// leaves that person out (the rest still answer; nobody readable is
+// ErrCalendarUnread), together is GoogleUnread.
+func (l *livePage) freeSlotsOf(ctx context.Context, read busyRead, from, to, now time.Time) ([]freeSet, bool, error) {
+	people := l.people()
+	if l.together() {
+		busy, err := teamBusy(ctx, people, read)
+		if err != nil {
+			return nil, false, err
+		}
+		return []freeSet{{who: people, slots: FreeSlots(busy.Intervals, from, to, l.hours, l.rules(now))}}, busy.GoogleUnread, nil
+	}
+	each, errs := readEach(ctx, people, read)
+	out := make([]freeSet, 0, len(people))
+	var unread []string
+	for i, b := range each {
+		if errs[i] != nil || b.GoogleUnread {
+			unread = append(unread, people[i])
+			continue
+		}
+		out = append(out, freeSet{who: people[i : i+1], slots: FreeSlots(MergeBusy(b.Intervals), from, to, l.hours, l.rules(now))})
+	}
+	if len(unread) > 0 {
+		helpers.LogErrorWithContext(ctx, "business/Calendar/freeSlotsOf page %s: %d of %d calendars unread, left out: %v", l.page.Id, len(unread), len(people), unread)
+	}
+	if len(out) == 0 {
+		return nil, true, ErrCalendarUnread
+	}
+	return out, len(unread) > 0, nil
+}
+
+// freeAt is who of the page's people is free for start..end, read now, in
+// their order: together, everyone; else those of the pool free then. own is
+// the event a move moves, left out of everyone's busy time. Nobody free is
+// "just taken".
+func (l *livePage) freeAt(ctx context.Context, start, end, now time.Time, own *dgraphStruct.DgraphEvent) ([]string, error) {
+	if slotChecking != nil {
+		slotChecking()
+	}
+	from, to := start.Add(-time.Hour), end.Add(time.Hour)
+	sets, partial, err := l.freeSlotsOf(ctx, func(ctx context.Context, who string) (Busy, error) {
+		return readBusy(ctx, who, from.Add(-24*time.Hour), to.Add(24*time.Hour), BusyOptions{Except: own})
+	}, from, to, now)
+	if err != nil {
+		return nil, err
+	}
+	// Time a calendar couldn't be read for is never free to everyone at once.
+	if partial && l.together() {
+		return nil, ErrCalendarUnread
+	}
+	var free []string
+	for _, set := range sets {
+		for _, s := range set.slots {
+			if s.Start.Equal(start) {
+				free = append(free, set.who...)
+				break
+			}
+		}
+	}
+	if len(free) == 0 {
+		return nil, &AvailabilityError{Msg: "That time was just taken. Pick another."}
+	}
+	return free, nil
+}
+
+// slotsOf is every slot of sets, each start once, in order. Pure.
+func slotsOf(sets []freeSet) []Interval {
+	var all []Interval
+	for _, set := range sets {
+		all = append(all, set.slots...)
+	}
+	if len(sets) < 2 {
+		return all
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Start.Before(all[j].Start) })
+	out := all[:0]
+	for _, s := range all {
+		if len(out) == 0 || !out[len(out)-1].Start.Equal(s.Start) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// nextInTurn is whose turn a round-robin booking is, of free (in pool order:
+// owner, then hosts by invite): whoever was never booked live on the page
+// goes first, then whoever's newest live booking is oldest; a tie goes to
+// the earlier in free. Someone whose live booking overlaps the slot is out
+// (turns, the page's, read under its lock). Pure.
+func nextInTurn(free []uuid.UUID, turns []bookingModel.Turn) (uuid.UUID, bool) {
+	newest := make(map[uuid.UUID]bookingModel.Turn, len(turns))
+	for _, t := range turns {
+		newest[t.UserId] = t
+	}
+	var who uuid.UUID
+	var at time.Time
+	found := false
+	for _, f := range free {
+		var when time.Time // never booked: before anyone
+		if t, ok := newest[f]; ok {
+			if t.Clash {
+				continue
+			}
+			when = t.Newest
+		}
+		if !found || when.Before(at) {
+			who, at, found = f, when, true
+		}
+	}
+	return who, found
+}
+
+// pool is a round-robin page's Pool of free at a slot (nil for any other
+// page): Reserve's, or a move's with its host alone.
+func (l *livePage) pool(free []string) (*bookingModel.Pool, error) {
+	if l.page.TeamMode != teamRoundRobin {
+		return nil, nil
+	}
+	ids := make([]uuid.UUID, 0, len(free))
+	for _, f := range free {
+		id, err := uuid.Parse(f)
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return &bookingModel.Pool{Owner: l.page.UserId, Free: ids, Pick: nextInTurn}, nil
+}
+
+// bookingPeople is booking b's own people, never page p's mode or hosts now
+// (CR-452 NB2, CR-518 F1b and NB1), who organises its meeting (its host, or
+// p's owner) first. told is everyone on its event ev (nil: unread), whom a
+// move and a cancel tell; checked is whose free time a move checks: a
+// booking's with a host of its own (round robin), that host alone, else
+// everyone on ev still in the workspace (in: onEvent's read of them; not
+// departed), even one who has since left p or whatever p's mode is now. Pure.
+func bookingPeople(p *bookingModel.Page, b *bookingModel.Booking, ev *dgraphStruct.DgraphEvent, in []*dgraphStruct.DgraphUser) (checked, told []string) {
+	lead := p.UserId.String()
+	if b.HostId != nil {
+		lead, in = b.HostId.String(), nil
+	}
+	checked, told = []string{lead}, []string{lead}
+	if ev == nil {
+		return checked, told
+	}
+	stays := firstNodes(in)
+	seen := map[string]bool{lead: true}
+	for _, x := range ev.Participants {
+		if x == nil || seen[x.Uuid] {
+			continue
+		}
+		seen[x.Uuid] = true
+		told = append(told, x.Uuid)
+		if !departed(stays[x.Uuid]) {
+			checked = append(checked, x.Uuid)
+		}
+	}
+	return checked, told
+}
+
+// onEvent is everyone on hostless booking b's event ev as read, for
+// bookingPeople to check those still in the workspace: one read, none for a
+// booking with a host of its own or an unread event.
+func onEvent(ctx context.Context, b *bookingModel.Booking, ev *dgraphStruct.DgraphEvent) ([]*dgraphStruct.DgraphUser, error) {
+	if b.HostId != nil || ev == nil {
+		return nil, nil
+	}
+	return userDomain.GetPeopleByUUIDs(ctx, eventPeople(ev))
+}
+
+// bookingHost is who booking b is with: its host's account and the name its
+// guest knows them by, or with no host the page owner's (owner, name). Every
+// confirmation, token view, guest mail and reminder names them. One read for
+// a host; a host who has left the workspace is ErrNoPage.
+func bookingHost(ctx context.Context, owner *model.UserInfo, name string, b *bookingModel.Booking) (*model.UserInfo, string, error) {
+	if b.HostId == nil {
+		return owner, name, nil
+	}
+	du, err := userDomain.GetDgraphUserInfoByUUID(ctx, b.HostId.String())
+	if err != nil && !errors.Is(err, userDgraphModels.ErrNotFound) {
+		return nil, "", err
+	}
+	if du == nil || helpers.IsSoftDeleted(du.DeletedAt) {
+		return nil, "", ErrNoPage
+	}
+	return &model.UserInfo{UserPostgresInfo: model.User{Id: *b.HostId}, UserDgraphInfo: *du}, bookingOwnerName(du), nil
 }

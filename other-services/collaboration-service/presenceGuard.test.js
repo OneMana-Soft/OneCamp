@@ -29,7 +29,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { FakeBackend, FakeRedis, TestClient, ended, startServer, until, sleep } from './testkit.js'
-import { personOf } from './presenceGuard.js'
+import { AI_SPOTS, CHAT_BURST, CHAT_MAX, CHAT_WINDOW_MS, SELECTED_MAX, chatText as chatTextOf, pacedChat, personOf } from './presenceGuard.js'
 
 const BOARD_ID = '5b0f7a52-3c1e-4d8a-9f6b-2a7c4e1d9b30'
 const BOARD = `board:${BOARD_ID}`
@@ -515,6 +515,94 @@ test("one socket carrying a board and a doc speaks for each doc's own client, an
         riding: [doc],
         moves: [board2, doc2].map((again, i) => ({ again, hears: sam[again.name], heard: (n) => heard([board, doc][i], n), said })),
     })
+})
+
+// miro-20: a cursor chat, a selection and the board AI's cursor ride in presence, in their shape and caps.
+test("a cursor chat, a selection and the AI's cursor pass in their shape: a member's all three, a drawing guest's chat and selection, a reader's no AI cursor, a looking guest's nothing", async () => {
+    const { open } = await room()
+    const sam = await open(SAM)
+    const maya = await open(MAYA)
+    const kai = await open(CALL_GUEST, 'edit')
+    const ann = await open(LINK_GUEST)
+    const long = 'a\u0007b <b>bold</b>\n' + 'x'.repeat(200)
+    const live = {
+        chat: { id: 'c1', text: long, colour: 'red' },
+        selected: ['e1', 7, 'x'.repeat(65), 'e2', ...Array.from({ length: 150 }, (_, i) => `n${i}`)],
+        ai: { id: 'a1', spots: [{ x: 1, y: 2, note: 'hi' }, { x: 'far', y: 0 }, ...Array.from({ length: 12 }, (_, i) => ({ x: i, y: i }))] },
+    }
+    maya.presence({ user: {}, pointer: { x: 1, y: 1 }, ...live })
+    kai.presence({ user: {}, pointer: { x: 2, y: 2 }, ...live })
+    ann.presence({ user: {}, pointer: { x: 3, y: 3 }, ...live })
+    await until(() => ['chat', 'ai'].every((f) => sam.others.get(maya.doc.clientID)?.[f]) && sam.others.get(kai.doc.clientID)?.chat && sam.others.get(ann.doc.clientID)?.user, 3000, 'Sam hears all three')
+
+    const words = chatTextOf(long)
+    assert.equal([...words].length, CHAT_MAX)
+    assert.equal(words.startsWith('a b <b>bold</b> xxx'), true)
+    const m = sam.others.get(maya.doc.clientID)
+    assert.deepEqual(m.chat, { id: 'c1', text: words })
+    assert.deepEqual(m.selected, ['e1', 'e2', ...Array.from({ length: SELECTED_MAX - 2 }, (_, i) => `n${i}`)])
+    assert.deepEqual(m.ai, { id: 'a1', spots: [{ x: 1, y: 2 }, ...Array.from({ length: AI_SPOTS - 1 }, (_, i) => ({ x: i, y: i }))] })
+
+    // A guest who draws: their chat and selection, in shape, under the call's name for them; never an AI cursor.
+    const k = sam.others.get(kai.doc.clientID)
+    assert.deepEqual(Object.keys(k).sort(), ['chat', 'pointer', 'selected', 'user'])
+    assert.equal(k.user.name, 'Kai Lin (guest)')
+    assert.deepEqual(k.chat, { id: 'c1', text: words })
+    // A guest who may only look: who they are, and nothing they say.
+    assert.deepEqual(Object.keys(sam.others.get(ann.doc.clientID)), ['user'])
+
+    // Out of shape says nothing: a chat without words, a selection that isn't a list, an AI cursor with no place.
+    maya.presence({ user: {}, chat: { id: 'c2', text: ' \u0000 ' }, selected: 'e1', ai: { id: 'a2', spots: [{ x: null, y: 1 }] } })
+    await until(() => sam.others.get(maya.doc.clientID)?.chat === null, 3000, "Maya's empty chat")
+    const m2 = sam.others.get(maya.doc.clientID)
+    assert.deepEqual({ chat: m2.chat, selected: m2.selected, ai: m2.ai }, { chat: null, selected: null, ai: null })
+
+    // A member who may only read chats and selects, but shows no AI cursor (the AI's writes need edit).
+    const { open: openR } = await room()
+    const sam2 = await openR(SAM)
+    const reader = await openR(MAYA, 'view')
+    reader.presence({ user: {}, pointer: { x: 1, y: 1 }, chat: { id: 'c3', text: 'hello' }, selected: ['e1'], ai: { id: 'a3', spots: [{ x: 1, y: 1 }] } })
+    await until(() => sam2.others.get(reader.doc.clientID)?.chat, 3000, "Sam hears the reader's chat")
+    const r = sam2.others.get(reader.doc.clientID)
+    assert.deepEqual({ chat: r.chat, selected: r.selected, ai: r.ai }, { chat: { id: 'c3', text: 'hello' }, selected: ['e1'], ai: undefined })
+})
+
+test('a person sends at most CHAT_BURST chats in CHAT_WINDOW_MS: the one over reaches nobody, and stays refused as their tab sends it again', async () => {
+    const { open } = await room()
+    const sam = await open(SAM)
+    const maya = await open(MAYA)
+    for (let i = 1; i <= CHAT_BURST; i++) {
+        maya.presence({ user: {}, chat: { id: `c${i}`, text: `hi ${i}` } })
+        await until(() => sam.others.get(maya.doc.clientID)?.chat?.id === `c${i}`, 3000, `chat ${i} arrives`)
+    }
+    // The limit is the person's on this board, not a tab's: her other tab's
+    // first chat past the burst reaches nobody either (its move does).
+    const maya2 = await open(MAYA)
+    maya2.presence({ user: {}, pointer: { x: 2, y: 2 }, chat: { id: 'c-tab2', text: 'from my other tab' } })
+    await until(() => sam.others.get(maya2.doc.clientID)?.pointer, 3000, "her other tab's move arrives")
+    assert.equal(sam.others.get(maya2.doc.clientID).chat, null, "her other tab's chat reaches nobody")
+    maya.presence({ user: {}, chat: { id: 'c-over', text: 'one too many' } })
+    await until(() => sam.others.get(maya.doc.clientID)?.chat === null, 3000, 'the one over reaches nobody')
+    // Her tab says it again with a pointer move: still nobody hears it.
+    maya.presence({ user: {}, pointer: { x: 4, y: 4 }, chat: { id: 'c-over', text: 'one too many' } })
+    await until(() => sam.others.get(maya.doc.clientID)?.pointer, 3000, 'the move arrives')
+    assert.equal(sam.others.get(maya.doc.clientID).chat, null)
+})
+
+test('pacedChat counts a person, not a tab, a chat once however often its state comes, and forgets a client that leaves', () => {
+    const doc = {}
+    const said = (client, id, now, person = 'member:u-1') => pacedChat(doc, person, client, { chat: { id, text: 'hi' } }, now)?.chat
+    for (let i = 0; i < CHAT_BURST; i++) assert.equal(said(i % 2, `c${i}`, 1000 + i)?.id, `c${i}`)
+    // Two tabs of one person share the count; the same chat again is answered as it was.
+    assert.equal(said(1, 'c-over', 2000), null)
+    assert.equal(said(0, `c${CHAT_BURST - 1}`, 2000)?.id, `c${CHAT_BURST - 1}`)
+    assert.equal(said(1, 'c-over', 1000 + CHAT_WINDOW_MS + 10), null)
+    // Someone else has their own count; a window later, a new chat goes.
+    assert.equal(said(2, 'd1', 2000, 'member:u-2')?.id, 'd1')
+    assert.equal(said(0, 'c-late', 1000 + CHAT_WINDOW_MS + CHAT_BURST)?.id, 'c-late')
+    // A state with no chat, and a client leaving, pass as they are.
+    assert.deepEqual(pacedChat(doc, 'member:u-1', 0, { pointer: { x: 1, y: 1 } }, 3000), { pointer: { x: 1, y: 1 } })
+    assert.equal(pacedChat(doc, 'member:u-1', 1, null, 3000), null)
 })
 
 test('a sign-in names one person: a member by their id, a call\'s guest by their own sub; a share link names no one', () => {

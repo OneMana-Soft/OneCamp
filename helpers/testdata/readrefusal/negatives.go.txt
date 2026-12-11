@@ -1,0 +1,124 @@
+package fixture
+
+// The shapes that tripped class C28's sweep but answer a failed read right
+// (or are not a read): readFailureRefusalGuard_test.go must flag none of the
+// "NEG" funcs here.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/akashc777/OneCamp/helpers"
+	postModels "github.com/akashc777/OneCamp/models/dgraph/Post"
+	"github.com/google/uuid"
+)
+
+// NEG an errors.Is split: the refusal only for not found, the rest wrapped.
+func negErrorsIsSplit(ctx context.Context, id string) error {
+	_, err := postModels.GetPost(ctx, id)
+	if errors.Is(err, postModels.ErrNotFound) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("load post: %w", err)
+	}
+	return nil
+}
+
+// NEG a nested one-cause guard inside the err branch.
+func negNestedGuard(ctx context.Context, id string) error {
+	_, err := postModels.GetPost(ctx, id)
+	if err != nil {
+		if errors.Is(err, helpers.ErrNotFound) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("load post: %w", err)
+	}
+	return nil
+}
+
+// NEG a failed read logged and answered 503.
+func negLogged503(w http.ResponseWriter, r *http.Request) {
+	_, err := postModels.GetPost(r.Context(), "x")
+	if err != nil {
+		helpers.LogErrorWithContext(r.Context(), "post read failed: %v", err)
+		helpers.WriteJSON(w, http.StatusServiceUnavailable, helpers.Envolope{"msg": "try again"})
+		return
+	}
+}
+
+// NEG a logged refusal: the failure is seen, so it is not this class.
+func negLoggedRefusal(w http.ResponseWriter, r *http.Request) {
+	_, err := postModels.GetPost(r.Context(), "x")
+	if err != nil {
+		helpers.LogReadFailure(r.Context(), err, "fixture")
+		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "post not found"})
+		return
+	}
+}
+
+// NEG parse-only: a bad id is the person's, not a failed read.
+func negParseOnly(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.URL.Query().Get("id"))
+	if err != nil {
+		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "post not found"})
+		return
+	}
+	claims, err := helpers.VerifyToken(r.Header.Get("Authorization"))
+	if err != nil || claims == nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	_ = id
+}
+
+// NEG a converter given the err: checked where it is defined.
+func negConverter(w http.ResponseWriter, r *http.Request) error {
+	_, err := postModels.GetPost(r.Context(), "x")
+	if err != nil {
+		return notFound(err)
+	}
+	return nil
+}
+
+// NEG WriteRefusal is handed the err and answers by its cause.
+func negWriteRefusal(w http.ResponseWriter, r *http.Request) {
+	_, err := postModels.GetPost(r.Context(), "x")
+	if err != nil {
+		helpers.WriteRefusal(w, err)
+		return
+	}
+}
+
+// NEG CalDAV's refuse(w, r, err) answers by the err's cause.
+func negCalDAVRefuse(w http.ResponseWriter, r *http.Request) {
+	_, err := loadCalendar(r.Context(), "x")
+	if err != nil {
+		refuse(w, r, err)
+		return
+	}
+}
+
+// NEG the 2-branch fix: the refusal only when the read said no.
+func negTwoBranch(ctx context.Context, id string) error {
+	p, err := postModels.GetPost(ctx, id)
+	if err == nil && p == nil {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("load post: %w", err)
+	}
+	return nil
+}
+
+// NEG a bool check that logs its failed read before the false.
+func canSeeLogged(ctx context.Context, id string) bool {
+	p, err := postModels.GetPost(ctx, id)
+	if err != nil {
+		helpers.LogReadFailure(ctx, err, "fixture canSeeLogged")
+		return false
+	}
+	return p != nil
+}

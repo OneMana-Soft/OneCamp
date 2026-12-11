@@ -558,7 +558,7 @@ func TestAReadSaysWhenItWasCut(t *testing.T) {
 	for i := 0; i <= maxInstances; i++ {
 		s := start.Add(time.Duration(i) * time.Minute)
 		st, en := timed(s, 1, "UTC")
-		if _, _, err := h.s.create(context.Background(), sam, eventAt(st, en), nil, nil, false); err != nil {
+		if _, _, err := h.s.create(context.Background(), sam, personOf(sam), eventAt(st, en), nil, nil, false); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -3,7 +3,9 @@ package business
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -54,6 +56,12 @@ func handleRemind(ctx context.Context, cc CommandContext) (*commandAdapter.Comma
 	}
 
 	when, err := ParseWhen(whenPhrase, cc.Timezone)
+	if errors.Is(err, errTimePassed) && !reAtTime.MatchString(whenPhrase) {
+		return errorResponse("“%s” means 9:00 AM, which has already passed. Try `today at 5pm`, `in 2 hours`, or `tomorrow`.", whenPhrase), nil
+	}
+	if errors.Is(err, errTimePassed) {
+		return errorResponse("“%s” has already passed. Try a later time, or `tomorrow`.", whenPhrase), nil
+	}
 	if err != nil {
 		return errorResponse("I couldn't understand “%s”. Try `in 20 minutes`, `tomorrow at 9am`, or `every Monday at 10:00`.", whenPhrase), nil
 	}
@@ -323,20 +331,8 @@ func parseRemindTarget(text string, mentions map[string]string) (remindTarget, s
 	if len(fields) == 0 {
 		return remindTarget{kind: "self"}, text
 	}
-	if strings.HasPrefix(text, "@") {
-		best := ""
-		for name := range mentions {
-			name = strings.TrimSpace(name)
-			if name == "" || len(name) <= len(best) || len(text) < 1+len(name) || !strings.EqualFold(text[1:1+len(name)], name) {
-				continue
-			}
-			if after := text[1+len(name):]; after == "" || after[0] == ' ' {
-				best = name
-			}
-		}
-		if best != "" {
-			return remindTarget{kind: "user", id: mentions[best], name: text[1 : 1+len(best)]}, strings.TrimSpace(text[1+len(best):])
-		}
+	if name, id, rest, ok := leadingMention(text, mentions); ok {
+		return remindTarget{kind: "user", id: id, name: name}, rest
 	}
 	head := fields[0]
 	rest := strings.TrimSpace(strings.TrimPrefix(text, head))
@@ -352,32 +348,74 @@ func parseRemindTarget(text string, mentions map[string]string) (remindTarget, s
 	}
 }
 
-// splitWhatWhen separates the reminder body from its time phrase. It finds the
-// last time-indicator keyword ("in", "at", "tomorrow", "every", "next", "on",
-// "today") and treats everything from there as the "when". Also strips a
-// leading "to".
+// reEndTime is an "at TIME" clause ending a reminder's text; reWord finds the
+// text's words.
+var (
+	reEndTime = regexp.MustCompile(`(?i)\s+at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?$`)
+	reWord    = regexp.MustCompile(`\S+`)
+)
+
+// splitWhatWhen separates the reminder body from its time phrase and strips a
+// leading "to". A day ending the text is the "when" with its "at TIME"
+// (splitDay), so "tomorrow at 9am" keeps its day. Otherwise it finds the last
+// time-indicator keyword ("in", "at", "tomorrow", "every", "next", "on",
+// "today") and treats everything from there as the "when".
 func splitWhatWhen(text string) (what string, when string, ok bool) {
 	text = strings.TrimSpace(text)
-	lower := strings.ToLower(text)
-	keywords := []string{" every ", " tomorrow", " today", " next ", " in ", " at ", " on "}
-
-	bestIdx := -1
-	for _, kw := range keywords {
-		if idx := strings.LastIndex(lower, kw); idx > bestIdx {
-			bestIdx = idx
+	if what, when, ok = splitDay(text); !ok {
+		lower := strings.ToLower(text)
+		keywords := []string{" every ", " tomorrow", " today", " next ", " in ", " at ", " on "}
+		bestIdx := -1
+		for _, kw := range keywords {
+			if idx := strings.LastIndex(lower, kw); idx > bestIdx {
+				bestIdx = idx
+			}
 		}
-	}
-	if bestIdx == -1 {
-		return "", "", false
+		if bestIdx == -1 {
+			return "", "", false
+		}
+		what, when = text[:bestIdx], text[bestIdx:]
 	}
 
-	what = strings.TrimSpace(text[:bestIdx])
-	when = strings.TrimSpace(text[bestIdx:])
-	what = strings.TrimSpace(strings.TrimPrefix(what, "to "))
+	what = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(what), "to "))
 	if strings.HasPrefix(strings.ToLower(what), "to ") {
 		what = strings.TrimSpace(what[3:])
 	}
-	return what, when, true
+	return what, strings.TrimSpace(when), true
 }
 
-var _ = time.Now // keep time import if trimmed by future edits
+// splitDay reads a day ending text once an "at TIME" clause ending it is
+// taken off: the longest tail, after one word or more, that reminderDay knows
+// ("tomorrow", "next Friday", "by Fri", "on sat") or that is "every" and a day
+// ("every Monday", "every wed"). An "at TIME" clause just before the day joins
+// it ("at 5pm tomorrow"). ok is false when no tail is a day. Pure.
+func splitDay(text string) (what, when string, ok bool) {
+	body, clock := text, ""
+	if span := reEndTime.FindStringIndex(text); span != nil {
+		body, clock = text[:span[0]], text[span[0]:]
+	}
+	words := reWord.FindAllStringIndex(body, -1)
+loop:
+	for i := 1; i < len(words); i++ {
+		tail := body[words[i][0]:]
+		// Whether a phrase is a day does not depend on the day asked.
+		if _, known := reminderDay(tail, time.Time{}); !known {
+			if said, _, _, every := everyDay(tail); !every || len(said) != len(tail) {
+				continue
+			}
+		}
+		// A repeat it can't read ("every other Monday") or a day counted from
+		// another ("a week from Friday", "two days after Monday") is split as
+		// before, never made a one-off on that day.
+		switch strings.ToLower(body[words[i-1][0]:words[i-1][1]]) {
+		case "every", "other", "from", "after":
+			break loop
+		}
+		what = strings.TrimSpace(body[:words[i][0]])
+		if span := reEndTime.FindStringIndex(what); span != nil && clock == "" {
+			what, clock = what[:span[0]], what[span[0]:]
+		}
+		return what, tail + clock, true
+	}
+	return "", "", false
+}

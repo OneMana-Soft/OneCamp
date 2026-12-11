@@ -107,6 +107,7 @@ func TestARequestForAccessReachesWhoCanAnswerIt(t *testing.T) {
 		n.Data["request"] != "r1" || n.Data["level"] != "edit" || len(n.Data) != 2 || n.Actor == nil || n.Actor.Uuid != awayID {
 		t.Errorf("the request reads %+v", n)
 	}
+	askedAgainAsDoc(t, "a request", n)
 
 	// Answered already: nobody. Unreadable: told, without the note.
 	ts = withNotifySeamsAt(t, nil, levels)
@@ -129,6 +130,11 @@ func TestARequestForAccessReachesWhoCanAnswerIt(t *testing.T) {
 // request, at the level they asked for, on the doc whose link they had.
 func revealsNothing(t *testing.T, n notificationBusiness.Notice) {
 	t.Helper()
+	// Nor is it asked again as the doc at the send: they can't read it, and
+	// the answer that it wasn't theirs must still reach them.
+	if n.About != nil {
+		t.Errorf("the asker's notice that names no doc is asked again as %+v", n.About)
+	}
 	for _, s := range []string{n.Title, n.Body, n.ResourceTitle} {
 		if strings.Contains(s, "Launch notes") || strings.Contains(s, "Person a1") {
 			t.Errorf("the asker's notice names the doc or who answered: %q", s)
@@ -174,6 +180,7 @@ func TestAnAnswerReachesTheAskerAndRevealsNothingTheyCantOpen(t *testing.T) {
 		n.ResourceTitle != "Launch notes" || n.Actor == nil || n.Actor.Uuid != ownerID || n.Closed {
 		t.Errorf("an approval reads %+v", n)
 	}
+	askedAgainAsDoc(t, "an approval", one(ts, readID))
 
 	// Declined, to someone who can't open it.
 	ts = withNotifySeams(t, nil)
@@ -208,6 +215,7 @@ func TestAnAnswerReachesTheAskerAndRevealsNothingTheyCantOpen(t *testing.T) {
 	if n := one(ts, readID); n.Title != "Your request to edit ‘Launch notes’ wasn't approved" || n.Actor != nil || n.Agent != nil || n.Closed {
 		t.Errorf("a decline to a reader reads %+v", n)
 	}
+	askedAgainAsDoc(t, "a decline to a reader", one(ts, readID))
 }
 
 // The audit says who asked, what was asked for and how it was answered, in

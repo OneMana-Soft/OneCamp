@@ -3,6 +3,7 @@ package businness
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 
 	"github.com/akashc777/OneCamp/business/Access/level"
 	attachmentBusiness "github.com/akashc777/OneCamp/business/Attachment"
+	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	"github.com/akashc777/OneCamp/helpers"
 	postgressStruct "github.com/akashc777/OneCamp/models/postgres"
 	"github.com/google/uuid"
@@ -287,6 +289,10 @@ func UpdateDocPermissions(ctx context.Context, input adapter.InputUpdateDocPermi
 	if !IsOwner(checkDoc, userUID) {
 		return errors.New("unauthorized: only document owner can manage permissions")
 	}
+	// The doc share guard: roles go to live members alone.
+	if err := MembersOnly(ctx, slices.Concat(input.AddEditors, input.AddCommenters, input.AddViewers)); err != nil {
+		return err
+	}
 	// Who could open it before, so the change is told as what it did
 	// (docEvents.go): the people it's now shared with, and those whose access
 	// changed. input as the owner sent it, before the single-role rule below.
@@ -334,7 +340,14 @@ func SearchUsersForDoc(ctx context.Context, userDgraphUUID string, viewerEmail s
 		return nil, err
 	}
 
-	return userDomain.DemoVisibleUsers(viewerEmail, dgraphUsers), nil
+	// Members only (principalBusiness.MembersOf): the search finds by name,
+	// and a deactivated member or a bot is no one a doc can be shared with.
+	people, err := principalBusiness.MembersOf(ctx, dgraphUsers)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "business/SearchUsersForDoc Failed to keep the members err: %+v", err)
+		return nil, err
+	}
+	return userDomain.DemoVisibleUsers(viewerEmail, people), nil
 }
 
 // GetDocPermissions reads who a doc is shared with, for the share dialog. The

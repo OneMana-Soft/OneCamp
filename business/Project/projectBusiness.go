@@ -3,6 +3,7 @@ package business
 import (
 	"context"
 	"errors"
+	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	taskFieldBusiness "github.com/akashc777/OneCamp/business/TaskField"
 	"github.com/akashc777/OneCamp/models/pgexec"
 	"sort"
@@ -16,6 +17,7 @@ import (
 	taskBusiness "github.com/akashc777/OneCamp/business/Task"
 	taskKeys "github.com/akashc777/OneCamp/business/TaskKeys"
 	taskrank "github.com/akashc777/OneCamp/business/TaskRank"
+	taskViewBusiness "github.com/akashc777/OneCamp/business/TaskView"
 	userProjectNotificationBusiness "github.com/akashc777/OneCamp/business/UserProjectNotification"
 	workAccess "github.com/akashc777/OneCamp/business/WorkAccess"
 	globalSearchDomain "github.com/akashc777/OneCamp/domain/GlobalSearch"
@@ -45,7 +47,7 @@ func CreateProject(ctx context.Context, projectName string, createdByUserDgraphU
 	projectUUID := uuid.New()
 	zeroUnixTime := time.Time{}
 
-	err = domain.CreateProject(ctx, projectUUID, projectName, teamUUID, createdByUserUUID, currentTime)
+	err = nameTaken(domain.CreateProject(ctx, projectUUID, projectName, teamUUID, createdByUserUUID, currentTime), projectName, false)
 
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/CreateProject failed to create new project in postgres err: %+v", err)
@@ -153,7 +155,7 @@ func joined(ctx context.Context, projectUUID uuid.UUID, userUUID string) {
 func UpdateProjectName(ctx context.Context, projectName string, projectUUID uuid.UUID) (err error) {
 	currentTime := time.Now()
 
-	err = domain.UpdateProjectNameByProjectUUID(ctx, projectName, projectUUID, currentTime)
+	err = nameTaken(domain.UpdateProjectNameByProjectUUID(ctx, projectName, projectUUID, currentTime), projectName, false)
 
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/UpdateProjectName failed to update project name in postgres err: %+v", err)
@@ -181,9 +183,24 @@ func UpdateProjectName(ctx context.Context, projectName string, projectUUID uuid
 	return
 }
 
+// AddLiveMemberToProject puts u (their graph node, as read with the project's
+// team) in the project as a member when someone asks to: a project's members
+// are live members of the workspace (principalBusiness.MayBeGiven, Postgres
+// deciding, asked before the row and the edges are written). Someone
+// deactivated is refused with a 409 that says so, and someone from outside or
+// a bot with ErrNotAMember.
+func AddLiveMemberToProject(ctx context.Context, projectUUID uuid.UUID, u *dgraphStruct.DgraphUser) error {
+	if err := principalBusiness.MayBeGiven(ctx, u, principalBusiness.Added); err != nil {
+		return err
+	}
+	return AddMemberToProject(ctx, projectUUID, u.Uid, u.Uuid)
+}
+
 // AddMemberToProject puts someone (their graph uid and user id) in the
 // project as a member: the row first, then the edges (roles.go), so a write
-// that fails halfway leaves them outside it.
+// that fails halfway leaves them outside it. Unasked: a route adds through
+// AddLiveMemberToProject. An import copies who was on the project (a
+// deactivated match keeps their history) and the demo seeds live people.
 func AddMemberToProject(ctx context.Context, projectUUID uuid.UUID, userDgraphUID string, userDgraphUUID string) (err error) {
 	if who, perr := uuid.Parse(userDgraphUUID); perr == nil {
 		if err = setRow(ctx, projectUUID, who, roleModel.Member, uuid.Nil); err != nil {
@@ -223,8 +240,12 @@ func AddMemberToProject(ctx context.Context, projectUUID uuid.UUID, userDgraphUI
 
 // AddAdminMemberToProject makes someone in the project (their graph uid and
 // user id) one of its admins: the row first, which counts for nothing until
-// the edge agrees, then the edge (roles.go).
+// the edge agrees, then the edge (roles.go). An import asks it; an admin is a
+// live member of the workspace (principalBusiness.MayBeGiven, asked first).
 func AddAdminMemberToProject(ctx context.Context, projectUUID uuid.UUID, userDgraphUID string, userUUID string) (err error) {
+	if err = principalBusiness.MayBeGiven(ctx, &dgraphStruct.DgraphUser{Uid: userDgraphUID, Uuid: userUUID}, principalBusiness.Promoted); err != nil {
+		return err
+	}
 	if who, perr := uuid.Parse(userUUID); perr == nil {
 		if err = setRow(ctx, projectUUID, who, roleModel.Admin, uuid.Nil); err != nil {
 			helpers.LogErrorWithContext(ctx, "business/AddAdminMemberToProject failed to write the role row err: %+v", err)
@@ -381,7 +402,7 @@ func UnArchiveProjectUUID(ctx context.Context, projectUUID uuid.UUID, dgraphProj
 	currentTime := time.Now()
 	zeroUnixTime := time.Time{}
 
-	err = domain.UpdateProjectDeletedTimeToNullByUUID(ctx, projectUUID, &currentTime)
+	err = restoreNameTaken(ctx, domain.UpdateProjectDeletedTimeToNullByUUID(ctx, projectUUID, &currentTime), projectUUID)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/UnArchiveProjectUUID failed to update delete time in postgres err: %+v", err)
 		return
@@ -453,23 +474,7 @@ func GetDgraphProjectCombinedMemberInfo(ctx context.Context, projectUUID string,
 		return
 	}
 
-	adminIndex := 0
-	adminLength := len(dgraphProject.Admins)
-
-	if adminLength > 0 {
-
-		for _, member := range dgraphProject.Members {
-			if member.Uuid == dgraphProject.Admins[adminIndex].Uuid {
-				member.IsAdmin = true
-				adminIndex = adminIndex + 1
-			}
-
-			if adminIndex == adminLength {
-				break
-			}
-		}
-
-	}
+	dgraphStruct.MarkAdmins(dgraphProject.Members, dgraphProject.Admins)
 
 	// dgraphProject.Admins = nil
 
@@ -485,23 +490,7 @@ func GetDgraphProjectMemberInfo(ctx context.Context, projectUUID string, userDgr
 		return
 	}
 
-	adminIndex := 0
-	adminLength := len(dgraphProject.Admins)
-
-	if adminLength > 0 {
-
-		for _, member := range dgraphProject.Members {
-			if member.Uuid == dgraphProject.Admins[adminIndex].Uuid {
-				member.IsAdmin = true
-				adminIndex = adminIndex + 1
-			}
-
-			if adminIndex == adminLength {
-				break
-			}
-		}
-
-	}
+	dgraphStruct.MarkAdmins(dgraphProject.Members, dgraphProject.Admins)
 
 	dgraphProject.Admins = nil
 
@@ -557,14 +546,15 @@ func GetDgraphProjectListByAdminDgraphUID(ctx context.Context, userDgraphUID str
 }
 
 func GetDgraphProjectTaskList(ctx context.Context, projectUUID string, userDgraphUID string, filterQuery string, sortQuery string, pageSize int, pageIndex int, getAll bool) (dgraphProject *dgraphStruct.DgraphProject, err error) {
-	return taskList(ctx, projectUUID, userDgraphUID, filterQuery, sortQuery, pageSize, pageIndex, getAll, false)
+	return taskList(ctx, projectUUID, userDgraphUID, filterQuery, sortQuery, pageSize, pageIndex, getAll, false, false)
 }
 
 // GetDgraphProjectTaskListWithFields is GetDgraphProjectTaskList with each
 // task's field values as the reader may read them (TaskField), read in the
-// same batch as its other facts: the task list's own answer.
+// same batch as its other facts: the task list's own answer. Its first page
+// carries the project's default view (DefaultView), read in that batch too.
 func GetDgraphProjectTaskListWithFields(ctx context.Context, projectUUID string, userDgraphUID string, filterQuery string, sortQuery string, pageSize int, pageIndex int, getAll bool) (*dgraphStruct.DgraphProject, error) {
-	return taskList(ctx, projectUUID, userDgraphUID, filterQuery, sortQuery, pageSize, pageIndex, getAll, true)
+	return taskList(ctx, projectUUID, userDgraphUID, filterQuery, sortQuery, pageSize, pageIndex, getAll, true, pageIndex == 0)
 }
 
 // ListReadsInOne is whether a task list is read with its project in one
@@ -578,6 +568,8 @@ func ListReadsInOne(sortQuery string, pageSize int, getAll bool) bool {
 // and a page of its task list (ListReadsInOne says which lists can be), laid
 // as GetDgraphProjectTaskListWithFields lays it. The caller decides access
 // from gate before it hands out page: the same answer, never a second read.
+// Its first page carries the project's default view (DefaultView), read in
+// the batch that lays its tasks, and only for a reader who is in.
 func OpenProjectTaskPage(ctx context.Context, projectUUID string, userDgraphUID string, filterQuery string, sortQuery string, pageSize int, pageIndex int) (gate *dgraphStruct.DgraphProject, page *dgraphStruct.DgraphProject, err error) {
 	gate, page, err = domain.GetDgraphProjectTaskPageGated(ctx, projectUUID, userDgraphUID, filterQuery, sortQuery, dgraphquery.Page{First: pageSize, Offset: pageIndex * pageSize})
 	if err != nil {
@@ -585,12 +577,12 @@ func OpenProjectTaskPage(ctx context.Context, projectUUID string, userDgraphUID 
 		return nil, nil, err
 	}
 	if gate.ReaderIsIn() {
-		layListed(ctx, page.Tasks, true)
+		layListed(ctx, page.Tasks, true, true, defaultPlanned(ctx, projectUUID, page, pageIndex == 0)...)
 	}
 	return gate, page, nil
 }
 
-func taskList(ctx context.Context, projectUUID string, userDgraphUID string, filterQuery string, sortQuery string, pageSize int, pageIndex int, getAll bool, withFields bool) (dgraphProject *dgraphStruct.DgraphProject, err error) {
+func taskList(ctx context.Context, projectUUID string, userDgraphUID string, filterQuery string, sortQuery string, pageSize int, pageIndex int, getAll bool, withFields bool, withDefault bool) (dgraphProject *dgraphStruct.DgraphProject, err error) {
 	if dgraphquery.SideOrdered(sortQuery) {
 		dgraphProject, err = sideTaskList(ctx, sortQuery, projectUUID, userDgraphUID, filterQuery, pageSize, pageIndex, getAll)
 	} else {
@@ -602,30 +594,51 @@ func taskList(ctx context.Context, projectUUID string, userDgraphUID string, fil
 	}
 
 	if dgraphProject != nil {
-		layListed(ctx, dgraphProject.Tasks, withFields)
+		layListed(ctx, dgraphProject.Tasks, withFields, true, defaultPlanned(ctx, projectUUID, dgraphProject, withDefault)...)
 	}
 
 	return
 }
 
 // layListed lays on the tasks a list or board shows what the graph doesn't
-// hold: GitHub's facts, keys and types and the layers (SLA), and, withFields,
+// hold: GitHub's facts, keys and types and the layers (SLA), each one's
+// milestone (milestones: only a list groups by milestone, so a board never
+// reads them), and, withFields,
 // the field values their reader may read. The reads that don't wait on one
-// another go to Postgres in one round trip (pgexec.Together); a failure is
-// logged and the answer still goes, as each one's own did.
-func layListed(ctx context.Context, tasks []*dgraphStruct.DgraphTask, withFields bool) {
-	if len(tasks) == 0 {
-		return
-	}
+// another go to Postgres in one round trip (pgexec.Together), with the
+// caller's own reads (also: a list's default view), which go even when there
+// are no tasks; a failure is logged and the answer still goes, as each one's
+// own did.
+func layListed(ctx context.Context, tasks []*dgraphStruct.DgraphTask, withFields, milestones bool, also ...pgexec.Planned) {
 	var github, fields error
-	plans := []pgexec.Planned{taskBusiness.GitHubMetaPlanned(ctx, tasks, &github), taskKeys.Planned(ctx, tasks...)}
-	if withFields {
-		plans = append(plans, taskFieldBusiness.FieldValuesPlanned(ctx, taskFieldBusiness.ReaderOf(ctx), tasks, &fields))
+	var plans []pgexec.Planned
+	if len(tasks) > 0 {
+		plans = append(plans, taskBusiness.GitHubMetaPlanned(ctx, tasks, &github), taskKeys.Planned(ctx, tasks...))
+		if milestones {
+			plans = append(plans, milestonesPlanned(ctx, tasks))
+		}
+		if withFields {
+			plans = append(plans, taskFieldBusiness.FieldValuesPlanned(ctx, taskFieldBusiness.ReaderOf(ctx), tasks, &fields))
+		}
+	}
+	plans = append(plans, also...)
+	if len(plans) == 0 {
+		return
 	}
 	pgexec.Together(ctx, plans...)
 	if fields != nil {
 		helpers.LogErrorWithContext(ctx, "business/layListed couldn't lay %d tasks' field values err: %+v", len(tasks), fields)
 	}
+}
+
+// defaultPlanned is, on a list's first page, the plan that reads the
+// project's default view onto page (DefaultView) in the batch that lays its
+// tasks (taskViewBusiness.DefaultPlanned); none on any other page.
+func defaultPlanned(ctx context.Context, projectUUID string, page *dgraphStruct.DgraphProject, first bool) []pgexec.Planned {
+	if !first {
+		return nil
+	}
+	return []pgexec.Planned{taskViewBusiness.DefaultPlanned(ctx, projectUUID, &page.DefaultView)}
 }
 
 // GetDgraphProjectTaskListForKanban is a project's board: each open column's
@@ -695,7 +708,7 @@ func board(ctx context.Context, projectUUID string, userDgraphUID string, filter
 	for _, c := range dgraphStruct.BoardColumns {
 		allTasks = append(allTasks, *dgraphProject.Column(c.Key)...)
 	}
-	layListed(ctx, allTasks, withFields)
+	layListed(ctx, allTasks, withFields, false)
 
 	return
 }
@@ -721,10 +734,10 @@ func AddAttachmentToProjectDgraph(ctx context.Context, projectUUID uuid.UUID, pr
 		return nil
 	}
 
+	// A touch, not a restore: a file added to an archived project leaves it
+	// archived and its name free (reviewer 596 F1).
 	currentTime := time.Now()
-	err = domain.UpdateProjectDeletedTimeToNullByUUID(ctx, projectUUID, &currentTime)
-
-	if err != nil {
+	if err = domain.TouchProject(ctx, projectUUID, currentTime); err != nil {
 		helpers.LogErrorWithContext(ctx, "business/AddAttachmentToProjectDgraph failed to update project in postgres err: %+v", err)
 		return
 	}

@@ -49,7 +49,7 @@ func OpenAPI() map[string]any {
 			}
 			if rt.Write {
 				params = append(params, map[string]any{"name": "Idempotency-Key", "in": "header", "required": false,
-					"description": "The same key with the same body within 24 hours is answered once", "schema": map[string]string{"type": "string"}})
+					"description": "Makes a retry safe. A key is for one record: this method and the request's path. Sent again within 24 hours with the same key, path, body and If-Match, the write is answered with its first answer instead of running twice; the same key on another path is that record's own write; with another body or If-Match on the same path it is refused (422).", "schema": map[string]string{"type": "string"}})
 				if rt.Versioned {
 					params = append(params, map[string]any{"name": "If-Match", "in": "header", "required": false,
 						"description": "The version this write was made against; a 412 if it has moved on", "schema": map[string]string{"type": "string"}})

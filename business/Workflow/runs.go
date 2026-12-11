@@ -96,7 +96,7 @@ func runWorkflow(ctx context.Context, cw *compiledWorkflow, ev triggerEvent) {
 	ctx, tellUrgent := taskBusiness.GatherUrgent(ctx)
 	defer tellUrgent()
 	allowed := access.allows(ctx, cw.createdBy, ev)
-	if !allowed && ev.taskID == "" && cw.projectID == "" {
+	if !allowed && ev.taskID == "" && cw.projectID == "" && cw.tableID == "" {
 		return // a channel its owner can't read: not theirs to hear
 	}
 	now := clock()
@@ -108,11 +108,41 @@ func runWorkflow(ctx context.Context, cw *compiledWorkflow, ev triggerEvent) {
 
 	actions := cw.actions
 	var rc *runCtx
+	var rr *rowRun
 	if !allowed {
 		// A project rule whose owner left the project: said in its history,
-		// so its admins see why it stopped acting.
+		// so its admins see why it stopped acting. A table rule's owner who
+		// can't read the channel it posts to any more: the same, in words.
+		if cw.tableID != "" {
+			skip("Skipped: the rule's owner can't read its channel any more")
+			return
+		}
 		skip("Skipped: the rule's owner isn't in the project any more")
 		return
+	}
+	if ev.rowID != "" {
+		// A row rule: its owner re-read, the table opened and the row read as
+		// them, every run (rowTrigger.go); an owner who can't open the table
+		// any more stops the rule and is told.
+		var reason string
+		var lost bool
+		rr, reason, lost = cw.readRowRun(ctx, ev)
+		if rr == nil {
+			if lost {
+				cw.stop(ctx, reason)
+			}
+			skip(reason)
+			return
+		}
+		run.Subject = rr.title
+		if cw.conditions.holdForRow(rr.cells) {
+			run.Branch = "then"
+		} else {
+			run.Branch, actions = "else", cw.elseActions
+		}
+		if len(actions) == 0 {
+			return // the conditions chose no actions: nothing happened
+		}
 	}
 	if ev.taskID != "" {
 		owner, err := loadActor(ctx, cw.createdBy)
@@ -157,7 +187,7 @@ func runWorkflow(ctx context.Context, cw *compiledWorkflow, ev triggerEvent) {
 
 	actionCtx := helpers.WithWorkflowGenerated(ctx)
 	limit := MaxActionsPerWorkflow
-	if rc != nil || cw.projectID != "" {
+	if rc != nil || cw.projectID != "" || rr != nil {
 		limit = MaxActionsPerBranch
 	}
 	var firstErr string
@@ -166,7 +196,9 @@ func runWorkflow(ctx context.Context, cw *compiledWorkflow, ev triggerEvent) {
 			break
 		}
 		var step workflowModel.Step
-		if rc != nil && isTaskAction(act.Type) {
+		if rr != nil && isRowAction(act.Type) {
+			step = cw.runRowAction(actionCtx, act, rr)
+		} else if rc != nil && isTaskAction(act.Type) {
 			step = cw.runTaskAction(actionCtx, act, ev, rc, i)
 		} else {
 			step = workflowModel.Step{Type: act.Type, Status: "ok"}
@@ -213,6 +245,9 @@ func (cw *compiledWorkflow) newRun(ev triggerEvent, now time.Time) *workflowMode
 	if pid, err := uuid.Parse(ev.projectID); err == nil {
 		run.ProjectID = &pid
 	}
+	if tid, err := uuid.Parse(cw.tableID); err == nil {
+		run.TableID = &tid
+	}
 	return run
 }
 
@@ -258,6 +293,9 @@ func (cw *compiledWorkflow) stop(ctx context.Context, reason string) {
 	path := "/app/settings/workflows"
 	if cw.projectID != "" {
 		path = "/app/project/" + cw.projectID + "?rules=1"
+	}
+	if cw.tableID != "" {
+		path = "/app/tables/" + cw.tableID + "?rules=1"
 	}
 	tell(ctx, notificationBusiness.Notice{
 		Kind: "work.rule.paused", ResourceKind: "rule", ResourceUUID: cw.id.String(), ResourceTitle: cw.name,

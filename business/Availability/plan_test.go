@@ -200,11 +200,11 @@ func fakePlan(t *testing.T, tasks []PlanTask, busy []calendarBusiness.Interval) 
 	oldT, oldB, oldH, oldS, oldO := openTasksOf, busyFor, hoursOf, peopleSeenBy, planOrderer
 	t.Cleanup(func() { openTasksOf, busyFor, hoursOf, peopleSeenBy, planOrderer = oldT, oldB, oldH, oldS, oldO })
 	openTasksOf = func(context.Context, *userModels.UserInfo, map[string]bool) ([]PlanTask, error) { return tasks, nil }
-	busyFor = func(context.Context, string, time.Time, time.Time) (calendarBusiness.Busy, error) {
+	busyFor = func(context.Context, string, time.Time, time.Time, calendarBusiness.BusyOptions) (calendarBusiness.Busy, error) {
 		return calendarBusiness.Busy{Intervals: busy}, nil
 	}
-	hoursOf = func(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]calendarBusiness.WorkingHours, error) {
-		return map[uuid.UUID]calendarBusiness.WorkingHours{ids[0]: *week("UTC", calendarBusiness.Span{Start: "09:00", End: "17:00"})}, nil
+	hoursOf = func(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]calendarBusiness.SearchedHours, error) {
+		return map[uuid.UUID]calendarBusiness.SearchedHours{ids[0]: {Hours: *week("UTC", calendarBusiness.Span{Start: "09:00", End: "17:00"}), Source: calendarBusiness.HoursKept}}, nil
 	}
 	peopleSeenBy = func(_ context.Context, _ string, people []string) ([]string, []string, error) {
 		return people, nil, nil

@@ -19,6 +19,14 @@ func changedCells(was, is string) map[string]bool {
 	var before, after map[string]json.RawMessage
 	_ = json.Unmarshal([]byte(was), &before)
 	_ = json.Unmarshal([]byte(is), &after)
+	return differentCells(before, after)
+}
+
+// differentCells is changedCells of a row's cells as they were (before) and
+// are (after), by field id. A row made from no cells (before nil) has every
+// cell it was made with, as CreateRow and a batch's new rows have it
+// (changedIn).
+func differentCells(before, after map[string]json.RawMessage) map[string]bool {
 	changed := map[string]bool{}
 	for id, v := range after {
 		if !sameJSON(before[id], v) {

@@ -60,6 +60,23 @@ func (e *conflict) Unwrap() error { return e.cause }
 // another."), over the error that found it, which errors.Is still matches.
 func Conflict(text string, cause error) error { return &conflict{text: text, cause: cause} }
 
+// ErrRefused is a change the server won't make for the person named, however
+// it is asked (a role given to someone from outside the workspace, or to a
+// bot). Asking again won't help, so it is answered with a 400 and a sentence
+// that says why, never a 5xx.
+var ErrRefused = errors.New("refused")
+
+// refused is a refusal in a sentence for the person.
+type refused struct{ text string }
+
+func (e *refused) Error() string { return e.text }
+
+// Is matches every Refused error to ErrRefused.
+func (e *refused) Is(target error) bool { return target == ErrRefused }
+
+// Refused makes an ErrRefused that says why, in words written for the person.
+func Refused(text string) error { return &refused{text: text} }
+
 // ConcurrentChangeText is what a write that lost to a change made at the same
 // moment says, when the store gave up trying it again (Dgraph's abort after
 // dgraphInit's retries).
@@ -131,6 +148,11 @@ func WriteFailedRead(w http.ResponseWriter, r *http.Request, err error, what, wh
 // again.
 func WriteWriteFailure(w http.ResponseWriter, r *http.Request, err error, couldnt, where string) {
 	if writeConflict(w, err) {
+		return
+	}
+	var no *refused
+	if errors.As(err, &no) {
+		WriteJSON(w, http.StatusBadRequest, Envolope{"msg": no.text})
 		return
 	}
 	LogErrorWithContext(r.Context(), "%s: %+v", where, err)

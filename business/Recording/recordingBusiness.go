@@ -18,6 +18,11 @@ const (
 	// StatusEmpty is a recording that captured nothing: nothing came
 	// through while it ran, so there is nothing to play, and nothing broke.
 	StatusEmpty = "empty"
+	// StatusUnknown is a recording whose end never reached us, of a call
+	// that ended longer ago than LiveKit remembers (the reconcile sweep's,
+	// V-1724): it ended, and how is unknown. It plays as a recording from
+	// before statuses were kept does: its file, if its egress wrote one.
+	StatusUnknown = "unknown"
 )
 
 // StatusFromEgress is how a recording ended, from its egress.
@@ -88,12 +93,7 @@ func Empty(status string) bool {
 // shared call server sends every backend every room's events) became a stray
 // node holding only an egress id and times.
 func UpdateStopRecordingTime(ctx context.Context, egressId string, duration float64, size int64, startedAt int64, status string) (err error) {
-	fields := map[string]interface{}{
-		"recording_ended_at": time.Now(),
-		"recording_duration": duration,
-		"recording_size":     size,
-		"recording_status":   status,
-	}
+	fields := endFields(status, duration, size)
 	if startedAt > 0 {
 		fields["recording_stared_at"] = time.Unix(0, startedAt)
 	}
@@ -104,6 +104,27 @@ func UpdateStopRecordingTime(ctx context.Context, egressId string, duration floa
 		return
 	}
 	return
+}
+
+// EndUnheardRecordings ends, in one write, the running recordings these
+// egress ids name whose end never reached us, of calls LiveKit no longer
+// remembers (the reconcile sweep's, V-1748): ended now, as StatusUnknown, no
+// length or size known. Their player then offers the file and their channel's
+// or conversation's list shows them, where they said "recording" and were
+// left out for ever. A recording whose end is stamped already keeps it.
+func EndUnheardRecordings(ctx context.Context, egressIDs []string) error {
+	return domain.EndRunningRecordings(ctx, egressIDs, endFields(StatusUnknown, 0, 0))
+}
+
+// endFields is a recording's end: now (when its end reached us), its length,
+// size and how it ended. Pure but for the clock.
+func endFields(status string, duration float64, size int64) map[string]interface{} {
+	return map[string]interface{}{
+		"recording_ended_at": time.Now(),
+		"recording_duration": duration,
+		"recording_size":     size,
+		"recording_status":   status,
+	}
 }
 
 // DeleteRecording deletes a recording from its channel or conversation. The

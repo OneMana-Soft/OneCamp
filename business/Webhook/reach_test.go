@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -14,6 +15,7 @@ import (
 	hooksBusiness "github.com/akashc777/OneCamp/business/Hooks"
 	tableAccess "github.com/akashc777/OneCamp/business/TableAccess"
 	workAccess "github.com/akashc777/OneCamp/business/WorkAccess"
+	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	webhookModel "github.com/akashc777/OneCamp/models/postgres/Webhook"
@@ -43,6 +45,20 @@ type reachWorld struct {
 	asked         map[string]int
 }
 
+// settleHeard waits for the background work the test's dispatches started:
+// hear's listener goroutines and their settles (counted GoSafe work), which
+// read the seams the test swapped. stubReach and useClaimsInMemory call it
+// before they put those seams back, so none of that work outlives its test
+// into the next one, which swaps them again (CR-766 F1; bughunt class C33).
+// A test whose listener blocks lets it go in a cleanup of its own, added
+// after theirs, so it runs first.
+func settleHeard(t *testing.T) {
+	t.Helper()
+	if busy := helpers.SettleBackground(10 * time.Second); len(busy) > 0 {
+		t.Errorf("still at work when the test ended: %v", busy)
+	}
+}
+
 func stubReach(t *testing.T) *reachWorld {
 	t.Helper()
 	w := &reachWorld{
@@ -54,6 +70,7 @@ func stubReach(t *testing.T) *reachWorld {
 	sMember, sChannel, sGraph, sProject, sStanding, sDoc, sHidden, sRestricted := memberNow, readsChannel, graphUser, projectAs, standingIn, resolveDoc, hiddenTasks, restrictedTaskEvent
 	sMeeting, sOwner, sTable := readsMeeting, ownerNow, resolveTable
 	t.Cleanup(func() {
+		settleHeard(t)
 		memberNow, readsChannel, graphUser, projectAs, standingIn, resolveDoc, hiddenTasks, restrictedTaskEvent = sMember, sChannel, sGraph, sProject, sStanding, sDoc, sHidden, sRestricted
 		readsMeeting, ownerNow, resolveTable = sMeeting, sOwner, sTable
 	})

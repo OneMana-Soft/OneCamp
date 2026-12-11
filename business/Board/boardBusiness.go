@@ -10,6 +10,7 @@ import (
 	adapter "github.com/akashc777/OneCamp/adapter/Board"
 	"github.com/akashc777/OneCamp/business/Access/level"
 	auditBusiness "github.com/akashc777/OneCamp/business/AdminAudit"
+	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	resourceViewBusiness "github.com/akashc777/OneCamp/business/ResourceView"
 	domain "github.com/akashc777/OneCamp/domain/Board"
 	commentDomain "github.com/akashc777/OneCamp/domain/Comment"
@@ -44,6 +45,13 @@ func boardCommentUUID(boardUUID, commentID string) uuid.UUID {
 // (boards are not text-indexed in v1).
 func CreateBoard(ctx context.Context, createdByUser *dgraphStruct.DgraphUser, input *adapter.InputCreateBoard, editors ...*dgraphStruct.DgraphUser) (dgraphBoard *dgraphStruct.DgraphBoard, err error) {
 	newBoardUUID := uuid.New()
+	if input.BoardUUID != "" {
+		id, perr := uuid.Parse(input.BoardUUID)
+		if perr != nil {
+			return nil, perr
+		}
+		newBoardUUID = id
+	}
 	currentTime := time.Now()
 	zeroUnixTime := time.Time{}
 
@@ -310,9 +318,12 @@ func deleteBoard(ctx context.Context, boardUUID string, scratch bool) (err error
 // UpdateBoardPermissions adds/removes collaborators, as the person (graph
 // uid and uuid) may (roleChangeRefusal, miro-32): the owner any role; a
 // co-owner the roles below co-owner; an editor, while the switch is on, adds
-// people only. A refusal is a Refusal. Enforces a single role per user
-// (adding to one role removes them from the others); a co-owner is an editor
-// too, so making one adds the edit role and taking edit takes co-owner.
+// people only; then the board share guard (grantRefusal). A refusal is a Refusal.
+// Enforces a single role per user (adding to one role removes them from the
+// others); a co-owner is an editor too, so making one adds the edit role and
+// taking edit takes co-owner. Its ends (input.Until, claude-boards-08) are
+// set by whoever may set that person's role (endsAsRoles) as EndRefusal
+// allows, stored once the roles are written (setEnds).
 func UpdateBoardPermissions(ctx context.Context, input adapter.InputUpdateBoardPermissions, userUID, userUUID string) (err error) {
 	checkBoard, err := domain.GetBasicDgraphBoardByUUID(ctx, input.BoardId, userUID)
 	if err != nil {
@@ -321,6 +332,13 @@ func UpdateBoardPermissions(ctx context.Context, input adapter.InputUpdateBoardP
 	if checkBoard == nil {
 		return errors.New("board not found")
 	}
+	// Someone who may change no roles is refused before the change is read:
+	// an end (until{}) on the owner, on someone on the board and on someone
+	// not on it would each answer in its own words, and tell a private
+	// board's people apart to someone who may not read its sharing.
+	if !mayChangeRoles(checkBoard, userUUID) {
+		return ErrNotManager
+	}
 	// Who held which role before it: what the change is judged against, and,
 	// so that a change taking anyone's role away, or lowering it, is made only
 	// once its audit row is written (no record, no action), what it records.
@@ -328,58 +346,77 @@ func UpdateBoardPermissions(ctx context.Context, input adapter.InputUpdateBoardP
 	if err != nil {
 		return err
 	}
-	holders := map[string]string{}
-	if held != nil {
-		holders = dgraphStruct.RoleHolders(held.EditingUser, held.CommentingUser, held.ReadingUser)
-		for _, u := range held.CoOwners {
-			if u != nil && u.Uuid != "" {
-				holders[strings.ToLower(u.Uuid)] = "full"
-			}
-		}
+	holders := holdersOf(held)
+	asked, err := endsAsRoles(checkBoard, input, holders)
+	if err != nil {
+		return err
 	}
-	if err := roleChangeRefusal(checkBoard, userUUID, holders, input); err != nil {
+	if err := roleChangeRefusal(checkBoard, userUUID, holders, asked); err != nil {
+		return err
+	}
+	if err := grantRefusal(ctx, input); err != nil {
 		return err
 	}
 
 	input = oneRoleEach(input)
+	shifts := shiftsOf(holders, input)
+	after := rolesAfter(holders, shifts)
+	if err := endsRefusal(checkBoard, userUUID, input.Until, holders, after, time.Now()); err != nil {
+		return err
+	}
+	if namesRoles(input) {
+		if err := changeRoles(ctx, auditBusiness.ContextPrincipal(ctx, ""), "board.access.remove",
+			"Took away or lowered people's roles on a board", checkBoard, input, shifts); err != nil {
+			return err
+		}
+		// Sync the search index's access lists so shared boards are findable by the
+		// right people (and removed users stop seeing them in search).
+		// Search stops granting the board to whoever lost it before this returns.
+		SettleBoardSearch(ctx, input.BoardId)
+	}
+	return setEnds(ctx, input, userUUID, after, shifts)
+}
 
-	shifts := auditBusiness.RoleShifts(holders,
-		map[string][]string{"full": input.AddCoOwners, "edit": input.AddEditors, "comment": input.AddCommenters, "view": input.AddViewers},
-		map[string][]string{"full": input.RemoveCoOwners, "edit": input.RemoveEditors, "comment": input.RemoveCommenters, "view": input.RemoveViewers})
-	if err := auditBusiness.RecordedTaking(ctx, auditBusiness.ContextPrincipal(ctx, ""), "board.access.remove",
-		"Took away or lowered people's roles on a board", "board", input.BoardId, shifts, nil,
+// changeRoles writes the (one-role-each) change to who holds which role on
+// the board as p, made only once any taking is recorded under action (no
+// record, no action); then whoever it gave a place, or a higher one, is told,
+// and whoever's place moved is authorised afresh on its live canvas. Who may
+// make the change is the caller's to have decided, and settling search
+// (SettleBoardSearch) is the caller's too, in its own flow, so every path
+// that takes access away is seen to settle (helpers revokeSettlesGuard).
+func changeRoles(ctx context.Context, p auditBusiness.Principal, action, summary string, board *dgraphStruct.DgraphBoard,
+	input adapter.InputUpdateBoardPermissions, shifts []auditBusiness.AccessShift) error {
+	if err := auditBusiness.RecordedTaking(ctx, p, action, summary, "board", input.BoardId, shifts, nil,
 		func() error { return domain.UpdateBoardPermissions(ctx, &input) }); err != nil {
 		return err
 	}
 	// Whoever it gave a place, or a higher one, is told now it's made (the
 	// admin audit log's "boards"; a taking was recorded before it, above).
-	emitBoardShared(ctx, checkBoard, shifts)
+	emitBoardShared(ctx, board, shifts)
 	// Whoever's place on it moved is authorised afresh on its live canvas:
 	// taken off it, refused; made a viewer, read-only; made an editor, editing.
 	if moved := level.Unique(slices.Concat(input.RemoveEditors, input.RemoveViewers, input.RemoveCommenters)); len(moved) > 0 {
 		collab.ReauthBoardLater(input.BoardId, moved)
 	}
-
-	// Sync the search index's access lists so shared boards are findable by the
-	// right people (and removed users stop seeing them in search).
-	// Search stops granting the board to whoever lost it before this returns.
-	SettleBoardSearch(ctx, input.BoardId)
 	return nil
 }
 
-// GetBoardPermissions returns collaborators for the sharing UI. Requires edit
-// access or ownership.
-func GetBoardPermissions(ctx context.Context, boardUUID string, userUID string) (dgraphBoard *dgraphStruct.DgraphBoard, err error) {
-	basic, err := domain.GetBasicDgraphBoardByUUID(ctx, boardUUID, userUID)
+// ErrSharingRefused is someone who may read a board but not see who it is
+// shared with: only its owner, co-owners and editors do (CanEdit).
+var ErrSharingRefused = &helpers.Refusal{Code: "sharing_refused", Msg: "Only the board's editors can see who it's shared with."}
+
+// GetBoardPermissions returns collaborators for the sharing UI: the board as
+// the person (userUID in the graph, userUUID) may read it, ReadableBoard, so
+// one they can't open, however they came not to (never on it, their role
+// taken or ended), is ErrBoardNotFound like a board that isn't there; then
+// ErrSharingRefused unless they may edit it. Any other error is the graph's.
+func GetBoardPermissions(ctx context.Context, boardUUID, userUID, userUUID string) (dgraphBoard *dgraphStruct.DgraphBoard, err error) {
+	board, err := ReadableBoard(ctx, boardUUID, userUID, userUUID)
 	if err != nil {
 		return nil, err
 	}
-	if basic == nil {
-		return nil, errors.New("board not found")
-	}
-	isOwner := basic.CreatedBy != nil && basic.CreatedBy.Uid == userUID
-	if !isOwner && basic.HasEditAccess == 0 {
-		return nil, errors.New("unauthorized")
+	if !CanEdit(board, userUUID) {
+		return nil, ErrSharingRefused
 	}
 	return domain.GetBoardPermissions(ctx, boardUUID)
 }
@@ -393,7 +430,14 @@ func SearchUsersForBoard(ctx context.Context, userDgraphUUID string, viewerEmail
 		helpers.LogErrorWithContext(ctx, "business/SearchUsersForBoard Failed to get users list err: %+v", err)
 		return nil, err
 	}
-	return userDomain.DemoVisibleUsers(viewerEmail, dgraphUsers), nil
+	// Members only (principalBusiness.MembersOf): the search finds by name,
+	// and a deactivated member or a bot is no one a board can be shared with.
+	people, err := principalBusiness.MembersOf(ctx, dgraphUsers)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "business/SearchUsersForBoard Failed to keep the members err: %+v", err)
+		return nil, err
+	}
+	return userDomain.DemoVisibleUsers(viewerEmail, people), nil
 }
 
 // BoardListFilter narrows a board list: domain/Board's, for its callers.
@@ -739,8 +783,9 @@ func publishBoardCommentActivity(createdByUser *dgraphStruct.DgraphUser, board *
 }
 
 // RecordBoardView records (deduplicated, throttled) that a user opened the
-// board. Any user who can access the board (owner, granted access, or a public
-// board) may be recorded; callers without access are rejected.
+// board, and reads their notices about it (resourceView Opened). Any user who
+// can access the board (owner, granted access, or a public board) may be
+// recorded; callers without access are rejected, and read nothing.
 func RecordBoardView(ctx context.Context, boardUUID, userUID, userUUID string) error {
 	board, err := domain.GetBasicDgraphBoardByUUID(ctx, boardUUID, userUID)
 	if err != nil {
@@ -752,7 +797,7 @@ func RecordBoardView(ctx context.Context, boardUUID, userUID, userUUID string) e
 	if !CanRead(board, userUUID) {
 		return errors.New("unauthorized")
 	}
-	return resourceViewBusiness.RecordView(ctx, resourceViewBusiness.ResourceBoard, boardUUID, userUUID)
+	return resourceViewBusiness.Opened(ctx, resourceViewBusiness.ResourceBoard, boardUUID, userUUID)
 }
 
 // ListBoardViewers returns one page of the board's distinct viewers

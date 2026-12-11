@@ -73,3 +73,31 @@ func TestWriteFailedReadAnswersOnlyAReadThatFailed(t *testing.T) {
 		}
 	}
 }
+
+// WriteWriteFailure answers a change that failed by its cause: a clash is a
+// 409, a cause the asker can act on (a helpers.Refused, wrapped or not) a 400
+// in its own words, and anything else the server's, a 503 to try again
+// (ERRCODES-2, M13: the handlers lean on the 400 for "GitHub not connected",
+// a mention that isn't a person and GitHub refusing a pull request).
+func TestWriteWriteFailureAnswersARefusalAs400AndAFailureAs503(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/task/rename", nil)
+	for _, c := range []struct {
+		name string
+		err  error
+		code int
+		msg  string
+	}{
+		{"a refusal", Refused("GitHub not connected"), http.StatusBadRequest, "GitHub not connected"},
+		{"a wrapped refusal", fmt.Errorf("failed to get default branch: %w", Refused("GitHub API error 404")), http.StatusBadRequest, "GitHub API error 404"},
+		{"a clash", Conflict("That name is taken.", nil), http.StatusConflict, "That name is taken."},
+		{"a failed write", errors.New("rpc error: Unavailable"), http.StatusServiceUnavailable, "Couldn't rename the task. Try again in a moment."},
+	} {
+		w := httptest.NewRecorder()
+		WriteWriteFailure(w, r, c.err, "Couldn't rename the task.", "helpers/test")
+		var body map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &body)
+		if w.Code != c.code || body["msg"] != c.msg {
+			t.Errorf("%s: got %d %v, want %d %q", c.name, w.Code, body["msg"], c.code, c.msg)
+		}
+	}
+}

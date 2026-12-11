@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,12 +40,15 @@ import (
 	channelBusiness "github.com/akashc777/OneCamp/business/Channel"
 	conversationBusiness "github.com/akashc777/OneCamp/business/Conversation"
 	messagePipeline "github.com/akashc777/OneCamp/business/MessagePipeline"
+	userChannelNotificationBusiness "github.com/akashc777/OneCamp/business/UserChannelNotification"
 	chatController "github.com/akashc777/OneCamp/controllers/Chat"
 	conversationDomain "github.com/akashc777/OneCamp/domain/Conversation"
 	userDomain "github.com/akashc777/OneCamp/domain/User"
+	ucnDomain "github.com/akashc777/OneCamp/domain/UserChannelNotification"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/opensearchInit"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
+	postgressStruct "github.com/akashc777/OneCamp/models/postgres"
 	configModel "github.com/akashc777/OneCamp/models/postgres/Config"
 	conversationModels "github.com/akashc777/OneCamp/models/postgres/Conversation"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
@@ -258,7 +262,7 @@ func TestTheConversationsIndexFollowsTheGraph(t *testing.T) {
 		t.Fatalf("the private channel's post: %+v %v", pricing, err)
 	}
 
-	if err := channelBusiness.AddChannelModeratorEdge(ctx, ch, w.uids["jonas"]); err != nil {
+	if err := channelBusiness.AddChannelModeratorEdge(ctx, ch, &jonas.UserDgraphInfo); err != nil {
 		t.Fatal(err)
 	}
 	sameList(t, "after Jonas is made a manager", w.members(t, ch), "maya:manager", "jonas:manager", "sam:member", "olu:member")
@@ -277,8 +281,64 @@ func TestTheConversationsIndexFollowsTheGraph(t *testing.T) {
 	if err := channelBusiness.DeleteChannelModeratorEdge(ctx, chUID, w.uids["jonas"], ch); err != nil {
 		t.Fatal(err)
 	}
+	// Sam's level row: joining writes it, removing takes it. Members() is who
+	// the Notification Router tells about the channel.
+	counted := func() bool {
+		ids, _, err := ucnDomain.Members(ctx, ch, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.Contains(ids, strings.ToLower(w.people["sam"].String()))
+	}
+	for until := time.Now().Add(5 * time.Second); !counted(); time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal("the fixture is wrong: Sam never had a level row in the channel, so its removal would prove nothing")
+		}
+	}
+	// The row a removal the graph refuses puts back (CR-608 F1): taken with its
+	// level and when it was set, out of Members(), then back exactly as it was,
+	// and only once however often it is put back.
+	at := time.Date(2026, 3, 2, 9, 30, 0, 0, time.UTC)
+	asSet := func(when string) {
+		t.Helper()
+		if rows, level, updated := w.env.LevelRow(t, w.people["sam"].String(), ch); rows != 1 || level != postgressStruct.NOTIFICATION_TYPE_MENTION || !updated.Equal(at) {
+			t.Errorf("%s, Sam's level row: %d rows, %q set at %v; want one, %q set at %v", when, rows, level, updated, postgressStruct.NOTIFICATION_TYPE_MENTION, at)
+		}
+	}
+	if _, err := w.env.PG.Exec(`UPDATE users_channel_notification SET notification_type = $1, updated_at = $2 WHERE user_id = $3 AND channel_id = $4`,
+		postgressStruct.NOTIFICATION_TYPE_MENTION, at, w.people["sam"], ch); err != nil {
+		t.Fatal(err)
+	}
+	asSet("once set to mentions")
+	was, err := userChannelNotificationBusiness.RetireLevel(ctx, w.people["sam"].String(), ch)
+	if err != nil || was == nil {
+		t.Fatalf("taking Sam's level row: %+v %v", was, err)
+	}
+	if was.UserID != w.people["sam"].String() || was.ChannelID != ch {
+		t.Error("the row taken doesn't say whose and where it was, so putting it back would put back nobody's")
+	}
+	if was.Type != postgressStruct.NOTIFICATION_TYPE_MENTION || !was.UpdatedAt.Equal(at) {
+		t.Errorf("the row taken: %q set at %v; want %q set at %v", was.Type, was.UpdatedAt, postgressStruct.NOTIFICATION_TYPE_MENTION, at)
+	}
+	if counted() {
+		t.Error("with Sam's level row taken, Members() still counted him")
+	}
+	if err := userChannelNotificationBusiness.PutBackLevel(ctx, was); err != nil {
+		t.Fatalf("putting Sam's level row back: %v", err)
+	}
+	if !counted() {
+		t.Error("with Sam's level row put back, Members() didn't count him")
+	}
+	asSet("once put back")
+	if err := userChannelNotificationBusiness.PutBackLevel(ctx, was); err != nil {
+		t.Errorf("putting a row back that is already there: %v", err)
+	}
+	asSet("once put back twice")
 	if err := channelBusiness.DeleteChannelMemberEdge(ctx, chUID, w.uids["sam"], w.people["sam"].String(), ch); err != nil {
 		t.Fatal(err)
+	}
+	if counted() {
+		t.Error("once Sam's removal answered, Members() still counted him: the channel's posts and calls would still be sent to him")
 	}
 	sameList(t, "after Jonas steps down and Sam is taken out", w.members(t, ch), "maya:manager", "jonas:member", "sam:out", "olu:member")
 

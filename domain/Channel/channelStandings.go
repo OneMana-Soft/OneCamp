@@ -36,7 +36,7 @@ func ChannelStandings(ctx context.Context, channelUUIDs []string, userDgraphUID 
 			ch_post_policy
 			ch_deleted_at
 		}
-	}`, map[string]string{"$userId": dgraphUIDOrNone(userDgraphUID)}, "c")
+	}`, map[string]string{"$userId": dgraphquery.UIDOrNone(userDgraphUID)}, "c")
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "domain/ChannelStandings err: %+v", err)
 	}

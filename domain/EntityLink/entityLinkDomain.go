@@ -16,17 +16,20 @@ import (
 	"github.com/akashc777/OneCamp/initializers/dgraphInit"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	"github.com/akashc777/OneCamp/models/taskread"
-	"github.com/dgraph-io/dgo/v230/protos/api"
 )
 
 const (
 	SourceTask    = "task"
 	SourceProject = "project"
-	RefDoc        = "doc"
-	RefBoard      = "board"
-	// RefTask is a task a link names where a doc or a board may be (an
-	// event's links, business/Calendar eventFiles.go); a task links to a doc
-	// or a board, never to a task (refUUIDPredicate).
+	// SourceEvent is an event: its CalEvent node, the projection
+	// business/Calendar keeps (graphNodes.go), carries the docs, boards and
+	// tasks put on it as its own links (links.go).
+	SourceEvent = "event"
+	RefDoc      = "doc"
+	RefBoard    = "board"
+	// RefTask is a task a link names where a doc or a board may be: only an
+	// event's (business/Calendar eventFiles.go, the linked_tasks edge); a task
+	// or a project links to a doc or a board, never to a task (linkRequest).
 	RefTask = "task"
 )
 
@@ -61,14 +64,19 @@ func sourceUUIDPredicate(sourceType string) (string, bool) {
 		return "task_uuid", true
 	case SourceProject:
 		return "project_uuid", true
+	case SourceEvent:
+		return "cal_event_uuid", true
 	default:
 		return "", false
 	}
 }
 
 func sourceDeletedPredicate(sourceType string) string {
-	if sourceType == SourceProject {
+	switch sourceType {
+	case SourceProject:
 		return "project_deleted_at"
+	case SourceEvent:
+		return "cal_event_deleted_at"
 	}
 	return "task_deleted_at"
 }
@@ -79,70 +87,41 @@ func refUUIDPredicate(refType string) (string, bool) {
 		return "doc_uuid", true
 	case RefBoard:
 		return "board_uuid", true
+	case RefTask:
+		return "task_uuid", true
 	default:
 		return "", false
 	}
 }
 
 func refDeletedPredicate(refType string) string {
-	if refType == RefBoard {
+	switch refType {
+	case RefBoard:
 		return "board_deleted_at"
+	case RefTask:
+		return "task_deleted_at"
 	}
 	return "doc_deleted_at"
 }
 
 func edgePredicate(refType string) string {
-	if refType == RefBoard {
+	switch refType {
+	case RefBoard:
 		return "linked_boards"
+	case RefTask:
+		return "linked_tasks"
 	}
 	return "linked_docs"
 }
 
-// mutateLink adds or removes one (source)-(ref) edge. The conditional upsert
-// only fires when both nodes exist and are not soft-deleted, so a stale uuid
-// is a safe no-op rather than creating a blank node.
-func mutateLink(ctx context.Context, sourceType, sourceUUID, refType, refUUID string, remove bool) error {
-	srcPred, ok := sourceUUIDPredicate(sourceType)
-	if !ok {
-		return fmt.Errorf("invalid source type %q", sourceType)
-	}
-	refPred, ok := refUUIDPredicate(refType)
-	if !ok {
-		return fmt.Errorf("invalid reference type %q", refType)
-	}
-
-	query := fmt.Sprintf(`query {
-		src as var(func: eq(%s, %q)) @filter(%s)
-		ref as var(func: eq(%s, %q)) @filter(%s)
-	}`, srcPred, sourceUUID, notDeleted(sourceDeletedPredicate(sourceType)),
-		refPred, refUUID, notDeleted(refDeletedPredicate(refType)))
-
-	edgeJSON := fmt.Sprintf(`{"uid":"uid(src)","%s":[{"uid":"uid(ref)"}]}`, edgePredicate(refType))
-
-	mu := &api.Mutation{Cond: "@if(gt(len(src), 0) AND gt(len(ref), 0))"}
-	if remove {
-		mu.DeleteJson = []byte(edgeJSON)
-	} else {
-		mu.SetJson = []byte(edgeJSON)
-	}
-
-	_, err := dgraphInit.DoCommitNow(ctx, &api.Request{
-		Query:     query,
-		Mutations: []*api.Mutation{mu},
-	})
-	if err != nil {
-		helpers.LogErrorWithContext(ctx, "domain/mutateLink failed (%s->%s remove=%v) err: %+v", sourceType, refType, remove, err)
-		return err
-	}
-	return nil
-}
-
 func AddLink(ctx context.Context, sourceType, sourceUUID, refType, refUUID string) error {
-	return mutateLink(ctx, sourceType, sourceUUID, refType, refUUID, false)
+	_, err := PutLinks(ctx, sourceType, []Link{{Source: sourceUUID, Kind: refType, ID: refUUID}}, false)
+	return err
 }
 
 func RemoveLink(ctx context.Context, sourceType, sourceUUID, refType, refUUID string) error {
-	return mutateLink(ctx, sourceType, sourceUUID, refType, refUUID, true)
+	_, err := PutLinks(ctx, sourceType, []Link{{Source: sourceUUID, Kind: refType, ID: refUUID}}, true)
+	return err
 }
 
 type sourceLinksResp struct {
@@ -358,7 +337,9 @@ type refLinksResp struct {
 
 // GetReverseLinksForRef returns the tasks and projects that link a given
 // doc/board, annotated with the viewer's project membership so the caller can
-// hide entries in projects the viewer isn't part of.
+// hide entries in projects the viewer isn't part of. It is unfiltered: callers
+// go through business/EntityLink.GetReverseLinksForRef, which drops them
+// (helpers/readFilterGuard_test.go holds every other caller out).
 func GetReverseLinksForRef(ctx context.Context, refType, refUUID, userDgraphUID string) (tasks []*dgraphStruct.DgraphTask, projects []*dgraphStruct.DgraphProject, err error) {
 	refPred, ok := refUUIDPredicate(refType)
 	if !ok {

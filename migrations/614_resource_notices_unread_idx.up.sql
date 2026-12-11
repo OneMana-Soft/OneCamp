@@ -1,0 +1,12 @@
+-- no-transaction
+-- Migration 614: the index ReadNotices (domain/Activity, run through pgexec
+-- from business/ResourceView Opened) probes on every doc or board open: a
+-- person's unread notices on one resource. Partial
+-- (read_at IS NULL): it holds only what is still unread, so it shrinks as
+-- notices are read and the 90-day sweep (business/Follow cleanup.go) bounds
+-- it with the table. resource_notices is big: built CONCURRENTLY, one
+-- statement, outside a transaction (sqlx reads the first line). A build that
+-- fails leaves an INVALID index: drop it and run the migration again. A
+-- rerun WITHOUT the drop records 614 as applied over the INVALID index (IF
+-- NOT EXISTS skips it); the deploy's indisvalid check stops that.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS resource_notices_unread_idx ON resource_notices (user_uuid, resource_kind, resource_uuid) WHERE read_at IS NULL;

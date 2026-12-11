@@ -210,8 +210,9 @@ func TestDemoSeededContentStaysForEveryVisitor(t *testing.T) {
 		t.Error("the visitor's own channel was not archived")
 	}
 	// Editing the demo's channel without archiving it is still editing.
+	about := "What the launch team talks about"
 	code, out = call(visitor, channelController.UpdateChannelInfo, channelAdapter.UpdateChannelInfo{
-		ChannelUuid: ids["seededCh"].String(), ChannelName: "seededCh", ChannelAbout: "What the launch team talks about"})
+		ChannelUuid: ids["seededCh"].String(), ChannelName: "seededCh", ChannelAbout: &about})
 	allowed("the visitor editing the demo's channel", code, out)
 
 	// Projects.

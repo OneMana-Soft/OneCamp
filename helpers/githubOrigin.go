@@ -27,6 +27,17 @@ func WithSystemRead(ctx context.Context) context.Context {
 	return context.WithValue(ctx, SystemReadContextKey, true)
 }
 
+// WithoutSystemRead is ctx without the server's own read: work an event sets
+// going reads with the access checks, whatever read dispatched it (business/
+// Webhook notifyEventListeners), and a listener that reads in the background
+// says so itself, where it reads.
+func WithoutSystemRead(ctx context.Context) context.Context {
+	if !IsSystemRead(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, SystemReadContextKey, false)
+}
+
 // IsSystemRead reports whether this read is the server's own.
 func IsSystemRead(ctx context.Context) bool {
 	if ctx == nil {

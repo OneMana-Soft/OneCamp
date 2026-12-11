@@ -65,18 +65,57 @@ func Deliveries(ctx context.Context, webhookID uuid.UUID, state, cursor string, 
 		p.Items = items[:limit]
 		p.Next = strconv.FormatInt(items[limit-1].ID, 10)
 	}
+	if err := maskErrors(ctx, webhookID, p.Items); err != nil {
+		return Page{}, err
+	}
 	return p, nil
 }
 
-// Replay sends a webhook's delivery again from its first try, with the same
-// body and event id, and starts it now.
-func Replay(ctx context.Context, webhookID uuid.UUID, deliveryID int64) error {
-	ok, err := replayRow(ctx, webhookID, deliveryID)
+// maskErrors hides what looks like a credential in each delivery's last
+// error (MaskSecrets), and exactly what we hold for the webhook, live or
+// removed (its signing secret, its address's credentials: HeldSecrets): an
+// error written before reachError said its address, and a far end may sign
+// its URL with that secret. The webhook is read once, and only when there is
+// an error to hide, and its Masker built once for the page.
+func maskErrors(ctx context.Context, webhookID uuid.UUID, items []models.Row) error {
+	some := false
+	for _, d := range items {
+		some = some || (d.LastError != nil && *d.LastError != "")
+	}
+	if !some {
+		return nil
+	}
+	t, _, err := rows.target(ctx, webhookID)
 	if err != nil {
 		return err
 	}
-	if !ok {
+	mask := NewMasker(HeldSecrets(t.Secret, t.URL)...)
+	for i := range items {
+		if e := items[i].LastError; e != nil && *e != "" {
+			shown, _ := mask.MaskSecrets(*e)
+			items[i].LastError = &shown
+		}
+	}
+	return nil
+}
+
+// ErrNotFailed is a Send again of a delivery that hasn't failed: it was sent
+// again already and is on its way, or it is still being tried, or it arrived.
+var ErrNotFailed = errors.New("hooks: only a delivery that failed every try is sent again")
+
+// Replay sends a webhook's failed delivery again from its first try, with the
+// same body and event id, and starts it now: once, since only a dead one goes
+// (ErrNotFailed for any other, ErrNotFound for none).
+func Replay(ctx context.Context, webhookID uuid.UUID, deliveryID int64) error {
+	state, replayed, err := replayRow(ctx, webhookID, deliveryID)
+	if err != nil {
+		return err
+	}
+	if state == "" {
 		return ErrNotFound
+	}
+	if !replayed {
+		return ErrNotFailed
 	}
 	startSending([]int64{deliveryID})
 	return nil

@@ -30,7 +30,10 @@ package business
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strings"
+	"sync"
 
 	policyBusiness "github.com/akashc777/OneCamp/business/Policy"
 	"github.com/akashc777/OneCamp/helpers"
@@ -38,6 +41,7 @@ import (
 	roleModel "github.com/akashc777/OneCamp/models/postgres/ProjectRole"
 	restrictionModel "github.com/akashc777/OneCamp/models/postgres/TaskRestriction"
 	"github.com/akashc777/OneCamp/models/taskread"
+	taskReadGeneration "github.com/akashc777/OneCamp/models/taskread/generation"
 	"github.com/google/uuid"
 )
 
@@ -69,6 +73,21 @@ const (
 	NeedManagePeople
 	// NeedArchive archives or restores the project.
 	NeedArchive
+	// NeedSetStatus, NeedSetDates, NeedSetAssignee and NeedSetFields change
+	// one part of a task: its status (completing and reopening it included),
+	// its start and due dates and its repeat, its assignee (to someone who may
+	// see it, or nobody), and its custom fields' values. NeedEditTask carries
+	// all four; a task's assignee who comments on its project has them on
+	// that task (CanOnTask).
+	NeedSetStatus
+	NeedSetDates
+	NeedSetAssignee
+	NeedSetFields
+	// NeedSetPlan is a task's priority, labels, estimate, cycle (its releases
+	// with it) and milestone; NeedSetContent its name, description and files
+	// (asana-14).
+	NeedSetPlan
+	NeedSetContent
 )
 
 // Role is someone's place in a project.
@@ -129,6 +148,17 @@ type Standing struct {
 	// EditWho is the project's "Who can change tasks": EditMembers,
 	// EditAssigned or EditAdmins.
 	EditWho string
+	// FieldWho is the project's rule for each group of a task's fields.
+	FieldWho FieldRules
+	// Guest is whether the person is a guest of the workspace.
+	Guest bool
+	// Who is the person, by uuid.
+	Who string
+	// Adds is what the workspace's own role they hold here adds to Role
+	// (jira-14), each judged as a member's (Can, CanOnTask); Custom is that
+	// role's id and CustomName its name, "" for none.
+	Adds               Needs
+	Custom, CustomName string
 }
 
 // TaskFacts is how one person stands to one task beyond its project.
@@ -212,7 +242,9 @@ func Of(ctx context.Context, userUUID string, p *dgraphStruct.DgraphProject) (St
 }
 
 // OfMany is Of for many projects read for one person, by lower-case project
-// id, with one read of their role rows.
+// id, with one read of their role rows, which also says whether they are a
+// guest of the workspace (never the request's user, which a job or an agent
+// may lack: that would fail open).
 func OfMany(ctx context.Context, userUUID string, ps []*dgraphStruct.DgraphProject) (map[string]Standing, error) {
 	out, ids := graphStandings(ps)
 	me, err := uuid.Parse(userUUID)
@@ -223,12 +255,14 @@ func OfMany(ctx context.Context, userUUID string, ps []*dgraphStruct.DgraphProje
 		}
 		return out, nil
 	}
+	guest := false
 	if len(ids) > 0 {
-		rows, err := rolesIn(ctx, me, ids)
+		rows, isGuest, err := rolesOnce(ctx, me, ids)
 		if err != nil {
 			return nil, err
 		}
 		lowerBy(out, rows)
+		guest = isGuest
 	}
 	// Their projects' own policies, read together (PR1, the BE audit's #2).
 	var in []string
@@ -240,9 +274,16 @@ func OfMany(ctx context.Context, userUUID string, ps []*dgraphStruct.DgraphProje
 	if len(in) > 1 {
 		primeEditWho(ctx, in)
 	}
+	// Their field rules, all at once from the scopes just kept (asana-14).
+	fieldRules := map[string]FieldRules{}
+	if len(in) > 0 {
+		fieldRules = fieldWhoIn(ctx, in)
+	}
 	for key, s := range out {
+		s.Who, s.Guest = me.String(), guest
 		if s.Role != RoleNone {
 			s.EditWho = editWho(ctx, key)
+			s.FieldWho = fieldRules[key]
 		}
 		if viaToken(ctx) {
 			s = s.asToken()
@@ -250,6 +291,63 @@ func OfMany(ctx context.Context, userUUID string, ps []*dgraphStruct.DgraphProje
 		out[key] = s
 	}
 	return out, nil
+}
+
+// keptRoles is what rolesOnce has read of one reader's roles in this reading
+// request: the projects asked about (a project with no row reads as none),
+// the role rows among them, and whether the reader is a guest.
+type keptRoles struct {
+	mu    sync.Mutex
+	asked map[uuid.UUID]bool
+	rows  map[uuid.UUID]roleModel.Held
+	guest bool
+}
+
+// rolesOnce is rolesIn, read once per reading request for each project: the
+// read filter (hidden: the projects of the rows it leaves out) and the page's
+// rights (DecoratePage) ask the reader's role in the same project, and the
+// second asks Postgres nothing. Only the projects not yet asked about are
+// read. A write, or a ctx with no place, reads fresh each time (taskread.Keep).
+// A role row changed during a reading request doesn't drop what it kept
+// (taskread.Keep's generation moves on restriction and triage writes, never on
+// project_roles), so a stale entry would answer the page's rights and read
+// filter by the role at the request's first ask (a reader just lowered or
+// removed still shown and offered what the old role allowed); none can,
+// since an entry lives one GET, is keyed by reader and project, and every
+// role write is a POST, which reads fresh.
+func rolesOnce(ctx context.Context, me uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]roleModel.Held, bool, error) {
+	kept, err := taskread.Keep(ctx, "project-roles:"+me.String(), func() (*keptRoles, error) {
+		return &keptRoles{asked: map[uuid.UUID]bool{}, rows: map[uuid.UUID]roleModel.Held{}}, nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	kept.mu.Lock()
+	defer kept.mu.Unlock()
+	var missing []uuid.UUID
+	for _, id := range ids {
+		if !kept.asked[id] {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) > 0 {
+		rows, guest, err := rolesIn(ctx, me, missing)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, id := range missing {
+			kept.asked[id] = true
+		}
+		maps.Copy(kept.rows, rows)
+		kept.guest = guest
+	}
+	out := make(map[uuid.UUID]roleModel.Held, len(ids))
+	for _, id := range ids {
+		if row, ok := kept.rows[id]; ok {
+			out[id] = row
+		}
+	}
+	return out, kept.guest, nil
 }
 
 // viaToken is whether the call acts through an API token: the public API, MCP,
@@ -301,9 +399,24 @@ func FactsFor(ctx context.Context, userUUID, userUID string, t *dgraphStruct.Dgr
 	return many[strings.ToLower(t.Uuid)], nil
 }
 
-// FactsForMany is FactsFor for many tasks, by lower-case task uuid, with one
-// read of their restrictions.
+// FactsForMany is FactsFor for many tasks, by lower-case task uuid, from one
+// read of their own restriction rows however many tasks (restrictionsOf):
+// every check reads them as they stand, on a reading request too.
 func FactsForMany(ctx context.Context, userUUID, userUID string, ts ...*dgraphStruct.DgraphTask) (map[string]TaskFacts, error) {
+	return factsForMany(ctx, false, userUUID, userUID, ts...)
+}
+
+// pageFacts is FactsForMany for a page's hints alone (decorate,
+// DecoratePage: what the reader may do with each task, which a write checks
+// again from its tasks' own rows): on a reading request they come from the
+// rows its read filter decided by (restrictionCandidates, kept for the
+// request and read again after a change: taskread.Keep), so the page's hints
+// make no read of their own. Never for a check.
+func pageFacts(ctx context.Context, userUUID, userUID string, ts ...*dgraphStruct.DgraphTask) (map[string]TaskFacts, error) {
+	return factsForMany(ctx, true, userUUID, userUID, ts...)
+}
+
+func factsForMany(ctx context.Context, hints bool, userUUID, userUID string, ts ...*dgraphStruct.DgraphTask) (map[string]TaskFacts, error) {
 	out := make(map[string]TaskFacts, len(ts))
 	var ids []uuid.UUID
 	for _, t := range ts {
@@ -318,25 +431,24 @@ func FactsForMany(ctx context.Context, userUUID, userUID string, ts ...*dgraphSt
 	if len(ids) == 0 {
 		return out, nil
 	}
-	restrictions, err := restrictionsOf(ctx, ids)
+	me, err := uuid.Parse(strings.TrimSpace(userUUID))
+	if err != nil {
+		me = uuid.Nil
+	}
+	rows, err := factRows(ctx, hints, me, ids)
 	if err != nil {
 		return nil, err
 	}
-	me, _ := uuid.Parse(userUUID)
 	var through []string // restricted with a task above it, not let in by name
-	for id, r := range restrictions {
-		key := id.String()
+	for _, c := range rows {
+		key := c.TaskID.String()
 		f, ok := out[key]
-		if !ok || !r.Restricted {
+		if !ok {
 			continue
 		}
 		f.Restricted = true
-		for _, g := range r.Grants {
-			if me != uuid.Nil && g == me {
-				f.Granted = true
-			}
-		}
-		if !f.Granted && r.Via != uuid.Nil && me != uuid.Nil {
+		f.Granted = me != uuid.Nil && c.Granted
+		if !f.Granted && c.Via != uuid.Nil && me != uuid.Nil {
 			through = append(through, key)
 		}
 		out[key] = f
@@ -357,6 +469,30 @@ func FactsForMany(ctx context.Context, userUUID, userUID string, ts ...*dgraphSt
 		}
 	}
 	return out, nil
+}
+
+// factRows are the restriction rows facts are decided by, each Granted when me
+// is let in by name. For a page's hints on a reading request (GET, HEAD) they
+// are the reader's rows its read filter decided by (restrictionCandidates):
+// the hints make no read of their own. Otherwise they are ids' own rows read
+// fresh (restrictionsOf): a check never takes the rows a read decided by
+// (MAIN 17 Nov), so it is never wider than those rows say now.
+func factRows(ctx context.Context, hints bool, me uuid.UUID, ids []uuid.UUID) ([]restrictionModel.Candidate, error) {
+	if hints && taskReadGeneration.IsCacheable(ctx) {
+		return restrictionCandidates(ctx, me)
+	}
+	got, err := restrictionsOf(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]restrictionModel.Candidate, 0, len(got))
+	for id, r := range got {
+		if r.Restricted {
+			rows = append(rows, restrictionModel.Candidate{TaskID: id, ProjectID: r.ProjectID, Via: r.Via,
+				Granted: me != uuid.Nil && slices.Contains(r.Grants, me)})
+		}
+	}
+	return rows, nil
 }
 
 // FactsOf is how the person (by graph uid) stands to t beyond its project, as
@@ -412,17 +548,34 @@ func graphStandings(ps []*dgraphStruct.DgraphProject) (map[string]Standing, []uu
 	return out, ids
 }
 
+// rolesOnly is role rows that carry no custom role: who may see a restricted
+// task (hiddenAmong) asks only whether someone runs its project. Pure.
+func rolesOnly(rows map[uuid.UUID]string) map[uuid.UUID]roleModel.Held {
+	out := make(map[uuid.UUID]roleModel.Held, len(rows))
+	for id, role := range rows {
+		out[id] = roleModel.Held{Role: role}
+	}
+	return out
+}
+
 // lowerBy lowers each standing with a role to what the person's role row in
-// its project says, when that says less (a row never raises one). Pure.
-func lowerBy(out map[string]Standing, rows map[uuid.UUID]string) {
+// its project says, when that says less (a row never raises one). A custom
+// role on the row adds to the standing only where the row's role is the one
+// that holds: someone off the project's edges gets nothing from it. Pure.
+func lowerBy(out map[string]Standing, rows map[uuid.UUID]roleModel.Held) {
 	for id, row := range rows {
 		key := id.String()
 		s, ok := out[key]
 		if !ok {
 			continue
 		}
-		if r, ok := ParseRole(row); ok && s.Role != RoleNone {
+		if r, ok := ParseRole(row.Role); ok && s.Role != RoleNone {
 			s.Role = Lower(s.Role, r)
+			if s.Role == r && row.Custom != uuid.Nil {
+				// Never above the role's own floor, whatever the row says.
+				s.Role = Lower(s.Role, FloorOf(row.Adds))
+				s.Adds, s.Custom, s.CustomName = NeedsOf(row.Adds), row.Custom.String(), row.CustomName
+			}
 		}
 		out[key] = s
 	}

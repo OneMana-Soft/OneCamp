@@ -100,6 +100,19 @@ func personOf(who *model.UserInfo) uuid.UUID {
 	return id
 }
 
+// theirsAlone is next as the person's own change writes it (V-1705): when
+// who is the person whose event it is (owner: the row, or its series), it
+// is theirs alone and who set it for them goes; the admin audit log keeps
+// who did. who is the acting member: an agent or token acting for the
+// person is the person, and one acting for anyone else (an admin's own agent
+// too) never clears it. Every owner write calls it: update, updateSeries,
+// updateThis, splitAt and a CalDAV PUT (davEdit); Google's pull never does.
+func theirsAlone(who *model.UserInfo, owner, next *models.Event) {
+	if personOf(who) == owner.CreatedBy {
+		next.SetBy = nil
+	}
+}
+
 // role is how someone is on an event.
 type role int
 
@@ -295,6 +308,9 @@ func (s *service) namesOf(ctx context.Context, rows []instance, guests map[uuid.
 		if e.DeletedBy != nil {
 			add(*e.DeletedBy)
 		}
+		if e.SetBy != nil {
+			add(*e.SetBy)
+		}
 		for _, a := range guests[e.owner().ID] {
 			if a.UserID != nil {
 				add(*a.UserID)
@@ -379,6 +395,12 @@ func (s *service) views(ctx context.Context, reader *model.UserInfo, rows []inst
 			by := personNamed(*e.DeletedBy, names)
 			v.DeletedBy = &by
 		}
+		// Who set a person's time off for them, to whoever reads its details
+		// (busyView, for a busy-only viewer, never carries it).
+		if e.SetBy != nil {
+			by := personNamed(*e.SetBy, names)
+			v.SetBy = &by
+		}
 		if series := inst.owner(); series.RRule != "" {
 			sStart, loc, _ := seriesTime(series)
 			text := ""
@@ -406,6 +428,9 @@ func (s *service) views(ctx context.Context, reader *model.UserInfo, rows []inst
 		for _, a := range guestsShown(inst.owner(), occ[inst.ref], me) {
 			at := Attendee{Role: a.Role, Response: a.Response, Note: a.Note, RespondedAt: a.RespondedAt,
 				Proposal: proposalShown(a, inst.Event, me, mayChangeIt)}
+			if a.Earlier != nil {
+				at.EarlierAnswer = &EarlierAnswer{Response: a.Earlier.Response, AnsweredAt: a.Earlier.At}
+			}
 			if a.UserID != nil {
 				at.Person = personNamed(*a.UserID, names)
 				at.OutOfOffice = away[inst.ref][at.UUID]
@@ -497,13 +522,16 @@ func (s *service) announce(ctx context.Context, who *model.UserInfo, kind resour
 	})
 }
 
-// create writes a new event for who, on their own calendar, with the guests
-// that can be invited and its files (checked: fileRefsOf, mayOpenAll).
-func (s *service) create(ctx context.Context, who *model.UserInfo, e *models.Event, wanted []GuestInput, files []FileRef, syncToGoogle bool) (*models.Event, []models.Attendee, error) {
+// create writes a new event owned by owner, on their own calendar unless the
+// writer chose one (checked by Create), with the guests that can be invited
+// and its files (checked: fileRefsOf, mayOpenAll). who wrote it, and is the
+// actor its change is told and audited as: the owner, or an admin setting
+// the owner's time off for them (setTimeOffFor).
+func (s *service) create(ctx context.Context, who *model.UserInfo, owner uuid.UUID, e *models.Event, wanted []GuestInput, files []FileRef, syncToGoogle bool) (*models.Event, []models.Attendee, error) {
 	if err := check(e); err != nil {
 		return nil, nil, err
 	}
-	me := personOf(who)
+	me := owner
 	if me == uuid.Nil {
 		return nil, nil, ErrEventNotFound
 	}
@@ -519,7 +547,12 @@ func (s *service) create(ctx context.Context, who *model.UserInfo, e *models.Eve
 		}
 	}
 	now := s.now()
-	e.ID, e.CalendarID, e.CreatedBy = s.newID(), calendar, me
+	// A new id, unless the writer named it first (setTimeOffFor names it in
+	// its audit row before the write).
+	if e.ID == uuid.Nil {
+		e.ID = s.newID()
+	}
+	e.CalendarID, e.CreatedBy = calendar, me
 	e.ICalUID, e.Source, e.Sequence = e.ID.String()+"@onecamp", sourceOneCamp, 0
 	e.CreatedAt, e.UpdatedAt, e.DeletedAt, e.DeletedBy = now, now, nil, nil
 	guests := make([]models.Attendee, 0, len(invited))
@@ -722,16 +755,28 @@ func (s *service) update(ctx context.Context, who *model.UserInfo, cur, next *mo
 	if err := mayEdit(roleOf(cur, curGuests, personOf(who)), cur, next, curGuests, wanted); err != nil {
 		return nil, nil, err
 	}
+	theirsAlone(who, cur, next)
 	if err := check(next); err != nil {
 		return nil, nil, err
 	}
-	now := s.now()
+	// The database keeps microseconds: the move's time is the row's, exactly.
+	now := s.now().Truncate(time.Microsecond)
 	g, err := s.guestsFor(ctx, cur, curGuests, wanted, now)
 	if err != nil {
 		return nil, nil, err
 	}
 	next.ID, next.UpdatedAt = cur.ID, now
-	seq, err := s.store.update(ctx, next, expect, g.writes())
+	// One "did the time change" rule, the notice's (V-816): it sets the
+	// row's times_set_at, and only a move keeps the mover's answer.
+	changed := changedFields(cur, next, g.changed())
+	w := g.writes()
+	if w.moved = slices.Contains(changed, "time"); w.moved {
+		w.keep = keepFor(cur, curGuests, personOf(who), cur.ID, cur.ID, nil, &now)
+	}
+	seq, err := s.store.update(ctx, next, expect, w)
+	if err == nil {
+		g.after = w.keep.with(g.after)
+	}
 	switch {
 	case errors.Is(err, models.ErrStale):
 		return nil, nil, s.stale(ctx, who, cur.ID)
@@ -742,14 +787,16 @@ func (s *service) update(ctx context.Context, who *model.UserInfo, cur, next *mo
 	}
 	next.Sequence = seq
 	removed := helpers.UUIDStrings(g.remove)
-	changed := changedFields(cur, next, g.changed())
 	if cur.RRule != next.RRule {
 		changed = append(changed, "recurrence")
 	}
 	subjects := append(guestIDs(g.after), removed...)
 	s.announce(ctx, who, resourceEventBusiness.CalendarEventUpdated, next, subjects, map[string]string{"changed": strings.Join(changed, ",")})
 	s.effects.updated(ctx, who, cur, next, curGuests, g.after, wanted != nil, removed)
-	s.tells.tell(ctx, who, telling{what: toldChanged, event: next, was: cur, now: next, guestsBefore: curGuests, guestsAfter: g.after, changed: changed})
+	// A guest's move by their booking's link tells its members itself: the
+	// store tells its email guests alone (CR-518 F1).
+	s.tells.tell(ctx, who, telling{what: toldChanged, event: next, was: cur, now: next, guestsBefore: curGuests, guestsAfter: g.after, changed: changed,
+		outsidersOnly: bookingTells(ctx)})
 	return next, g.after, nil
 }
 
@@ -828,8 +875,11 @@ func (s *service) remove(ctx context.Context, who *model.UserInfo, cur *models.E
 	s.endCall(ctx, cur.ID, cur.CallRoom)
 	s.announce(ctx, who, resourceEventBusiness.CalendarEventDeleted, cur, guestIDs(guests), nil)
 	s.effects.deleted(ctx, who, cur, guests)
+	// A guest's cancel by their booking's link tells its members itself: the
+	// store tells its email guests alone (CR-518 F1).
 	if len(guests) > 0 {
-		s.tells.tell(ctx, who, telling{what: toldCancelled, event: cur, now: cur, guestsBefore: guests, guestsAfter: guests})
+		s.tells.tell(ctx, who, telling{what: toldCancelled, event: cur, now: cur, guestsBefore: guests, guestsAfter: guests,
+			outsidersOnly: bookingTells(ctx)})
 	}
 	return nil
 }
@@ -991,7 +1041,7 @@ func (s *service) Create(ctx context.Context, who *model.UserInfo, in EventInput
 	if err := s.mayOpenAll(ctx, who, files); err != nil {
 		return nil, err
 	}
-	created, guests, err := s.create(withoutSending(ctx, in.Notify), who, e, in.Attendees, files, in.SyncToGoogle)
+	created, guests, err := s.create(withoutSending(ctx, in.Notify), who, personOf(who), e, in.Attendees, files, in.SyncToGoogle)
 	if err != nil {
 		return nil, err
 	}

@@ -13,10 +13,12 @@ func (p *DgraphProject) ReaderIsIn() bool {
 
 // ProjectTriage is a project's triage as one who may read its queue sees it
 // (project_triage): on, and how many wait that no snooze holds back. Never
-// stored; laid on a project read for them, after the read.
+// stored; laid on a project read for them, after the read. A project read
+// always says how many wait, none as 0; New task's list (Triage LayTakes) says
+// only that it is on, so its Waiting is nil and the field is left out.
 type ProjectTriage struct {
 	On      bool `json:"on"`
-	Waiting int  `json:"waiting"`
+	Waiting *int `json:"waiting,omitempty"`
 }
 
 // ProjectAccess is what someone may do in a project, as the app shows it
@@ -24,9 +26,12 @@ type ProjectTriage struct {
 // stored; set on a project read for them, after the read.
 type ProjectAccess struct {
 	// Role is admin, member, commenter or viewer; "" outside the project.
-	Role    string `json:"role"`
-	View    bool   `json:"view"`
-	Comment bool   `json:"comment"`
+	Role string `json:"role"`
+	// CustomRole is the id of the workspace's own role they hold there, over
+	// Role (jira-14); "" for none.
+	CustomRole string `json:"custom_role,omitempty"`
+	View       bool   `json:"view"`
+	Comment    bool   `json:"comment"`
 	// CreateTasks makes tasks and sub-tasks.
 	CreateTasks bool `json:"create_tasks"`
 	// EditTasks is which tasks they change: all, those assigned to them
@@ -57,4 +62,20 @@ type TaskAccess struct {
 	// Restrict is whether they may choose who sees the task (WA2): its
 	// project's admins, and its creator while they may change it.
 	Restrict bool `json:"restrict"`
+	// SetStatus, SetDates, SetAssignee and SetFields are whether they may
+	// change its status, its start and due dates, its assignee and its custom
+	// fields' values: with Edit unless the project's field rule keeps one,
+	// and for its assignee who comments on its project, where members may
+	// work.
+	SetStatus   bool `json:"set_status"`
+	SetDates    bool `json:"set_dates"`
+	SetAssignee bool `json:"set_assignee"`
+	SetFields   bool `json:"set_fields"`
+	// SetPlan and SetContent are whether they may change its planning
+	// (priority, labels, estimate, cycle, milestone) and its content (name,
+	// description, files). Why words each group the project's field rule
+	// keeps from them, by group (asana-14).
+	SetPlan    bool              `json:"set_plan"`
+	SetContent bool              `json:"set_content"`
+	Why        map[string]string `json:"why,omitempty"`
 }

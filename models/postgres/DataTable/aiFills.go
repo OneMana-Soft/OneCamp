@@ -11,6 +11,7 @@ import (
 	"errors"
 	"time"
 
+	tableDomain "github.com/akashc777/OneCamp/domain/DataTable"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/models/pgexec"
 	"github.com/google/uuid"
@@ -227,6 +228,21 @@ func RowsToFillAfter(ctx context.Context, tableId uuid.UUID, field string, key s
 		return nil, err
 	}
 	return rows, nil
+}
+
+// RowToRefill is the live row a turn of a write's autofill fills into the
+// change set into (uuid.Nil: none), read in one statement with whether into
+// was undone (tableDomain.RowToRefillSQL): nil when the row is gone, or the
+// autofill was undone, as the undo of the write that made its rows undoes
+// it, so the turn writes nothing and asks no model.
+func RowToRefill(ctx context.Context, tableId, rowId, into uuid.UUID) (*Row, error) {
+	r, _, err := pgexec.QueryOne(ctx, tableDomain.RowToRefillSQL,
+		func(r pgexec.Row) (*Row, error) { return scanRow(r) }, rowId, tableId, nullUUID(into))
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "models/RowToRefill err: %+v", err)
+		return nil, err
+	}
+	return r, nil
 }
 
 // StartChangeSet stores cs, with no changes yet: the change set a fill's

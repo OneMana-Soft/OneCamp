@@ -5,21 +5,29 @@ import (
 
 	domain "github.com/akashc777/OneCamp/domain/Project"
 	userDomain "github.com/akashc777/OneCamp/domain/User"
+	"github.com/akashc777/OneCamp/helpers"
 )
 
 // HasMember reports whether the person with userUUID is in the project, as a
 // member or one of its admins (who may see its tasks; see Task.CanViewTask).
 // Someone who isn't an active person is in nothing.
 func HasMember(ctx context.Context, userUUID, projectID string) (bool, error) {
+	in, _, err := MemberOf(ctx, userUUID, projectID)
+	return in, err
+}
+
+// MemberOf is HasMember, and whether the project is archived, from the one
+// read: what adding to a project asks (an archived one takes nothing new).
+func MemberOf(ctx context.Context, userUUID, projectID string) (in, archived bool, err error) {
 	user, err := userDomain.GetActiveDgraphUserInfoByUUID(ctx, userUUID)
 	if err != nil || user == nil || user.Uid == "" {
-		return false, err
+		return false, false, err
 	}
 	p, err := domain.GetBasicDgraphProjectInfo(ctx, projectID, user.Uid)
-	if err != nil {
-		return false, err
+	if err != nil || p == nil || p.Uuid != projectID {
+		return false, false, err
 	}
-	return p != nil && p.Uuid == projectID && (p.IsProjectMember > 0 || p.IsProjectAdmin > 0), nil
+	return p.IsProjectMember > 0 || p.IsProjectAdmin > 0, helpers.IsSoftDeleted(p.DeletedAt), nil
 }
 
 // MembersAmong is which of these people are in the project (members or

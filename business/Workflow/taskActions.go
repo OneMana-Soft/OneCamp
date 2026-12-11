@@ -217,11 +217,8 @@ func checkTaskActionsIn(ctx context.Context, projectID string, branches ...[]Wor
 			}
 			for _, id := range act.UserIDs {
 				ok, err := memberOf(ctx, id, projectID)
-				if err != nil {
+				if err := namedInProject(ctx, ok, err); err != nil {
 					return err
-				}
-				if !ok {
-					return fmt.Errorf("everyone a rule names must be in the project")
 				}
 			}
 		}

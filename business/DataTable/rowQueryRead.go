@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 
-	accessBusiness "github.com/akashc777/OneCamp/business/Access"
 	query "github.com/akashc777/OneCamp/business/QuerySpec"
 	rowQuery "github.com/akashc777/OneCamp/business/RowQuery"
 	model "github.com/akashc777/OneCamp/models/postgres/DataTable"
@@ -45,7 +44,7 @@ type RowsWindow struct {
 // own, beside its first window).
 func QueryRows(ctx context.Context, table uuid.UUID, actor Actor, spec query.Spec, page query.Page, count bool) (*RowsWindow, error) {
 	spec.Scope = query.Scope{Kind: query.ScopeTable, ID: table.String()}
-	who := accessBusiness.Subject{UserUUID: actor.UserID.String(), Admin: actor.IsAdmin}
+	who := subjectOf(actor)
 	qctx := rowQuery.WithZone(ctx, zoneFrom(ctx))
 	if count {
 		qctx = rowQuery.WithCount(qctx)
@@ -64,7 +63,13 @@ func QueryRows(ctx context.Context, table uuid.UUID, actor Actor, spec query.Spe
 			ids = append(ids, id)
 		}
 	}
-	rows, err := windowRows(asViewer(ctx, actor), table, ids, held)
+	// A later window's formulas read the totals its reader's last read
+	// worked out (totalsKept.go), not the whole table's again.
+	wctx := ctx
+	if page.After != "" || page.At > 0 {
+		wctx = asLaterWindow(ctx)
+	}
+	rows, err := windowRows(asViewer(wctx, actor), table, ids, held)
 	if err != nil {
 		return nil, err
 	}

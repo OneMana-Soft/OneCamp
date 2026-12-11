@@ -92,9 +92,9 @@ func newCommentWorld(t *testing.T) *commentWorld {
 	w := &commentWorld{threads: &fakeThreads{}, member: uuid.New(), table: uuid.New(), row: uuid.New(), field: uuid.New(),
 		agent: uuid.NewString(), level: accessBusiness.LevelComment}
 	w.homes = map[uuid.UUID]model.RowHome{w.row: {Table: w.table}}
-	oldThreads, oldHomes, oldDecide, oldFields := threadBusiness.Threads, rowHomes, decideRow, fieldsOf
+	oldThreads, oldHomes, oldDecide, oldFields, oldTables := threadBusiness.Threads, rowHomes, decideRow, fieldsOf, tablesByIDs
 	t.Cleanup(func() {
-		threadBusiness.Threads, rowHomes, decideRow, fieldsOf = oldThreads, oldHomes, oldDecide, oldFields
+		threadBusiness.Threads, rowHomes, decideRow, fieldsOf, tablesByIDs = oldThreads, oldHomes, oldDecide, oldFields, oldTables
 	})
 	threadBusiness.Threads = w.threads
 	rowHomes = func(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]model.RowHome, error) {
@@ -108,6 +108,10 @@ func newCommentWorld(t *testing.T) *commentWorld {
 	}
 	decideRow = func(context.Context, accessBusiness.Subject, uuid.UUID) (accessBusiness.Decision, error) {
 		return accessBusiness.Decision{Level: w.level}, nil
+	}
+	// The table is the workspace's: the token's member opens it (sight).
+	tablesByIDs = func(_ context.Context, ids []uuid.UUID) ([]*model.DataTable, error) {
+		return []*model.DataTable{{Id: ids[0], Visibility: model.VisibilityWorkspace}}, nil
 	}
 	fieldsOf = func(_ context.Context, table uuid.UUID) ([]*model.Field, error) {
 		w.fieldReads++
@@ -142,11 +146,14 @@ func (w *commentWorld) serve(t *testing.T, name string, args map[string]any) (an
 	return nil, nil
 }
 
+// nothingHere is the API's one 404's words.
+var nothingHere = v1api.Refuse(v1api.Unseen, "").Message
+
 func refusedAs(t *testing.T, err error, status int, message string) {
 	t.Helper()
 	e := asAPIError(t, err)
-	if e.Status != status || !strings.Contains(e.Message, message) {
-		t.Fatalf("refused %d %q, want %d with %q", e.Status, e.Message, status, message)
+	if e.Status != status || !strings.Contains(e.Message+" "+e.Hint, message) {
+		t.Fatalf("refused %d %q (%q), want %d with %q", e.Status, e.Message, e.Hint, status, message)
 	}
 }
 
@@ -216,11 +223,11 @@ func TestARowTheTableDoesntHoldHasNoCommentsThere(t *testing.T) {
 			w := newCommentWorld(t)
 			w.homes = tc.homes(w)
 			_, err := w.serve(t, "tables.row.comments.list", nil)
-			refusedAs(t, err, http.StatusNotFound, "there is no such row")
+			refusedAs(t, err, http.StatusNotFound, nothingHere)
 			_, err = w.serve(t, "tables.row.comment.create", map[string]any{"text": "hi"})
-			refusedAs(t, err, http.StatusNotFound, "there is no such row")
+			refusedAs(t, err, http.StatusNotFound, nothingHere)
 			_, err = w.serve(t, "tables.row.comment.create", map[string]any{"text": "hi", "thread": "t1"})
-			refusedAs(t, err, http.StatusNotFound, "there is no such row")
+			refusedAs(t, err, http.StatusNotFound, nothingHere)
 			if len(w.threads.calls) != 0 {
 				t.Fatalf("threads asked %v, want nothing", w.threads.calls)
 			}
@@ -267,7 +274,7 @@ func TestACommentStartsAThreadOnTheRowOrOneOfItsCells(t *testing.T) {
 	}
 
 	_, err = w.serve(t, "tables.row.comment.create", map[string]any{"text": "Where?", "field": uuid.NewString()})
-	refusedAs(t, err, http.StatusNotFound, "there is no such field")
+	refusedAs(t, err, http.StatusNotFound, nothingHere)
 	if len(w.threads.calls) != 2 {
 		t.Fatalf("threads asked %v for a field the table hasn't got", w.threads.calls)
 	}
@@ -290,7 +297,7 @@ func TestACellsFieldIsCheckedOnlyForSomeoneWhoMayOpenTheRow(t *testing.T) {
 	w.level = accessBusiness.LevelNone
 	w.threads.errs = map[string]error{"Create": threadBusiness.ErrNotFound}
 	_, err := w.serve(t, "tables.row.comment.create", map[string]any{"text": "hi", "field": uuid.NewString()})
-	refusedAs(t, err, http.StatusNotFound, "there is no such row")
+	refusedAs(t, err, http.StatusNotFound, nothingHere)
 	if w.fieldReads != 0 {
 		t.Fatalf("the table's fields were read %d times for someone who can't open the row", w.fieldReads)
 	}
@@ -326,7 +333,7 @@ func TestAReplyJoinsItsThreadOnlyOnThisRow(t *testing.T) {
 		w.threads.got = threadBusiness.View{Thread: elsewhere}
 		w.threads.calls = nil
 		_, err = w.serve(t, "tables.row.comment.create", map[string]any{"text": "Done", "thread": "t2"})
-		refusedAs(t, err, http.StatusNotFound, "there is no such thread on this row")
+		refusedAs(t, err, http.StatusNotFound, nothingHere)
 		if !slices.Equal(w.threads.calls, []string{"Get"}) {
 			t.Fatalf("asked %v for a thread on %s %s, want no reply", w.threads.calls, elsewhere.ResourceKind, elsewhere.ResourceUUID)
 		}
@@ -351,7 +358,7 @@ func TestTheThreadsRefusalsAnswerInTheAPIsErrorBody(t *testing.T) {
 		{&threadBusiness.Invalid{Msg: "That comment is too long."}, http.StatusBadRequest, "That comment is too long."},
 		{&threadBusiness.Refusal{Msg: "You can only read this table."}, http.StatusForbidden, "You can only read this table."},
 		{threadBusiness.ErrForbidden, http.StatusForbidden, "may not comment"},
-		{threadBusiness.ErrNotFound, http.StatusNotFound, "there is no such row"},
+		{threadBusiness.ErrNotFound, http.StatusNotFound, nothingHere},
 		{threadBusiness.ErrGone, http.StatusGone, "in its table's trash"},
 		{errors.New("pq: connection reset"), http.StatusServiceUnavailable, "couldn't be read or saved"},
 	} {

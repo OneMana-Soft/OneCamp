@@ -5,7 +5,6 @@ package business
 
 import (
 	"context"
-	"encoding/json"
 
 	importModels "github.com/akashc777/OneCamp/models/postgres/SlackImport"
 	"github.com/google/uuid"
@@ -42,11 +41,6 @@ func UpdateStatus(ctx context.Context, jobId uuid.UUID, status string, stage, er
 // UpdateStatusFrom sets a job's status when it is one of from.
 func UpdateStatusFrom(ctx context.Context, jobId uuid.UUID, from []string, status string, stage, errMsg *string) (bool, error) {
 	return importModels.UpdateStatusFrom(ctx, jobId, from, status, stage, errMsg)
-}
-
-// UpdateOptions saves a job's options.
-func UpdateOptions(ctx context.Context, jobId uuid.UUID, options json.RawMessage) error {
-	return importModels.UpdateOptions(ctx, jobId, options)
 }
 
 // FindCompletedJobByHash is a finished import of the same export, if any.

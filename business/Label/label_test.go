@@ -135,3 +135,49 @@ func TestEveryRuleHasItsWordsAndARefusalItsCode(t *testing.T) {
 		t.Fatalf("the refusal: %d %s", rec.Code, rec.Body)
 	}
 }
+
+// Forbids answers what Allows would, ahead of any attempt and refusing no one
+// (a call's stage marks a board its recordings leave out): an item whose label
+// carries the rule is forbidden, one with no label or a label without it is
+// not, and one whose label can't be read is forbidden too, the error saying
+// why. It never reaches the refusal, so it writes no row in the log.
+func TestForbidsSaysWhatAllowsWouldRefuseWithNoRow(t *testing.T) {
+	stand := func(context.Context, Who, string) (Standing, error) { return Standing{}, nil }
+	RegisterKind(Kind{Name: "forbids-thing", Noun: "thing", Category: "docs", Stand: stand})
+	old := itemLabel
+	t.Cleanup(func() { itemLabel = old })
+	item := uuid.New()
+	down := errors.New("labels can't be read")
+	for name, c := range map[string]struct {
+		label  *Label
+		err    error
+		forbid bool
+	}{
+		"no label":                        {nil, nil, false},
+		"a label without the rule":        {&Label{Name: "Internal", Rules: []string{RuleNoGuestLinks}}, nil, false},
+		"a label with the rule":           {&Label{Name: "Drafts", Rules: []string{RuleNoExport}}, nil, true},
+		"a label that can't be read":      {nil, down, true},
+		"a label with the rule, and more": {&Label{Name: "Confidential", Rules: []string{RuleNoGuestLinks, RuleNoExport}}, nil, true},
+	} {
+		itemLabel = func(_ context.Context, kind string, id uuid.UUID) (*Label, error) {
+			if kind != "forbids-thing" || id != item {
+				t.Errorf("%s: asked the label of %s %s, want the item's", name, kind, id)
+			}
+			return c.label, c.err
+		}
+		forbid, err := Forbids(context.Background(), "forbids-thing", item.String(), RuleNoExport)
+		if forbid != c.forbid || !errors.Is(err, c.err) {
+			t.Errorf("%s: Forbids = %v, %v; want %v, %v", name, forbid, err, c.forbid, c.err)
+		}
+	}
+	// No label goes on a kind no package registered, nor on what isn't an id: nothing to forbid, nothing asked.
+	itemLabel = func(context.Context, string, uuid.UUID) (*Label, error) {
+		t.Error("a label was asked of a kind or an id no label goes on")
+		return nil, nil
+	}
+	for _, at := range [][2]string{{"no-such-kind", item.String()}, {"forbids-thing", "not-an-id"}} {
+		if forbid, err := Forbids(context.Background(), at[0], at[1], RuleNoExport); forbid || err != nil {
+			t.Errorf("%v: Forbids = %v, %v; want false, nil", at, forbid, err)
+		}
+	}
+}

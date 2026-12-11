@@ -38,6 +38,9 @@ var (
 func linkView(g *guestModel.GuestGrant, mine bool) GuestLinkView {
 	v := GuestLinkView{ID: g.Id, Capability: g.Capability, ExpiresAt: g.ExpiresAt, CreatedAt: g.CreatedAt, Mine: mine,
 		Indexable: g.Indexable, AllowCopies: g.AllowCopies, HasPassword: g.PasswordHash != nil}
+	if g.InviteeEmail != nil {
+		v.InviteeEmail = *g.InviteeEmail
+	}
 	if g.Slug != nil {
 		ref := publishBusiness.Ref{Slug: *g.Slug}
 		v.Slug, v.URL, v.PageURL = *g.Slug, publishBusiness.WebAddress(ref, ""), publishBusiness.PageAddress(ref)

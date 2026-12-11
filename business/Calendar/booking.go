@@ -54,9 +54,10 @@ type PageInput struct {
 	Active           bool         `json:"active"`
 	// Questions are what the page asks whoever books it, in its order.
 	Questions []QuestionInput `json:"questions"`
-	// TeamMode is "solo" (the default) or "collective": the owner and every
-	// host who accepted, booked together. Left blank on an update, it is
-	// the page's own (the web's editor sends none).
+	// TeamMode is "solo" (the default), "collective" (the owner and every
+	// host who accepted, booked together) or "round_robin" (each booking
+	// goes to one free person of them, in turn). Left blank on an update,
+	// it is the page's own (the web's editor sends none).
 	TeamMode string `json:"team_mode"`
 	// Hosts are the members the owner asks to host the page with them. Left
 	// out (nil, not []) on an update, the page's hosts stay as they are.
@@ -130,6 +131,23 @@ func CheckPage(in PageInput, now time.Time) (bookingModel.Page, error) {
 	return p, nil
 }
 
+// slugClash is the 409 for a page address that is taken (taken, from
+// SavePage), the person's to sort out (helpers.WriteWriteFailure), saying
+// whose it is. A deleted page keeps its address for its owner (making a page
+// there brings it back), so a rename onto it clashes while no live page has
+// it: the owner is told it is their deleted page, by its title; anyone else
+// only that it is taken. A live page's address is named, as it is public.
+func slugClash(ctx context.Context, owner uuid.UUID, slug string, taken error) error {
+	h, found, err := bookingModel.SlugHolder(ctx, slug)
+	switch {
+	case err != nil || !found || !h.Deleted:
+		return helpers.Conflict(fmt.Sprintf("Another booking page already uses the address %q. Pick another.", slug), taken)
+	case h.Owner == owner:
+		return helpers.Conflict(fmt.Sprintf("That address belonged to your deleted page \"%s\". Restore it, or choose another address.", h.Title), taken)
+	}
+	return helpers.Conflict("That address is taken. Choose another address.", taken)
+}
+
 // SaveBookingPage creates or updates one of the person's pages. An update
 // that leaves out the team mode or the hosts keeps the page's own.
 func SaveBookingPage(ctx context.Context, owner uuid.UUID, in PageInput) (*bookingModel.Page, error) {
@@ -157,9 +175,7 @@ func SaveBookingPage(ctx context.Context, owner uuid.UUID, in PageInput) (*booki
 	}
 	saved, err := bookingModel.SavePage(p)
 	if errors.Is(err, bookingModel.ErrSlugTaken) {
-		// A clash, the person's to sort out: a 409 naming the address
-		// (helpers.WriteWriteFailure), not a 503 or a bare 400.
-		return nil, helpers.Conflict(fmt.Sprintf("Another booking page already uses the address %q. Pick another.", p.Slug), err)
+		return nil, slugClash(ctx, owner, p.Slug, err)
 	}
 	if err == nil && saved == nil {
 		// The update keeps a question only when it is the page's now: a
@@ -230,6 +246,9 @@ type livePage struct {
 	name  string
 	// hosts are a team page's host rows, every state, with their names.
 	hosts []bookingModel.Host
+	// only is a move's booking's own people, the only ones its slot check
+	// reads (bookingPeople); nil for the page's own people.
+	only []string
 }
 
 func loadPage(ctx context.Context, slug string) (*livePage, error) {
@@ -264,7 +283,7 @@ func livePageOf(ctx context.Context, p *bookingModel.Page) (*livePage, error) {
 		return nil, ErrNoPage
 	}
 	var hosts []bookingModel.Host
-	if p.TeamMode == teamCollective {
+	if p.TeamMode != teamSolo {
 		if hosts, err = hostsOf(ctx, []uuid.UUID{p.Id}); err != nil {
 			return nil, err
 		}
@@ -313,29 +332,11 @@ func (l *livePage) slotTimes(start, now time.Time) (time.Time, time.Time, error)
 // calendars read now: what a booking or a move checks, never the cache. own
 // is the event a move moves, no clash with itself: it alone is left out of
 // what's busy (nil for a new booking). Time a calendar couldn't be read for
-// is never free: a booking would land on top of whatever is there.
+// is never free: a booking would land on top of whatever is there (a
+// round-robin page's, only its person's). freeAt says who is free.
 func (l *livePage) slotFree(ctx context.Context, start, end, now time.Time, own *dgraphStruct.DgraphEvent) error {
-	if slotChecking != nil {
-		slotChecking()
-	}
-	from, to := start.Add(-time.Hour), end.Add(time.Hour)
-	// The owner's calendars and every accepted host's, each leaving the
-	// moved event out.
-	busy, err := teamBusy(ctx, l.people(), func(ctx context.Context, who string) (Busy, error) {
-		return readBusy(ctx, who, from.Add(-24*time.Hour), to.Add(24*time.Hour), BusyOptions{Except: own})
-	})
-	if err != nil {
-		return err
-	}
-	if busy.GoogleUnread {
-		return ErrCalendarUnread
-	}
-	for _, s := range FreeSlots(busy.Intervals, from, to, l.hours, l.rules(now)) {
-		if s.Start.Equal(start) {
-			return nil
-		}
-	}
-	return &AvailabilityError{Msg: "That time was just taken. Pick another."}
+	_, err := l.freeAt(ctx, start, end, now, own)
+	return err
 }
 
 // publicWindow is the window a look at a page from `from` is answered with:
@@ -430,16 +431,16 @@ func GetPublicPage(ctx context.Context, slug string, from, now time.Time) (*Publ
 		// horizon's, so a look a moment later asks the same range.
 		lo := helpers.DayStart(now, l.loc).Add(-24 * time.Hour)
 		hi := helpers.DayStart(until, l.loc).AddDate(0, 0, 2)
-		busy, err := teamBusy(ctx, people, func(ctx context.Context, who string) (Busy, error) {
+		sets, partial, err := l.freeSlotsOf(ctx, func(ctx context.Context, who string) (Busy, error) {
 			return pageCache.busyOf(ctx, who, lo, hi, now)
-		})
+		}, day, to, now)
 		if err != nil {
 			return nil, err
 		}
-		if slots := FreeSlots(busy.Intervals, day, to, l.hours, l.rules(now)); slots != nil {
+		if slots := slotsOf(sets); slots != nil {
 			out.Slots = slots
 		}
-		if busy.GoogleUnread {
+		if partial {
 			return out, nil // read in part: no answer is kept from it
 		}
 	}
@@ -538,17 +539,17 @@ func Book(ctx context.Context, slug string, in BookInput, now time.Time) (*Booke
 	if err != nil {
 		return nil, err
 	}
-	if n, err := bookingModel.CountRecentByEmail(l.page.Id, in.Email, now.Add(-24*time.Hour)); err != nil {
-		return nil, err
-	} else if n >= maxBookingsPerEmail {
-		return nil, &AvailabilityError{Msg: "You've booked this page a few times today. Try again tomorrow."}
-	}
-
 	start, end, err := l.slotTimes(in.Start, now)
 	if err != nil {
 		return nil, err
 	}
-	if err := l.slotFree(ctx, start, end, now, nil); err != nil {
+	free, err := l.freeAt(ctx, start, end, now, nil)
+	if err != nil {
+		return nil, err
+	}
+	// A round-robin booking goes to whose turn it is, of the people free now.
+	pool, err := l.pool(free)
+	if err != nil {
 		return nil, err
 	}
 
@@ -559,7 +560,10 @@ func Book(ctx context.Context, slug string, in BookInput, now time.Time) (*Booke
 	b, err := bookingModel.Reserve(bookingModel.Booking{
 		PageId: l.page.Id, GuestName: in.Name, GuestEmail: in.Email, Note: in.Note, StartsAt: start, EndsAt: end,
 		GuestTZ: in.TZ, CancelHash: hash, CancelSealed: sealed, Answers: answers,
-	})
+	}, l.page.UserId, pool, bookingModel.Cap{Max: maxBookingsPerEmail, Since: now.Add(-24 * time.Hour)})
+	if errors.Is(err, bookingModel.ErrBookedTooOften) {
+		return nil, &AvailabilityError{Msg: "You've booked this page a few times today. Try again tomorrow."}
+	}
 	if errors.Is(err, bookingModel.ErrSlotTaken) {
 		return nil, &AvailabilityError{Msg: "That time was just taken. Pick another."}
 	}
@@ -567,17 +571,27 @@ func Book(ctx context.Context, slug string, in BookInput, now time.Time) (*Booke
 		return nil, err
 	}
 
+	// Its meeting is its host's (a round-robin booking's, or the owner's):
+	// they organise it, and they are told; a collective page's accepted hosts
+	// are on it too, and told as its owner is.
+	host, name, err := bookingHost(ctx, l.owner, l.name, b)
+	var ev *adapter.OutputEvent
+	var with []string
+	if l.page.TeamMode == teamCollective {
+		with = l.hostIDs()
+	}
 	desc := bookingDescription(l.page.Title, in.Name, in.Email, in.Note, answers)
 	lines := AnswerLines(answers)
-	ev, err := CreateEvent(ctx, l.owner, adapter.CreateOrUpdateEventInput{
-		Title:                fmt.Sprintf("%s with %s", l.page.Title, in.Name),
-		Description:          desc,
-		StartTime:            start.Format(time.RFC3339),
-		EndTime:              end.Format(time.RFC3339),
-		SyncToGoogleCalendar: true,
-		// A team page's accepted hosts are on the meeting: busy for each.
-		Participants: l.hostIDs(),
-	})
+	if err == nil {
+		ev, err = CreateEvent(ctx, host, adapter.CreateOrUpdateEventInput{
+			Title:                fmt.Sprintf("%s with %s", l.page.Title, in.Name),
+			Description:          desc,
+			StartTime:            start.Format(time.RFC3339),
+			EndTime:              end.Format(time.RFC3339),
+			SyncToGoogleCalendar: true,
+			Participants:         with,
+		})
+	}
 	if err != nil {
 		// Left behind, the booking would hold the slot with no meeting on it.
 		if ferr := bookingModel.Forget(b.Id); ferr != nil {
@@ -590,26 +604,27 @@ func Book(ctx context.Context, slug string, in BookInput, now time.Time) (*Booke
 			helpers.LogErrorWithContext(ctx, "business/Calendar/Book link event err: %+v", err)
 		}
 	}
+	people := append([]string{host.UserPostgresInfo.Id.String()}, with...)
 	pageCache.forgetOwner(l.page.UserId.String())
-	pageCache.forgetBusy(l.hostIDs()...)
+	pageCache.forgetBusy(people...)
 	planGuestReminders(ctx, b, l.page, false, now)
 
 	told := notificationBusiness.TellBookingOwner(ctx, notificationBusiness.BookingNotice{
-		OwnerUUID: l.page.UserId.String(), EventUUID: ev.EventUuid, BookingID: b.Id.String(),
+		OwnerUUID: people[0], EventUUID: ev.EventUuid, BookingID: b.Id.String(),
 		GuestName: in.Name, PageTitle: l.page.Title, Start: start, End: end,
-		TZ: l.hours.TZ, When: FormatWhen(start, end, l.hours.TZ), Answers: lines, HostUUIDs: l.hostIDs(),
+		TZ: l.hours.TZ, When: FormatWhen(start, end, l.hours.TZ), Answers: lines, HostUUIDs: people[1:],
 	})
 	emailed := mailGuest(ctx, guestMail{
 		to: in.Email, name: in.Name,
-		subject:  fmt.Sprintf("Booked: %s with %s", l.page.Title, l.name),
-		title:    fmt.Sprintf("You're booked with %s", l.name),
+		subject:  fmt.Sprintf("Booked: %s with %s", l.page.Title, name),
+		title:    fmt.Sprintf("You're booked with %s", name),
 		subtitle: l.page.Title,
 		body:     FormatWhen(start, end, in.TZ),
 		ctaText:  "Cancel this booking", ctaURL: cancelURL(token),
 		footer: "You booked this time through a OneCamp booking page. Its calendar invite is attached.",
-		invite: bookingInvite(inviteRequest, b, l.page.Title, l.name, true, now),
+		invite: bookingInvite(inviteRequest, b, l.page.Title, name, true, now),
 	})
-	return &Booked{Title: l.page.Title, OwnerName: l.name, Start: start, End: end, CancelToken: token,
+	return &Booked{Title: l.page.Title, OwnerName: name, Start: start, End: end, CancelToken: token,
 		BookingID: b.Id.String(), Emailed: emailed, OwnerTold: told}, nil
 }
 
@@ -645,6 +660,9 @@ type tokenBooking struct {
 	p     *bookingModel.Page
 	owner string
 	live  bool
+	// host is the account the booking's meeting is on (bookingHost); nil when
+	// it couldn't be read.
+	host *model.UserInfo
 }
 
 func (t *tokenBooking) view() *BookingView {
@@ -670,7 +688,11 @@ func bookingForToken(ctx context.Context, token string) (*tokenBooking, error) {
 	t := &tokenBooking{b: b, p: p, live: pageLive(p)}
 	du, err := userDomain.GetDgraphUserInfoByUUID(ctx, p.UserId.String())
 	if err == nil && du != nil {
-		t.owner = bookingOwnerName(du)
+		owner := &model.UserInfo{UserPostgresInfo: model.User{Id: p.UserId}, UserDgraphInfo: *du}
+		var herr error
+		if t.host, t.owner, herr = bookingHost(ctx, owner, bookingOwnerName(du), b); herr != nil {
+			helpers.LogErrorWithContext(ctx, "business/Calendar/bookingForToken host err: %+v", herr)
+		}
 	}
 	// Someone who has left the workspace takes no more bookings (loadPage).
 	if err != nil || du == nil || helpers.IsSoftDeleted(du.DeletedAt) {
@@ -705,27 +727,33 @@ func CancelBooking(ctx context.Context, token string) (*BookingView, error) {
 	}
 	b, p, name := t.b, t.p, t.owner
 	view := t.view()
+	// Its people, read before its meeting goes: everyone on its event, in
+	// every mode (CR-518 F1b).
+	var ev *dgraphStruct.DgraphEvent
+	if b.EventUUID != nil && t.host != nil {
+		if held, err := eventToChange(ctx, *b.EventUUID, t.host); err == nil {
+			ev = held.ev
+		}
+	}
 	view.Cancelled = true
 	changed, err := bookingModel.Cancel(b.Id)
 	if err != nil || !changed {
 		return view, err
 	}
 	// Its reminders here, as its event's deletion below finds the booking
-	// already cancelled and stops (bookingEventDeleted).
+	// already cancelled and stops (bookingEventDeleted). The deletion tells
+	// nobody: the notice below tells its people (bookingTellsKey).
 	cancelGuestReminders(ctx, p.UserId, b.Id)
-	if b.EventUUID != nil {
-		du, err := userDomain.GetDgraphUserInfoByUUID(ctx, p.UserId.String())
-		if err == nil && du != nil {
-			owner := &model.UserInfo{UserPostgresInfo: model.User{Id: p.UserId}, UserDgraphInfo: *du}
-			if err := DeleteEvent(ctx, *b.EventUUID, owner); err != nil {
-				helpers.LogErrorWithContext(ctx, "business/Calendar/CancelBooking delete event err: %+v", err)
-			}
+	if b.EventUUID != nil && t.host != nil {
+		if err := DeleteEvent(context.WithValue(ctx, bookingTellsKey{}, true), *b.EventUUID, t.host); err != nil {
+			helpers.LogErrorWithContext(ctx, "business/Calendar/CancelBooking delete event err: %+v", err)
 		}
 	}
 	pageCache.forgetOwner(p.UserId.String())
 	var hours WorkingHours
 	_ = json.Unmarshal(p.Hours, &hours)
-	view.OwnerTold = tellOwner(ctx, p, b, acceptedHostsOf(ctx, p), hours.TZ, b.StartsAt, b.EndsAt, notificationBusiness.BookingCancelled)
+	_, people := bookingPeople(p, b, ev, nil)
+	view.OwnerTold = tellOwner(ctx, p, b, people, hours.TZ, b.StartsAt, b.EndsAt, notificationBusiness.BookingCancelled)
 	// The guest added the invite, so the cancel takes it off their calendar.
 	mailGuest(ctx, guestMail{
 		to: b.GuestEmail, name: b.GuestName,
@@ -754,33 +782,19 @@ var rescheduleHeld func()
 // calendars are read: nil but in the integration build's lock test.
 var slotChecking func()
 
-// tellOwner tells page p's owner of a guest's change to booking b, at start
-// to end in the page's zone tz: a cancel, or a move by the booking's link.
-// hosts are the page's accepted hosts, told as its owner is: the caller's,
-// who holds them already (a move) or reads them once (acceptedHostsOf).
-func tellOwner(ctx context.Context, p *bookingModel.Page, b *bookingModel.Booking, hosts []string, tz string, start, end time.Time, change notificationBusiness.BookingChange) bool {
+// tellOwner tells booking b's people (bookingPeople: who organises its
+// meeting first, then anyone else on it) of a guest's change to it, at start
+// to end in page p's zone tz: a cancel, or a move by the booking's link.
+func tellOwner(ctx context.Context, p *bookingModel.Page, b *bookingModel.Booking, people []string, tz string, start, end time.Time, change notificationBusiness.BookingChange) bool {
 	event := ""
 	if b.EventUUID != nil {
 		event = b.EventUUID.String()
 	}
 	return notificationBusiness.TellBookingOwner(ctx, notificationBusiness.BookingNotice{
-		OwnerUUID: p.UserId.String(), EventUUID: event, BookingID: b.Id.String(),
+		OwnerUUID: people[0], EventUUID: event, BookingID: b.Id.String(),
 		GuestName: b.GuestName, PageTitle: p.Title, Start: start, End: end,
-		TZ: tz, When: FormatWhen(start, end, tz), Change: change, HostUUIDs: hosts,
+		TZ: tz, When: FormatWhen(start, end, tz), Change: change, HostUUIDs: people[1:],
 	})
-}
-
-// acceptedHostsOf is team page p's accepted hosts now, told of its guests'
-// changes as its owner is; none for a solo page.
-func acceptedHostsOf(ctx context.Context, p *bookingModel.Page) []string {
-	if p.TeamMode != teamCollective {
-		return nil
-	}
-	hosts, err := bookingModel.HostsOfPages(ctx, []uuid.UUID{p.Id})
-	if err != nil {
-		helpers.LogErrorWithContext(ctx, "business/Calendar/acceptedHostsOf err: %+v", err)
-	}
-	return (&livePage{page: p, hosts: hosts}).hostIDs()
 }
 
 // guestMoveKey marks a context as a guest's move by their booking's link,
@@ -795,6 +809,21 @@ type guestMoveKey struct{}
 func guestMovePage(ctx context.Context) *bookingModel.Page {
 	p, _ := ctx.Value(guestMoveKey{}).(*bookingModel.Page)
 	return p
+}
+
+// bookingTellsKey marks a context as a guest's move or cancel by their
+// booking's link: set only by RescheduleBooking and CancelBooking around their
+// event's write, read where the store tells an event's guests of a change or
+// a delete (update, remove): the store tells its email guests alone, so its
+// members hear of it once, by the booking's own notice (tellOwner), as in the
+// old stores.
+type bookingTellsKey struct{}
+
+// bookingTells is whether ctx is a guest's move or cancel by their booking's
+// link, whose people the booking tells itself.
+func bookingTells(ctx context.Context) bool {
+	held, _ := ctx.Value(bookingTellsKey{}).(bool)
+	return held
 }
 
 // guestMoveOf is the page of the guest's move ctx is when b is a booking of
@@ -843,33 +872,57 @@ func RescheduleBooking(ctx context.Context, token string, start, now time.Time) 
 	if err != nil {
 		return nil, err
 	}
-	view := (&tokenBooking{b: b, p: p, owner: l.name, live: true}).view()
+	host, name, err := bookingHost(ctx, l.owner, l.name, b)
+	if err != nil {
+		return nil, err
+	}
+	view := (&tokenBooking{b: b, p: p, owner: name, live: true}).view()
 	if start.Equal(b.StartsAt) && end.Equal(b.EndsAt) {
 		return view, nil
 	}
-	held, err := eventToChange(ctx, *b.EventUUID, l.owner)
+	held, err := eventToChange(ctx, *b.EventUUID, host)
 	if errors.Is(err, ErrEventNotFound) {
 		return nil, ErrNoPage
 	}
 	if err != nil {
 		return nil, err
 	}
+	// The booking's own people alone are checked and told (CR-452 NB2,
+	// CR-518 F1b and NB1): a round-robin booking's host, never another of the
+	// pool; a collective one's everyone on its event still in the workspace.
+	in, err := onEvent(ctx, b, held.ev)
+	if err != nil {
+		return nil, err
+	}
+	checked, people := bookingPeople(p, b, held.ev, in)
+	l.only = checked
 	if err := l.slotFree(ctx, start, end, now, held.ev); err != nil {
 		return nil, err
+	}
+	// Under the locks one person checked on a round-robin page is checked for
+	// their own bookings; anyone else, as a booking is (Reserve), for any of
+	// the page's and the owner's on any page of theirs.
+	var pool *bookingModel.Pool
+	if len(checked) == 1 {
+		if pool, err = l.pool(checked); err != nil {
+			return nil, err
+		}
 	}
 	if lim := moveAllowed(ctx, b.Id.String()); !lim.Allowed {
 		return nil, &MovedTooOftenError{Limit: lim}
 	}
 	moved := false
-	err = bookingModel.HoldPage(ctx, p.Id, b.Id, start, end, func() error {
+	err = bookingModel.HoldPage(ctx, p.Id, p.UserId, b.Id, start, end, pool, func() error {
 		if rescheduleHeld != nil {
 			rescheduleHeld()
 		}
-		// The owner's own edit: the meeting keeps its title, notes and people.
-		if err := held.change(context.WithValue(ctx, guestMoveKey{}, p), adapter.CreateOrUpdateEventInput{
+		// The owner's own edit: the meeting keeps its title, notes and people,
+		// who hear of it by the booking's notice alone (bookingTellsKey).
+		moving := context.WithValue(context.WithValue(ctx, guestMoveKey{}, p), bookingTellsKey{}, true)
+		if err := held.change(moving, adapter.CreateOrUpdateEventInput{
 			Title: held.ev.Title, Description: held.ev.Description,
 			StartTime: start.Format(time.RFC3339), EndTime: end.Format(time.RFC3339),
-		}, l.owner); err != nil {
+		}, host); err != nil {
 			return err
 		}
 		moved = true
@@ -892,7 +945,7 @@ func RescheduleBooking(ctx context.Context, token string, start, now time.Time) 
 		helpers.LogErrorWithContext(ctx, "business/Calendar/RescheduleBooking unlock err: %+v", err)
 	}
 	view.Start, view.End = start, end
-	view.OwnerTold = tellOwner(ctx, p, b, l.hostIDs(), l.hours.TZ, start, end, notificationBusiness.BookingMoved)
+	view.OwnerTold = tellOwner(ctx, p, b, people, l.hours.TZ, start, end, notificationBusiness.BookingMoved)
 	return view, nil
 }
 
@@ -937,6 +990,7 @@ func mailGuest(ctx context.Context, m guestMail) bool {
 		HTML:        htmlBody,
 		Text:        text,
 		Attachments: []emailService.Attachment{m.invite.attachment()},
+		Tags:        map[string]string{"kind": "booking"},
 	})
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/Calendar/mailGuest send err: %+v", err)

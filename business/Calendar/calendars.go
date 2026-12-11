@@ -507,7 +507,8 @@ func subjectOf(who *model.UserInfo) accessBusiness.Subject {
 	return accessBusiness.Subject{UserUID: who.UserDgraphInfo.Uid, UserUUID: personOf(who).String()}
 }
 
-// writableCalendar is a calendar who may put events on, or why not.
+// writableCalendar is a calendar who may put events on, or why not: the
+// web's add rule (addable) over its decision and its origin.
 func (s *service) writableCalendar(ctx context.Context, who *model.UserInfo, id string) (uuid.UUID, error) {
 	cal, err := uuid.Parse(strings.TrimSpace(id))
 	if err != nil {
@@ -517,13 +518,28 @@ func (s *service) writableCalendar(ctx context.Context, who *model.UserInfo, id 
 	if err != nil {
 		return uuid.Nil, err
 	}
-	if decided[cal.String()].Level < accessBusiness.LevelEdit {
-		return uuid.Nil, inputError("You can't add events to that calendar.")
+	o, err := s.originOfCalendar(ctx, cal)
+	if err != nil {
+		return uuid.Nil, err
 	}
-	if err := s.mayAddTo(ctx, cal); err != nil {
+	if err := addable(decided[cal.String()], o); err != nil {
 		return uuid.Nil, err
 	}
 	return cal, nil
+}
+
+// addable is the web's rule for whether a calendar decided d, of origin o,
+// takes a member's new events, or why not: edit access, on a calendar its
+// provider doesn't keep read-only (V-594). writableCalendar asks it before
+// any write, and CalDAV's privileges say what it says (davMayAdd). Pure.
+func addable(d accessBusiness.Decision, o calendarOrigin) error {
+	if d.Level < accessBusiness.LevelEdit {
+		return &EventInputError{msg: "You can't add events to that calendar.", calendar: true, sees: d.Level > accessBusiness.LevelNone}
+	}
+	if o.ReadOnly {
+		return &CalendarReadOnlyError{provider: o.Source}
+	}
+	return nil
 }
 
 // CalendarView is a calendar as its list shows it to one person.
@@ -975,6 +991,12 @@ var freeBusyShownBy = func(ctx context.Context, people []string) (map[string]boo
 // time, the team calendar's time off and everything that tells when someone
 // is busy (PeopleSeenBy) ask it. Keyed by people as asked.
 func (s *service) busySeenOf(ctx context.Context, reader uuid.UUID, people []string) (map[string]bool, error) {
+	return s.busySeen(ctx, reader, people, false)
+}
+
+// busySeen is busySeenOf; member is whether the caller already holds reader
+// as a member now (PeopleSeenByMember), so that isn't read again.
+func (s *service) busySeen(ctx context.Context, reader uuid.UUID, people []string, member bool) (map[string]bool, error) {
 	out := make(map[string]bool, len(people))
 	var others, ids []string
 	for _, p := range people {
@@ -991,7 +1013,7 @@ func (s *service) busySeenOf(ctx context.Context, reader uuid.UUID, people []str
 	if len(others) == 0 {
 		return out, nil
 	}
-	members, err := s.seesWhenOthersAreBusy(ctx, reader)
+	members, err := s.seesWhenOthersAreBusy(ctx, reader, member)
 	if err != nil || !members {
 		return out, err
 	}
@@ -1007,10 +1029,14 @@ func (s *service) busySeenOf(ctx context.Context, reader uuid.UUID, people []str
 
 // seesWhenOthersAreBusy is whether person may see when other members are
 // busy at all: a member now, while the workspace lets members see it (O7).
-// busySeenOf then asks each person's own choice.
-func (s *service) seesWhenOthersAreBusy(ctx context.Context, person uuid.UUID) (bool, error) {
+// busySeenOf then asks each person's own choice. member is whether the caller
+// already holds person as a member now; then nothing is read for it.
+func (s *service) seesWhenOthersAreBusy(ctx context.Context, person uuid.UUID, member bool) (bool, error) {
 	if person == uuid.Nil || !freeBusyPolicy(ctx) {
 		return false, nil
+	}
+	if member {
+		return true, nil
 	}
 	members, err := s.store.membersNow(ctx, []uuid.UUID{person})
 	if err != nil {

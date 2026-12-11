@@ -10,6 +10,7 @@ package business
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 	taskDomain "github.com/akashc777/OneCamp/domain/Task"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
+	"github.com/akashc777/OneCamp/models/pgexec"
 	model "github.com/akashc777/OneCamp/models/postgres/SLA"
 	"github.com/google/uuid"
 )
@@ -138,6 +140,44 @@ func StatesIn(ctx context.Context, project uuid.UUID) (map[string]Due, bool, err
 		}
 	}
 	return out, true, nil
+}
+
+// StatesOf is StatesIn for some of the project's tasks (what waits in its
+// triage): where each one's timer stands now for the request's reader, as
+// the lists lay it (laid: the state, when it is due and when it is at risk
+// from, so the queue's chip draws the lists' band), by lower-case task uuid,
+// and none at all unless they read the project's SLA state (readsIn). A guest
+// reads none, as the lists lay a guest none (no error: the queue is theirs
+// to read). One read of those tasks' timers, only when they do; a timer kept
+// under another project is left out.
+func StatesOf(ctx context.Context, project uuid.UUID, tasks []uuid.UUID) (map[string]*dgraphStruct.TaskSLA, error) {
+	if len(tasks) == 0 {
+		return nil, nil
+	}
+	reads, err := readsIn(ctx, readerOf(ctx), []string{project.String()})
+	if errors.Is(err, errGuest) {
+		return nil, nil
+	}
+	if err != nil || !reads[project.String()] {
+		return nil, err
+	}
+	read, timersOf := timersRead(tasks)
+	pgexec.Batch(ctx, read)
+	timers, err := timersOf()
+	if err != nil {
+		return nil, fmt.Errorf("the tasks' timers: %w", err)
+	}
+	now := clock()
+	out := make(map[string]*dgraphStruct.TaskSLA, len(timers))
+	for id, t := range timers {
+		if t.ProjectID != project {
+			continue
+		}
+		if sla := laid(t, now); sla != nil {
+			out[id.String()] = sla
+		}
+	}
+	return out, nil
 }
 
 // FilterClause narrows a project's task list to the tasks whose timers

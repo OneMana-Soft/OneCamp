@@ -2,6 +2,7 @@ package business
 
 import (
 	"context"
+	followBusiness "github.com/akashc777/OneCamp/business/Follow"
 
 	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
 	notifylevel "github.com/akashc777/OneCamp/business/NotifyLevel"
@@ -59,5 +60,9 @@ func tellTaskMentionsAdded(ctx context.Context, actor *dgraphStruct.DgraphUser, 
 	ctx = context.WithoutCancel(ctx)
 	helpers.GoSafeNamed("business/Task tellTaskMentionsAdded", func() {
 		notificationBusiness.TellMentionsAdded(ctx, taskMentionNotice(actor, task, commentUUID, html), s)
+		// Being mentioned in the task's description or a comment's edit
+		// follows the task (linear-33): whoever the save newly names who may
+		// read it, told of it or not.
+		followBusiness.FollowMentioned(ctx, task.Uuid, notificationBusiness.MentionsAdded(s.Before, s.After, actor.Uuid))
 	})
 }

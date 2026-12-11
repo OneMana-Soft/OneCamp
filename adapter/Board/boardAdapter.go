@@ -1,5 +1,7 @@
 package adapter
 
+import "time"
+
 // Board adapter inputs (REST + collaboration-service persistence), mirroring the
 // Doc adapter so boards inherit the same conventions.
 
@@ -7,6 +9,10 @@ package adapter
 type InputCreateBoard struct {
 	BoardTitle   string `json:"board_title"`
 	BoardPrivate bool   `json:"board_private"`
+	// BoardUUID is set by the server only (a version restored into a copy
+	// takes its label under this id before the board is made); never read
+	// from a request.
+	BoardUUID string `json:"-"`
 }
 
 // InputUpdateBoard updates board metadata (title / privacy). The board canvas
@@ -45,6 +51,11 @@ type InputUpdateBoardPermissions struct {
 	// Co-owners (miro-32): the owner's alone to make and take away.
 	AddCoOwners    []string `json:"add_co_owners,omitempty"`
 	RemoveCoOwners []string `json:"remove_co_owners,omitempty"`
+	// Until is when the access of people the change adds or leaves holding a
+	// role ends, by their uuid (claude-boards-08): an RFC3339 moment, or null
+	// to make their access last. Whoever may set a person's role sets it;
+	// people it doesn't name keep their end.
+	Until map[string]*time.Time `json:"until,omitempty"`
 }
 
 // InputGenerateBoardDiagram is the AI diagram-generation request. The diagram
@@ -97,6 +108,23 @@ type BoardClusterItem struct {
 type InputClusterBoard struct {
 	BoardId string             `json:"board_uuid"`
 	Items   []BoardClusterItem `json:"items"`
+}
+
+// InputAskBoard is Ask about this (mode "ask", with a question) or What's missing? (mode "missing", with the arrows
+// between the items) on a selection, a frame or the whole board (claude-boards-03): the items in scope as they may
+// leave the tab.
+type InputAskBoard struct {
+	BoardId  string             `json:"board_uuid"`
+	Mode     string             `json:"mode"`
+	Question string             `json:"question"`
+	Items    []BoardClusterItem `json:"items"`
+	Links    []BoardAskLink     `json:"links"`
+}
+
+// BoardAskLink is an arrow from one item sent to another.
+type BoardAskLink struct {
+	From string `json:"from"`
+	To   string `json:"to"`
 }
 
 // InputGenerateBoardUI is the AI high-fidelity UI design request. The model

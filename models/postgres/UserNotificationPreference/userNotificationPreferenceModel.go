@@ -3,7 +3,9 @@ package models
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -12,7 +14,6 @@ import (
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	"github.com/akashc777/OneCamp/models/pgexec"
 	"github.com/google/uuid"
-	"github.com/lib/pq"
 )
 
 // UserNotificationPreference is the per-user master switchboard for emails.
@@ -58,6 +59,13 @@ type UserNotificationPreference struct {
 	// FocusUntil is when the focus-time event the person is in ends; nil when
 	// they are in none. Computed, never written.
 	FocusUntil *time.Time `json:"focus_until,omitempty"`
+	// AwayUntil is when the time off the person is in now ends (an all-day
+	// day off: the midnight after its last day in its own zone), what the
+	// holds read; AwayBack is the day they are back ("YYYY-MM-DD"), all a
+	// teammate is ever told of it. Both empty when no time off runs, and
+	// computed, never written nor sent whole (json "-").
+	AwayUntil *time.Time `json:"-"`
+	AwayBack  string     `json:"-"`
 	// Schedule is the hours notifications may reach the person
 	// (notify.schedule, a person preference); nil when they set none, and
 	// the daily quiet-hours window decides. Read with the row, never written
@@ -77,7 +85,7 @@ func AllColumns() string {
 		email_only_when_offline, email_digest_frequency, quiet_hours_enabled,
 		quiet_hours_start, quiet_hours_end, quiet_hours_tz, unsubscribe_token,
 		created_at, updated_at, notifications_paused_until, read_receipts, record_views, ` +
-		focusUntilColumn(FocusStoreNow()) + `, ` + scheduleColumn
+		calendarHoldColumns(FocusStoreNow(), "users_notification_preferences.user_id") + `, ` + scheduleColumn
 }
 
 // scheduleColumn is the person's notify.schedule (a person preference), or
@@ -98,19 +106,84 @@ type FocusStore struct{ moved bool }
 // FocusStoreNow is where focus time is read from now.
 func FocusStoreNow() FocusStore { return FocusStore{moved: helpers.CalendarReadsFromStore()} }
 
-// Running is the one rule for being in focus time: a calendar event of the
-// person's own (alias, a row of Events; userCol, their id) marked focus, not
-// deleted, running now. The push gate (domain/UserFCMToken), the row's
-// focus_until, which email's hold reads (QuietUntil), and the status a
-// teammate is shown (business/Notification HeldFor) all read it, so none can
-// hold for focus time while another doesn't.
-func (s FocusStore) Running(alias, userCol string) string {
-	if s.moved {
-		return alias + `.created_by = ` + userCol + ` AND ` + alias + `.kind = 'focus' AND ` + alias + `.deleted_at IS NULL
-		  AND ` + alias + `.status <> 'cancelled' AND ` + alias + `.start_at <= NOW() AND ` + alias + `.end_at > NOW()`
+// HoldKind is a kind of calendar event that holds its person's notifications
+// while it runs: focus time and time off (business/Calendar's kinds).
+type HoldKind string
+
+const (
+	HoldFocus HoldKind = "focus"
+	HoldAway  HoldKind = "out_of_office"
+)
+
+// HoldArms is RunningKinds' rule in its two shapes, each a whole WHERE over
+// Events(alias) on its own: Timed, the timed events; Days, the whole-day ones
+// ("" when the kinds asked hold none). A reader asks each on its own (an
+// EXISTS each, or a UNION ALL), never one OR of the two, so each keeps its
+// index range: an OR left the index only the person's id, and every event they
+// ever made was read.
+type HoldArms struct{ Timed, Days string }
+
+// RunningKinds is the one rule for a holding event running now: a calendar
+// event of the person's own (alias, a row of Events; userCol, their id) of one
+// of kinds, not deleted nor cancelled, that has started and not ended. Its
+// span is business/Calendar spanOf's: a timed event's instants; an all-day
+// one's dates, the day it is in its own zone between them (the midnights of
+// its dates there), a zone Postgres doesn't know read as UTC (zone_or_utc,
+// migration 624), as spanOf reads one Go can't load, so one bad row never
+// fails the lookup for everyone. Both are read by their end, where the rule is
+// selective (events_hold_end_idx, migration 623): a timed one ending after
+// now, a whole-day one ending after yesterday in UTC (today anywhere is within
+// a day of UTC's), so past events are never read and only days off near now
+// ask their zone. Focus time is never whole days; time off is either. The
+// push gate (Holding), the row's focus_until and away (calendarHoldColumns:
+// email's hold reads it, QuietUntil) and the status a teammate is shown
+// (business/Notification HeldFor) all read it, so none can hold while another
+// doesn't. Before the move, calendar_events marks focus time only (time off
+// lived in the graph): no time off is known there, and nothing is held for it.
+func (s FocusStore) RunningKinds(alias, userCol string, kinds ...HoldKind) HoldArms {
+	// Not in the trash, in either store.
+	live := alias + `.deleted_at IS NULL`
+	if !s.moved {
+		if !slices.Contains(kinds, HoldFocus) {
+			return HoldArms{Timed: `false`}
+		}
+		return HoldArms{Timed: alias + `.created_by = ` + userCol + ` AND ` + alias + `.is_focus AND ` + live + `
+			  AND ` + alias + `.start_time <= NOW() AND ` + alias + `.end_time > NOW()`}
 	}
-	return alias + `.created_by = ` + userCol + ` AND ` + alias + `.is_focus AND ` + alias + `.deleted_at IS NULL
-		  AND ` + alias + `.start_time <= NOW() AND ` + alias + `.end_time > NOW()`
+	mine := func(kinds []HoldKind) string {
+		names := make([]string, len(kinds))
+		for i, k := range kinds {
+			names[i] = `'` + string(k) + `'`
+		}
+		return alias + `.created_by = ` + userCol + ` AND ` + alias + `.kind IN (` + strings.Join(names, `, `) + `)
+			  AND ` + live + ` AND ` + alias + `.status <> 'cancelled'`
+	}
+	arms := HoldArms{Timed: mine(kinds) + ` AND ` + alias + `.end_at > NOW() AND ` + alias + `.start_at <= NOW()`}
+	if days := slices.DeleteFunc(slices.Clone(kinds), func(k HoldKind) bool { return k == HoldFocus }); len(days) > 0 {
+		utcToday := `(NOW() AT TIME ZONE 'UTC')::date`
+		arms.Days = mine(days) + ` AND ` + alias + `.end_at IS NULL
+			  AND ` + alias + `.end_date > ` + utcToday + ` - 1 AND ` + alias + `.start_date <= ` + utcToday + ` + 1
+			  AND daterange(` + alias + `.start_date, ` + alias + `.end_date) @> (NOW() AT TIME ZONE zone_or_utc(` + alias + `.tz))::date`
+	}
+	return arms
+}
+
+// Running is RunningKinds for focus time alone, never whole days: what ending
+// focus time ends (RunningFocusEvents) and focus_until.
+func (s FocusStore) Running(alias, userCol string) string {
+	return s.RunningKinds(alias, userCol, HoldFocus).Timed
+}
+
+// Holding is whether the person userCol names is held by their calendar now:
+// RunningKinds for every kind that holds, an EXISTS per arm. What the push
+// gate holds by.
+func (s FocusStore) Holding(userCol string) string {
+	arms := s.RunningKinds("fe", userCol, HoldFocus, HoldAway)
+	held := `EXISTS (SELECT 1 FROM ` + s.Events("fe") + ` WHERE ` + arms.Timed + `)`
+	if arms.Days != "" {
+		held += ` OR EXISTS (SELECT 1 FROM ` + s.Events("fe") + ` WHERE ` + arms.Days + `)`
+	}
+	return `(` + held + `)`
 }
 
 // Events is the table Running reads, named alias.
@@ -129,32 +202,87 @@ func (s FocusStore) end(alias string) string {
 	return alias + ".end_time"
 }
 
-// focusUntilColumn is when the focus-time event the person is in now ends, or
-// NULL. Read with the row so every reader of a pause sees focus time too.
-func focusUntilColumn(s FocusStore) string {
-	return `(SELECT max(` + s.end("fe") + `) FROM ` + s.Events("fe") + `
-		WHERE ` + s.Running("fe", "users_notification_preferences.user_id") + `) AS focus_until`
+// calendarHoldColumns are, for the person userCol names, focus_until (when the
+// focus-time event they are in now ends; NULL when none runs) and away, the
+// time off they are in now as one jsonb read by one subquery (awayScan):
+// "until", when it ends (null when none runs), and "back", the day they are
+// back (an all-day day off's end date, a timed one's end in its own zone; ""
+// when none runs). Read with the row so every reader of a pause sees both
+// too. Before the move no time off is known (RunningKinds).
+func calendarHoldColumns(s FocusStore, userCol string) string {
+	focus := `(SELECT max(` + s.end("fe") + `) FROM ` + s.Events("fe") + `
+		WHERE ` + s.Running("fe", userCol) + `) AS focus_until`
+	if !s.moved {
+		return focus + `, NULL::jsonb AS away`
+	}
+	away := s.RunningKinds("fa", userCol, HoldAway)
+	return focus + `,
+		(SELECT jsonb_build_object(
+			'until', to_char(max(a.until) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+			'back', COALESCE(max(a.back)::text, ''))
+		 FROM (SELECT fa.end_at AS until, (fa.end_at AT TIME ZONE zone_or_utc(COALESCE(NULLIF(fa.end_tz, ''), fa.tz)))::date AS back
+		       FROM ` + s.Events("fa") + ` WHERE ` + away.Timed + `
+		       UNION ALL
+		       SELECT fa.end_date::timestamp AT TIME ZONE zone_or_utc(fa.tz), fa.end_date
+		       FROM ` + s.Events("fa") + ` WHERE ` + away.Days + `) a) AS away`
 }
 
-// FocusUntilOf is when the focus-time event userID is in now ends, or nil, for
-// a person who may have no preferences row: the push gate holds their focus
-// time all the same.
-func FocusUntilOf(userID uuid.UUID) (*time.Time, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), postgresInit.DBConn.DBTimeout)
-	defer cancel()
-	var until *time.Time
-	f := FocusStoreNow()
-	err := postgresInit.DBConn.SqlDB.QueryRowContext(ctx,
-		`SELECT max(`+f.end("fe")+`) FROM `+f.Events("fe")+` WHERE `+f.Running("fe", "$1"), userID).Scan(&until)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx, "models/UserNotificationPreference/FocusUntilOf err: %+v", err)
-		return nil, err
+// awayScan reads calendarHoldColumns' away into the two fields it fills: when
+// the time off ends and the day back, nil and "" when none runs (or before
+// the move, a NULL).
+type awayScan struct {
+	until **time.Time
+	back  *string
+}
+
+func (a awayScan) Scan(src any) error {
+	*a.until, *a.back = nil, ""
+	var raw []byte
+	switch v := src.(type) {
+	case nil:
+		return nil
+	case []byte:
+		raw = v
+	case string:
+		raw = []byte(v)
+	default:
+		return errors.New("away: not jsonb")
 	}
-	return until, nil
+	var away struct {
+		Until *time.Time `json:"until"`
+		Back  string     `json:"back"`
+	}
+	if err := json.Unmarshal(raw, &away); err != nil {
+		return err
+	}
+	*a.until, *a.back = away.Until, away.Back
+	return nil
+}
+
+// CalendarHold is what a person's calendar holds now, for someone who may
+// have no preferences row: the push gate holds their focus time and time off
+// all the same.
+type CalendarHold struct {
+	FocusUntil, AwayUntil *time.Time
+	AwayBack              string
+}
+
+// CalendarHoldOf is userID's calendar hold now (calendarHoldColumns), in one read.
+func CalendarHoldOf(ctx context.Context, userID uuid.UUID) (CalendarHold, error) {
+	ctx, cancel := context.WithTimeout(ctx, postgresInit.DBConn.DBTimeout)
+	defer cancel()
+	var h CalendarHold
+	err := postgresInit.DBConn.SqlDB.QueryRowContext(ctx,
+		`SELECT `+calendarHoldColumns(FocusStoreNow(), "$1::uuid"), userID).Scan(&h.FocusUntil, awayScan{&h.AwayUntil, &h.AwayBack})
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "models/UserNotificationPreference/CalendarHoldOf err: %+v", err)
+		return CalendarHold{}, err
+	}
+	return h, nil
 }
 
 // RunningFocusEvents are the ids of the focus-time events userID is in now,
-// by the same rule as FocusUntilOf: what ending focus time ends
+// by the same rule as focus_until (Running): what ending focus time ends
 // (business/Calendar EndFocus), so nothing is left holding them after it.
 func RunningFocusEvents(ctx context.Context, userID uuid.UUID) ([]uuid.UUID, error) {
 	f := FocusStoreNow()
@@ -179,12 +307,28 @@ func Scan(row pgexec.Row) (*UserNotificationPreference, error) {
 		&p.EmailChannelInvites, &p.EmailOnlyWhenOffline, &p.EmailDigestFrequency,
 		&p.QuietHoursEnabled, &p.QuietHoursStart, &p.QuietHoursEnd, &p.QuietHoursTZ,
 		&p.UnsubscribeToken, &p.CreatedAt, &p.UpdatedAt, &p.NotificationsPausedUntil,
-		&p.ReadReceipts, &p.RecordViews, &p.FocusUntil, &schedule,
+		&p.ReadReceipts, &p.RecordViews, &p.FocusUntil, awayScan{&p.AwayUntil, &p.AwayBack}, &schedule,
 	)
 	if err != nil {
 		return nil, err
 	}
 	p.Schedule = parseSchedule(schedule)
+	return &p, nil
+}
+
+// FromRow reads a stored row as Postgres writes it as JSON (to_jsonb), keyed
+// by column: a stored column's json name is the column's
+// (TestEveryStoredColumnIsItsJSONName). The computed focus_until and
+// notify_schedule, and the unsubscribe token, are never in it. Nil for none
+// (no row: the defaults).
+func FromRow(row []byte) (*UserNotificationPreference, error) {
+	if len(row) == 0 {
+		return nil, nil
+	}
+	var p UserNotificationPreference
+	if err := json.Unmarshal(row, &p); err != nil {
+		return nil, err
+	}
 	return &p, nil
 }
 
@@ -429,43 +573,14 @@ func KnownTimeZone(name string) (bool, error) {
 }
 
 // QuietUntil is when notifications may reach the person again: the later of a
-// pause they set and the focus time they are in. Nil when neither applies.
+// pause they set and the focus time and time off they are in. Nil when none
+// applies.
 func (p *UserNotificationPreference) QuietUntil(now time.Time) *time.Time {
 	var out *time.Time
-	for _, t := range []*time.Time{p.NotificationsPausedUntil, p.FocusUntil} {
+	for _, t := range []*time.Time{p.NotificationsPausedUntil, p.FocusUntil, p.AwayUntil} {
 		if t != nil && t.After(now) && (out == nil || t.After(*out)) {
 			out = t
 		}
-	}
-	return out
-}
-
-// ZonesOf is the time zone each of the people (user ids) set with their quiet
-// hours, by id, for those who set one: the one place a person's zone is kept
-// today (task recurrences read it too). For "23:40 for Jonas" in the "@" list.
-func ZonesOf(ctx context.Context, userIDs []string) (map[string]string, error) {
-	ids := wellFormedIDs(userIDs)
-	if len(ids) == 0 {
-		return map[string]string{}, nil
-	}
-	// A uuid's text is lower case, so the answer is keyed by lower-cased id.
-	return pgexec.Pairs[string, string](ctx,
-		`SELECT user_id::text, quiet_hours_tz FROM users_notification_preferences
-		  WHERE user_id = ANY($1::uuid[]) AND COALESCE(quiet_hours_tz, '') <> ''`, pq.Array(ids))
-}
-
-// wellFormedIDs is the uuids among ids, each once; one that isn't a uuid is
-// skipped rather than failing the read for everyone else. Pure.
-func wellFormedIDs(ids []string) []uuid.UUID {
-	out := make([]uuid.UUID, 0, len(ids))
-	seen := make(map[uuid.UUID]bool, len(ids))
-	for _, id := range ids {
-		u, err := uuid.Parse(strings.TrimSpace(id))
-		if err != nil || seen[u] {
-			continue
-		}
-		seen[u] = true
-		out = append(out, u)
 	}
 	return out
 }

@@ -2,6 +2,7 @@ package business
 
 import (
 	"context"
+	roleModel "github.com/akashc777/OneCamp/models/postgres/ProjectRole"
 	"reflect"
 	"testing"
 
@@ -80,8 +81,8 @@ func TestHiddenUnassignedAmongDecidesAsHiddenUnassignedDoes(t *testing.T) {
 	readStanding = func(_ context.Context, ids []string, user string) ([]*dgraphStruct.DgraphTask, error) {
 		return standing(ids, user), nil
 	}
-	rolesIn = func(_ context.Context, user uuid.UUID, _ []uuid.UUID) (map[uuid.UUID]string, error) {
-		return rolesOf(user), nil
+	rolesIn = func(_ context.Context, user uuid.UUID, _ []uuid.UUID) (map[uuid.UUID]roleModel.Held, bool, error) {
+		return rolesOnly(rolesOf(user)), false, nil
 	}
 	editWho = func(context.Context, string) string { return EditMembers }
 	viaToken = func(context.Context) bool { return false }

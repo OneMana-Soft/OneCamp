@@ -13,6 +13,7 @@ package business
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -29,7 +30,7 @@ import (
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	projectModels "github.com/akashc777/OneCamp/models/dgraph/Project"
 	taskModels "github.com/akashc777/OneCamp/models/dgraph/Task"
-	reviewModel "github.com/akashc777/OneCamp/models/postgres/ClientReview"
+	approvalsModel "github.com/akashc777/OneCamp/models/postgres/Approvals"
 	guestModel "github.com/akashc777/OneCamp/models/postgres/Guest"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/google/uuid"
@@ -218,7 +219,15 @@ func GetGuestProject(ctx context.Context, grant *guestModel.GuestGrant) (*GuestP
 		Columns:     make([]GuestColumn, 0, len(guestStatuses)),
 		GeneratedAt: time.Now().UTC(),
 	}
-	reviews, err := reviewModel.LatestForProject(projectID)
+	var ids []string
+	for _, s := range guestStatuses {
+		for _, t := range byStatus[s.status] {
+			if t != nil && t.Uuid != "" {
+				ids = append(ids, t.Uuid)
+			}
+		}
+	}
+	reviews, err := latestVerdicts(ctx, approvalsModel.KindTask, ids)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/Guest/GetGuestProject reviews err: %+v", err)
 	}
@@ -230,10 +239,8 @@ func GetGuestProject(ctx context.Context, grant *guestModel.GuestGrant) (*GuestP
 				continue
 			}
 			card := cardOf(t)
-			if id, err := uuid.Parse(t.Uuid); err == nil {
-				if r, ok := reviews[id]; ok {
-					card.Review = reviewView(&r)
-				}
+			if r, ok := reviews[t.Uuid]; ok {
+				card.Review = reviewView(&r)
 			}
 			card.Waiting = waitingOf(asks, t.Uuid)
 			col.Tasks = append(col.Tasks, card)
@@ -297,10 +304,8 @@ func GetGuestTask(ctx context.Context, grant *guestModel.GuestGrant, taskID stri
 		v.Description = PlainText(*t.Description)
 	}
 	v.CommentCount = uint32(len(t.Comments))
-	if id, err := uuid.Parse(t.Uuid); err == nil {
-		if r, err := reviewModel.Latest(id); err == nil {
-			v.Review = reviewView(r)
-		}
+	if r, err := latestVerdict(ctx, approvalsModel.KindTask, t.Uuid); err == nil {
+		v.Review = reviewView(r)
 	}
 	v.Waiting = waitingOf(asksFor(ctx, grant, projectID), t.Uuid)
 	if canComment {
@@ -365,11 +370,32 @@ type ReviewView struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-func reviewView(r *reviewModel.Review) *ReviewView {
+// A client's verdict in the reviews' words.
+const (
+	reviewApproved = "approved"
+	reviewChanges  = "changes"
+)
+
+// Seams for tests: clients' newest verdicts, kept as approval decisions
+// (store audit F3).
+var (
+	latestVerdicts = approvalsModel.LatestClientVerdicts
+	latestVerdict  = approvalsModel.LatestClientVerdict
+)
+
+// reviewWord is a decision's verdict in the reviews' words.
+func reviewWord(verdict string) string {
+	if verdict == approvalsModel.VerdictApprove {
+		return reviewApproved
+	}
+	return reviewChanges
+}
+
+func reviewView(r *approvalsModel.ClientVerdict) *ReviewView {
 	if r == nil {
 		return nil
 	}
-	return &ReviewView{Decision: r.Decision, Name: r.Name, Note: r.Note, CreatedAt: r.CreatedAt}
+	return &ReviewView{Decision: reviewWord(r.Verdict), Name: r.Name, Note: r.Comment, CreatedAt: r.DecidedAt}
 }
 
 const maxReviewNote = 2000
@@ -381,12 +407,12 @@ func ReviewText(decision, note string) (string, string, error) {
 		return "", "", &ErrGuestInput{"Keep the note under 2,000 characters."}
 	}
 	switch decision {
-	case reviewModel.Approved:
+	case reviewApproved:
 		if note == "" {
 			return "Approved.", note, nil
 		}
 		return "Approved. " + note, note, nil
-	case reviewModel.Changes:
+	case reviewChanges:
 		if note == "" {
 			return "", "", &ErrGuestInput{"Say what should change."}
 		}
@@ -417,13 +443,12 @@ func ReviewAsGuest(ctx context.Context, grant *guestModel.GuestGrant, taskID, na
 	if err != nil {
 		return nil, err
 	}
-	taskUUID, _ := uuid.Parse(task.Uuid)
-	r, err := reviewModel.Add(taskUUID, projectID, grant.Id, decision, SanitizeGuestName(name), note)
+	if ClientVerdict == nil {
+		return nil, errNoVerdicts
+	}
+	r, err := ClientVerdict(ctx, grant, projectID, approvalsModel.KindTask, task.Uuid, task.Name, decision, SanitizeGuestName(name), note)
 	if err != nil {
 		return nil, err
-	}
-	if ClientVerdict != nil {
-		ClientVerdict(ctx, grant.Id, "task", task.Uuid, task.Name, decision, SanitizeGuestName(name), note)
 	}
 	if err := postGuestComment(ctx, bot, task.Uuid, body); err != nil {
 		helpers.LogErrorWithContext(ctx, "business/Guest/ReviewAsGuest comment err: %+v", err)
@@ -431,11 +456,14 @@ func ReviewAsGuest(ctx context.Context, grant *guestModel.GuestGrant, taskID, na
 	return reviewView(r), nil
 }
 
-// ClientVerdict, when set (business/Approvals' init), counts a client's
-// verdict on an item as a decision on its open approval request, when the
-// request names this link; the verdict is kept as a review either way. A
-// seam, so this package needs nothing of approvals.
-var ClientVerdict func(ctx context.Context, grant uuid.UUID, kind, id, title, decision, name, note string)
+// ClientVerdict (set by business/Approvals' init) keeps a client's verdict
+// on an item as an approval decision, the one ledger (store audit F3): on
+// its open request when the request names this link, else on a request of
+// its own. A seam, so this package needs nothing of approvals' business.
+var ClientVerdict func(ctx context.Context, grant *guestModel.GuestGrant, project uuid.UUID, kind, id, title, decision, name, note string) (*approvalsModel.ClientVerdict, error)
+
+// errNoVerdicts is a server built without business/Approvals.
+var errNoVerdicts = errors.New("client verdicts aren't available")
 
 // ClientAsk is an open approval request that waits for a link's client on a
 // task: what is asked, where a held move goes, by when, and who asked (nil
@@ -478,7 +506,7 @@ func waitingOf(asks map[string]ClientAsk, taskID string) *GuestAsk {
 }
 
 // LatestReview is a task's newest client verdict, for the team's task panel.
-func LatestReview(taskID uuid.UUID) (*ReviewView, error) {
-	r, err := reviewModel.Latest(taskID)
+func LatestReview(ctx context.Context, taskID uuid.UUID) (*ReviewView, error) {
+	r, err := latestVerdict(ctx, approvalsModel.KindTask, taskID.String())
 	return reviewView(r), err
 }

@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	channelBusiness "github.com/akashc777/OneCamp/business/Channel"
 	userBusiness "github.com/akashc777/OneCamp/business/User"
 	channelDomain "github.com/akashc777/OneCamp/domain/Channel"
 	"github.com/akashc777/OneCamp/helpers"
@@ -287,7 +288,7 @@ func channelOf(ctx context.Context, channelUUID uuid.UUID) (string, bool) {
 	if err != nil || ch == nil {
 		return "", true
 	}
-	return ch.Name, ch.IsPrivate == nil || *ch.IsPrivate
+	return ch.Name, channelBusiness.IsPrivate(ch)
 }
 
 // Connect validates the credentials with Slack and stores them sealed.

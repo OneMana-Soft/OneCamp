@@ -102,7 +102,7 @@ func TestTableEditAccess(t *testing.T) {
 	}
 	// levels is ben's level on the table and on its row as the Access
 	// Resolver decides many at once (its "table" and "table_row" kinds read
-	// his grants in one batch, EditGrantedAmong), so a removed grant must not
+	// his grants in one batch, EditGrantsAmong), so a removed grant must not
 	// count there either.
 	levels := func(t *testing.T, name string, want accessBusiness.Level) {
 		t.Helper()
@@ -112,6 +112,15 @@ func TestTableEditAccess(t *testing.T) {
 		if err != nil || got[onTable].Level != want || got[onRow].Level != want {
 			t.Errorf("%s: the Access Resolver gives ben %v on the table and %v on its row (%v), want %v", name, got[onTable].Level, got[onRow].Level, err, want)
 		}
+	}
+	// forBen is ana's writes asked by ben: an agent he asks acts as its
+	// sponsor, ana here, and changes only what he may change too (AlsoFor,
+	// business/AI requesterReach.go). It patches the seeded row and adds one.
+	forBen := func() (patched, created error) {
+		ctx := dataTableBusiness.AlsoFor(w.ctx, ben)
+		_, patched = dataTableBusiness.PatchRow(ctx, vendors.Id, row.Id, map[string]interface{}{city: "Selby"}, ana)
+		_, created = dataTableBusiness.CreateRow(ctx, vendors.Id, dataTableBusiness.RowInput{Values: map[string]interface{}{city: "Wells"}}, ana)
+		return patched, created
 	}
 
 	t.Run("everyone who can open a table edits it until its owner chooses", func(t *testing.T) {
@@ -155,9 +164,17 @@ func TestTableEditAccess(t *testing.T) {
 				t.Errorf("%s by a member who views: %v, want read-only", name, err)
 			}
 		}
-		// The public API says it in the same words as the app.
+		// The public API says it as its one refusal (403: ben can see the
+		// table), the app's words as the hint, and keeps read_only.
 		code, out = w.call("ben", http.MethodPost, "/v1/tables/{id}/rows", "/v1"+base+"/rows", v1Controller.CreateRow, `{"values":{"`+city+`":"Bath"}}`)
-		readOnly(t, "create through /v1", code, out)
+		if e, _ := out["error"].(map[string]interface{}); code != http.StatusForbidden || out["read_only"] != true || e["hint"] != dataTableBusiness.ReadOnlyWords || out["msg"] != e["message"] {
+			t.Errorf("create through /v1: %d %v, want 403 read_only with the hint %q", code, out, dataTableBusiness.ReadOnlyWords)
+		}
+		// An agent ben asks can't change what he may only view, though its
+		// sponsor edits the table.
+		if patched, created := forBen(); !dataTableBusiness.IsReadOnly(patched) || !dataTableBusiness.IsReadOnly(created) {
+			t.Errorf("ana's writes asked by ben, who views: patch %v, create %v, want read-only", patched, created)
+		}
 		if got := w.stored(vendors, row.Id)[city]; got != "York" {
 			t.Errorf("the row after refused writes: %v", got)
 		}
@@ -190,6 +207,9 @@ func TestTableEditAccess(t *testing.T) {
 		}
 		rule(t, "a chosen member", true)
 		levels(t, "a chosen member", accessBusiness.LevelEdit)
+		if patched, created := forBen(); patched != nil || created != nil {
+			t.Errorf("ana's writes asked by ben, who's chosen: patch %v, create %v", patched, created)
+		}
 		if code, out := editing("ana", `{"remove":["`+ben.UserID.String()+`"]}`); code != http.StatusOK || out["changed"] != true {
 			t.Fatalf("removing ben: %d %v", code, out)
 		}
@@ -207,6 +227,9 @@ func TestTableEditAccess(t *testing.T) {
 		readOnly(t, "patch after removal", code, out)
 		rule(t, "a member whose grant was removed", false)
 		levels(t, "a member whose grant was removed", accessBusiness.LevelComment)
+		if patched, created := forBen(); !dataTableBusiness.IsReadOnly(patched) || !dataTableBusiness.IsReadOnly(created) {
+			t.Errorf("ana's writes asked by ben, once removed: patch %v, create %v, want read-only", patched, created)
+		}
 		if n := audits(t); n != 3 {
 			t.Errorf("audit rows after three changes: %d", n)
 		}
@@ -288,4 +311,59 @@ func TestTableEditAccess(t *testing.T) {
 			t.Errorf("audit rows after refused changes: %d", n)
 		}
 	})
+}
+
+// TestTableEditAccessSendsNoOneChosenAsAnEmptyList: with no one chosen to edit
+// a table, who edits goes out with people as [], never null (V-1459): in the
+// table's bundle for its manager, in GET /tables/{id}/editing, and in the
+// answer to a change that leaves no one chosen. A null crashed the Share
+// dialog for every table manager on a web without its own fix.
+//
+// Run: go test -tags=integration ./tests/integration/ -run TestTableEditAccessSendsNoOneChosenAsAnEmptyList -v
+func TestTableEditAccessSendsNoOneChosenAsAnEmptyList(t *testing.T) {
+	w := newTableWorld(t, "ana", "ben")
+	ben := w.people["ben"]
+	vendors := w.table("ana", "Vendors")
+	base := "/tables/" + vendors.Id.String()
+	// noOne says when who edits, as it went out, isn't an empty list.
+	noOne := func(t *testing.T, what string, editing interface{}) {
+		t.Helper()
+		e, _ := editing.(map[string]interface{})
+		if list, ok := e["people"].([]interface{}); !ok || len(list) != 0 {
+			t.Errorf("%s: people is %#v, want []", what, e["people"])
+		}
+	}
+	data := func(out map[string]interface{}) map[string]interface{} {
+		d, _ := out["data"].(map[string]interface{})
+		return d
+	}
+
+	access, err := dataTableModel.EditAccessOf(w.ctx, vendors.Id)
+	if err != nil {
+		t.Fatalf("who edits: %v", err)
+	}
+	if b, _ := json.Marshal(access); !bytes.Contains(b, []byte(`"people":[]`)) {
+		t.Errorf("who edits as JSON: %s, want people []", b)
+	}
+	code, out := w.call("ana", http.MethodGet, "/tables/{id}", base, dataTableController.GetTable, "")
+	if code != http.StatusOK {
+		t.Fatalf("ana opening the table: %d %v", code, out)
+	}
+	noOne(t, "the bundle", data(out)["editing"])
+	code, out = w.call("ana", http.MethodGet, "/tables/{id}/editing", base+"/editing", dataTableController.GetTableEditing, "")
+	if code != http.StatusOK {
+		t.Fatalf("who edits: %d %v", code, out)
+	}
+	noOne(t, "GET editing", data(out))
+
+	editing := func(body string) map[string]interface{} {
+		t.Helper()
+		code, out := w.call("ana", http.MethodPost, "/tables/{id}/editing", base+"/editing", dataTableController.SetTableEditing, body)
+		if code != http.StatusOK || out["changed"] != true {
+			t.Fatalf("%s: %d %v", body, code, out)
+		}
+		return data(out)
+	}
+	editing(`{"general":"comment","add":["` + ben.UserID.String() + `"]}`)
+	noOne(t, "the answer once ben is no longer chosen", editing(`{"remove":["`+ben.UserID.String()+`"]}`))
 }

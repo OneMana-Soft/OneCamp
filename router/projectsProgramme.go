@@ -64,4 +64,5 @@ func mountProjectsProgramme(rt projectsRouters) {
 	mountWorkChanges(rt)  // WCL-1: the Work Change Log's read
 	mountSLA(rt)          // linear-24 H1: SLA timers
 	mountTriage(rt)       // package 9 R5a: the triage queue
+	mountCustomers(rt)    // linear-25: customers and their requests
 }

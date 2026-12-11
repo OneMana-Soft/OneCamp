@@ -83,7 +83,7 @@ func TestAScopeTheOwnerCantSeeIsRefused(t *testing.T) {
 		t.Errorf("moves in a project the owner isn't in: %v", err)
 	}
 	// CR-444 D1: a refusal in its words, so a workflow install out of scope
-	// answers 400 with them (business/Marketplace AsRefusal), not 500.
+	// answers 400 with them (helpers.WriteRefusal), not 500.
 	var refused *helpers.Refusal
 	err := mine.checkScope(ctx, owner, nil, workflowModel.TriggerTaskStatusChanged, move("other"))
 	if !errors.As(err, &refused) || refused.Status != http.StatusBadRequest || refused.Msg != "choose a project the workflow's owner is in" {

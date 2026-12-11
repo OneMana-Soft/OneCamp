@@ -8,7 +8,8 @@ package business
 // base64 Yjs document - lives in MinIO. This keeps the hot databases lean and
 // scales regardless of board size. Retention is bounded two ways so storage
 // never grows without limit:
-//   - a per-board cap (keep the most recent N), pruned on every write
+//   - a per-board cap (keep the most recent N, plus the newest of each
+//     earlier day), pruned on every write
 //   - a global age sweep (drop snapshots older than the retention window)
 //
 // Snapshots are captured opportunistically on the persist path (no extra
@@ -55,7 +56,10 @@ const (
 	// (two notes are four: a note and its words).
 	snapshotMassDeleteMinElements = 4
 	// Default age retention (days); override with BOARD_SNAPSHOT_RETENTION_DAYS.
-	defaultSnapshotRetentionDays = 30
+	// 90 days (miro-35): past the snapshotKeepPerBoard newest, a board keeps
+	// the newest version of each earlier day, so the window holds a version
+	// of every day the board changed.
+	defaultSnapshotRetentionDays = 90
 )
 
 // snapshotBucket returns the object-storage bucket for snapshots, reusing the
@@ -349,23 +353,26 @@ type BoardSnapshotView struct {
 	Contributors []SnapshotContributor `json:"contributors"`
 }
 
-// ListBoardSnapshots returns a board's version history for the UI, with each
-// snapshot's contributors resolved to name/avatar. Requires edit access or
-// ownership (same gate as managing the board).
-func ListBoardSnapshots(ctx context.Context, boardUUID string, userUID string) ([]*BoardSnapshotView, error) {
-	board, err := domain.GetBasicDgraphBoardByUUID(ctx, boardUUID, userUID)
-	if err != nil {
+// SnapshotListPage is how many versions one page of a board's history lists:
+// every version the board keeps (its snapshotKeepPerBoard newest, the newest
+// of each earlier day of the retention window, the guests' spare), 106 at the
+// default 90 days, so the whole history is one page. A window longer than
+// the model's page (BOARD_SNAPSHOT_RETENTION_DAYS above 184) goes on by
+// before.
+func SnapshotListPage() int {
+	return min(snapshotKeepPerBoard+snapshotRetentionDays()+1, snapshotModels.MaxListPage)
+}
+
+// ListBoardSnapshots returns a page of a board's version history for the UI
+// (SnapshotListPage of them, older than before when it is set), with each
+// snapshot's contributors resolved to name/avatar. Its owner, co-owners and
+// editors only (versionsBoard, the gate every version route shares).
+func ListBoardSnapshots(ctx context.Context, boardUUID string, before time.Time, userUID, userUUID string) ([]*BoardSnapshotView, error) {
+	if _, err := versionsBoard(ctx, boardUUID, userUID, userUUID); err != nil {
 		return nil, err
 	}
-	if board == nil {
-		return nil, errors.New("board not found")
-	}
-	isOwner := board.CreatedBy != nil && board.CreatedBy.Uid == userUID
-	if !isOwner && board.HasEditAccess == 0 {
-		return nil, errors.New("unauthorized")
-	}
 
-	rows, err := snapshotModels.ListSnapshots(ctx, boardUUID, 50)
+	rows, err := snapshotModels.ListSnapshots(ctx, boardUUID, before, SnapshotListPage())
 	if err != nil {
 		return nil, err
 	}
@@ -420,26 +427,11 @@ func ListBoardSnapshots(ctx context.Context, boardUUID string, userUID string) (
 // in-memory state until all clients disconnect). The controller surfaces this
 // to the user.
 func RestoreBoardSnapshot(ctx context.Context, boardUUID string, snapshotID uuid.UUID, userUID string, userUUID string) error {
-	board, err := domain.GetBasicDgraphBoardByUUID(ctx, boardUUID, userUID)
+	board, err := versionsBoard(ctx, boardUUID, userUID, userUUID)
 	if err != nil {
 		return err
 	}
-	if board == nil {
-		return errors.New("board not found")
-	}
-	isOwner := board.CreatedBy != nil && board.CreatedBy.Uid == userUID
-	if !isOwner && board.HasEditAccess == 0 {
-		return errors.New("unauthorized: edit access required to restore")
-	}
-
-	snap, err := snapshotModels.GetSnapshotByID(ctx, snapshotID, boardUUID)
-	if err != nil {
-		return err
-	}
-	if snap == nil {
-		return errors.New("snapshot not found")
-	}
-	stateB64, err := snapshotState(ctx, snap)
+	snap, stateB64, err := boardVersion(ctx, boardUUID, snapshotID)
 	if err != nil {
 		return err
 	}
@@ -505,20 +497,25 @@ func persistRestore(ctx context.Context, boardUUID string, cur *dgraphStruct.Dgr
 }
 
 // snapshotState is a version's board state (base64), from object storage.
+// A blob that is gone, corrupt or empty is ErrVersionUnreadable; object
+// storage failing otherwise is not (it may answer on a retry).
 func snapshotState(ctx context.Context, snap *snapshotModels.BoardSnapshot) (string, error) {
 	gz, err := getSnapshotObject(ctx, snap.ObjectKey)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/Board snapshotState fetch blob failed err: %+v", err)
-		return "", errors.New("could not load the snapshot")
+		if minio.ToErrorResponse(err).Code == "NoSuchKey" {
+			return "", fmt.Errorf("%w: its blob is gone: %w", ErrVersionUnreadable, err)
+		}
+		return "", fmt.Errorf("could not load the snapshot: %w", err)
 	}
 	stateBytes, err := gunzipBytes(gz)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/Board snapshotState decompress failed err: %+v", err)
-		return "", errors.New("the snapshot is corrupted")
+		return "", fmt.Errorf("%w: the snapshot is corrupted: %w", ErrVersionUnreadable, err)
 	}
 	stateB64 := string(stateBytes)
 	if strings.TrimSpace(stateB64) == "" {
-		return "", errors.New("the snapshot is empty")
+		return "", fmt.Errorf("%w: the snapshot is empty", ErrVersionUnreadable)
 	}
 	return stateB64, nil
 }

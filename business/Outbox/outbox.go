@@ -38,9 +38,9 @@ import (
 	sweepBusiness "github.com/akashc777/OneCamp/business/Sweep"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
-	redisInit "github.com/akashc777/OneCamp/initializers/redis"
 	models "github.com/akashc777/OneCamp/models/postgres/Outbox"
 	"github.com/akashc777/OneCamp/models/redis/registry"
+	redisStore "github.com/akashc777/OneCamp/models/redis/store"
 	"github.com/google/uuid"
 )
 
@@ -157,36 +157,183 @@ func OnceTTL() time.Duration { return RetryHorizon() + time.Hour }
 // Without Redis, or when it doesn't answer, it says yes: a repeat is better
 // than someone never told.
 func FirstTime(ctx context.Context, ev Event, sink, recipient string) bool {
-	rdb := redisInit.RedisClient
-	if rdb == nil {
-		return true
-	}
-	first, err := rdb.SetNX(ctx, registry.OutboxOnce.Build(ev.EventID, sink, recipient), "1", OnceTTL()).Result()
-	if err != nil {
-		helpers.LogErrorWithContext(ctx, "outbox: whether %s told %s of event %s couldn't be asked, so it tells them: %v", sink, recipient, ev.EventID, err)
-		return true
-	}
-	return first
+	return ClaimMany(ctx, ev, sink, []string{recipient}, OnceTTL())[0] == Mine
 }
 
-// Told says whether a person is to be told of an event one way ("activity",
-// "push", "email") this time. A sink that tells people passes one that asks
-// FirstTime, so a retry tells only those it hadn't; nil tells everyone, as a
-// write's own fan-out does.
-type Told func(how, recipient string) bool
+// GiveBack forgets that sink gave ev to recipient, for a notice whose send
+// failed: FirstTime says yes again, so the outbox's retry sends it. It is
+// Settle with one claim given back: one write, and only on a failure.
+// Without Redis there is no claim to give.
+func GiveBack(ctx context.Context, ev Event, sink, recipient string) {
+	Settle(ctx, ev, sink, nil, []string{recipient})
+}
 
-// Only is the recipients t lets through one way: all of them when t is nil.
-func (t Told) Only(how string, recipients []string) []string {
-	if t == nil {
+// Claim is what claiming one (event, sink, recipient) found (ClaimMany).
+type Claim int
+
+const (
+	// Mine: nobody held it, and the caller does now: it acts, then settles
+	// the claim, Done once it acted, GiveBack when it couldn't.
+	Mine Claim = iota
+	// Had: an earlier run acted and said so (Done): nothing to do.
+	Had
+	// Held: another run holds it and hasn't said it is done: it is acting
+	// now, or it died and its hold lapses, after which a later try acts.
+	Held
+)
+
+// The values a claim holds: taken by a run that is acting, or acted (Done).
+const (
+	claimRun  = "run"
+	claimDone = "done"
+)
+
+// ClaimMany claims ev for each of recipients through sink, all in one round
+// trip, holding each claim it gets for hold, and says what each found. The
+// caller acts on its Mine claims and settles them (Settle): kept once it
+// acted, so the claim lasts OnceTTL, past every retry the event can have;
+// given back when it couldn't, so a retry acts. A run that dies holding a
+// claim gives way when its hold lapses. SET NX is the claim, so of two runs
+// at once exactly one gets it. Without Redis, or when it doesn't answer,
+// every claim is Mine: a repeat is better than one never acted on.
+func ClaimMany(ctx context.Context, ev Event, sink string, recipients []string, hold time.Duration) []Claim {
+	keys := make([]redisStore.CounterKey, len(recipients))
+	for i, r := range recipients {
+		keys[i] = onceKey(ev, sink, r)
+	}
+	set, was, err := redisStore.SetStringIfAbsentMany(ctx, keys, claimRun, hold)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "outbox: %d claims of %s on event %s couldn't all be asked, so it acts on those: %v", len(keys), sink, ev.EventID, err)
+	}
+	out := make([]Claim, len(recipients))
+	for i := range out {
+		switch {
+		case set[i]:
+			out[i] = Mine
+		case was[i] == claimDone:
+			out[i] = Had
+		default:
+			out[i] = Held
+		}
+	}
+	return out
+}
+
+// Settle settles sink's claims on ev (ClaimMany), all in one round trip,
+// after the acts: those of done acted, so their claims last OnceTTL and every
+// later try finds them Had; those of back couldn't, so their claims are given
+// back and a retry acts. A write that can't be kept leaves each claim as its
+// claim left it, to lapse after its hold (OnceTTL for FirstTime's): a kept
+// one may be acted on again once it lapses, a given-back one waits it out.
+func Settle(ctx context.Context, ev Event, sink string, done, back []string) {
+	sets := make([]redisStore.StringSet, len(done))
+	for i, r := range done {
+		sets[i] = redisStore.StringSet{Key: onceKey(ev, sink, r), Value: claimDone, TTL: OnceTTL()}
+	}
+	drop := make([]redisStore.CounterKey, len(back))
+	for i, r := range back {
+		drop[i] = onceKey(ev, sink, r)
+	}
+	if err := redisStore.WriteStringsMany(ctx, sets, drop); err != nil {
+		helpers.LogErrorWithContext(ctx, "outbox: %d kept and %d given-back claims of %s on event %s couldn't be written: a kept one may be acted on again once its hold lapses, a given-back one waits out its hold: %v", len(done), len(back), sink, ev.EventID, err)
+	}
+}
+
+// onceKey is the claim of sink on ev for recipient (registry.OutboxOnce).
+func onceKey(ev Event, sink, recipient string) redisStore.CounterKey {
+	return redisStore.CounterKey{Spec: registry.OutboxOnce, Args: []string{ev.EventID, sink, recipient}}
+}
+
+// Notices is a sink's telling of one event to people, one way at a time
+// ("activity", "push", "email"). Each notice is claimed (FirstTime) before
+// it is sent, so a retry tells only those it hadn't; one whose send failed
+// is given back (GiveBack) and its failure kept, so the sink returns it and
+// the outbox's retry sends that one again. nil is a write's own fan-out: it
+// tells everyone and has no claims.
+type Notices struct {
+	ctx      context.Context
+	ev       Event
+	sink     string
+	claim    func(context.Context, Event, string, string) bool
+	giveBack func(context.Context, Event, string, string)
+	mu       sync.Mutex
+	failed   int
+	first    error
+}
+
+// NoticesOf is sink's telling of ev, claiming through claim and giving a
+// failed send's claim back through giveBack: FirstTime and GiveBack, or a
+// test's.
+func NoticesOf(ctx context.Context, ev Event, sink string, claim func(context.Context, Event, string, string) bool, giveBack func(context.Context, Event, string, string)) *Notices {
+	return &Notices{ctx: ctx, ev: ev, sink: sink, claim: claim, giveBack: giveBack}
+}
+
+// Whom is whom a telling n sends its notices to, of whom an event's delivery
+// newly told and whom its plan tells (business/Notify TellPlanned): a write's
+// own fan-out (nil) tells the newly told, as ever; a sink tells the planned,
+// as its retry is newly told nobody, and Only lets through those not told
+// yet and those whose send failed and was given back.
+func Whom[T any](n *Notices, newly, planned T) T {
+	if n == nil {
+		return newly
+	}
+	return planned
+}
+
+// Only is the recipients n tells one way this time, claiming each: those it
+// hasn't told yet, and all of them when n is nil.
+func (n *Notices) Only(how string, recipients []string) []string {
+	if n == nil {
 		return recipients
 	}
 	out := make([]string, 0, len(recipients))
 	for _, r := range recipients {
-		if t(how, r) {
+		if n.claim(n.ctx, n.ev, n.sink+":"+how, r) {
 			out = append(out, r)
 		}
 	}
 	return out
+}
+
+// giveBackWait bounds a failed send's give-back (one Redis DEL).
+const giveBackWait = 2 * time.Second
+
+// Failed is a notice one way to recipient whose send failed: its claim is
+// given back and the failure kept for Err. A write's own fan-out (nil) has
+// no claim and no retry, so it only logs it.
+func (n *Notices) Failed(how, recipient string, err error) {
+	if n == nil {
+		helpers.LogErrorWithContext(context.Background(), "outbox: a notice (%s) to %s (hashed) didn't go: %v", how, helpers.HashString(recipient), err)
+		return
+	}
+	if n.giveBack != nil {
+		// On a context of its own: a send that outran the sink's time (its
+		// lease) still returns its claim, or no retry would send it.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(n.ctx), giveBackWait)
+		n.giveBack(ctx, n.ev, n.sink+":"+how, recipient)
+		cancel()
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.failed++
+	if n.first == nil {
+		n.first = fmt.Errorf("%s to %s (hashed): %w", how, helpers.HashString(recipient), err)
+	}
+}
+
+// Err is what the sink returns: nil when every send went, else how many
+// didn't and the first's failure, so the outbox runs the sink again and the
+// retry sends only those.
+func (n *Notices) Err() error {
+	if n == nil {
+		return nil
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.failed == 0 {
+		return nil
+	}
+	return fmt.Errorf("%d notices didn't go and are given back for the retry; the first, %w", n.failed, n.first)
 }
 
 // The store, a seam for tests.
@@ -501,7 +648,7 @@ func run(ctx context.Context, r models.Row) {
 	dead := r.Attempts >= MaxAttempts
 	why := strings.Join(failures, "; ")
 	if dead {
-		helpers.LogErrorWithContext(ctx, "outbox: event %d (%s %s, key %s) is given up on after %d tries: %s", r.ID, r.Topic, r.Kind, r.Key, r.Attempts, why)
+		helpers.LogErrorWithContext(ctx, "outbox: event %d (%s %s, key %s hashed: a DM's holds its people's ids) is given up on after %d tries: %s", r.ID, r.Topic, r.Kind, helpers.HashString(r.Key), r.Attempts, why)
 	}
 	if _, err := rows.retry(ctx, r.ID, instance, done, now().Add(helpers.ScheduleWait(backoff, r.Attempts, 0)), why, dead); err != nil {
 		helpers.LogErrorWithContext(ctx, "outbox: event %d failed (%s) and couldn't be put back, so its lease will: %v", r.ID, why, err)

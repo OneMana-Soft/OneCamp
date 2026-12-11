@@ -690,23 +690,48 @@ func runApplied(ctx context.Context, who Who, items map[string][]uuid.UUID, labe
 // can't be read refuses too, as a failed read: nothing a label may forbid
 // happens unchecked. A kind no package registered carries no label.
 func Allows(ctx context.Context, kind, item, rule string) error {
-	k, ok := kindOf(kind)
-	if !ok {
-		return nil
-	}
-	id, err := uuid.Parse(item)
-	if err != nil {
-		return nil
-	}
-	l, err := model.OfItem(ctx, kind, id)
-	if err != nil {
-		return fmt.Errorf("label: the %s's label couldn't be read: %w", kind, err)
-	}
-	if l == nil || !has(l.Rules, rule) {
-		return nil
+	k, id, l, err := ruledBy(ctx, kind, item, rule)
+	if err != nil || l == nil {
+		return err
 	}
 	return refuse(ctx, k, id, l, rule)
 }
+
+// Forbids is whether Allows would refuse rule's action on an item, without
+// its row in the log: for a mark that says so ahead of any attempt, written
+// whenever what it marks changes and refusing no one (the board on a call's
+// stage, marked kept from the call's recordings). The attempt itself asks
+// Allows. A label that can't be read forbids, as Allows refuses, and err says
+// why.
+func Forbids(ctx context.Context, kind, item, rule string) (bool, error) {
+	_, _, l, err := ruledBy(ctx, kind, item, rule)
+	return err != nil || l != nil, err
+}
+
+// ruledBy is an item's label when it carries rule, with the item's kind and
+// id: nil when it carries none or one without rule, or the item is of no
+// registered kind; an error when its label can't be read.
+func ruledBy(ctx context.Context, kind, item, rule string) (Kind, uuid.UUID, *Label, error) {
+	k, ok := kindOf(kind)
+	if !ok {
+		return k, uuid.Nil, nil, nil
+	}
+	id, err := uuid.Parse(item)
+	if err != nil {
+		return k, uuid.Nil, nil, nil
+	}
+	l, err := itemLabel(ctx, kind, id)
+	if err != nil {
+		return k, id, nil, fmt.Errorf("label: the %s's label couldn't be read: %w", kind, err)
+	}
+	if l == nil || !has(l.Rules, rule) {
+		return k, id, nil, nil
+	}
+	return k, id, l, nil
+}
+
+// Seam for tests: an item's live label.
+var itemLabel = model.OfItem
 
 // mayLower is whether who may lower a label, from the item it came with
 // (nil: the item itself, s): an admin acting themselves, or its owner (owns).

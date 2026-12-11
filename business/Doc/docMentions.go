@@ -6,7 +6,7 @@ package businness
 // PEOPLE. An @mention in the body (<span data-type="mention"
 // data-id="<user uuid>@<graph uid>">, or the uuid alone, as an import writes
 // it) tells that person once: the doc keeps who its body mentions
-// (resource_mentions), and a save emits doc.mentioned only for the people it
+// (its Mention node in the graph, mention_doc), and a save emits doc.mentioned only for the people it
 // newly mentions. A repeated save, or a mention moved around,
 // tells nobody more; one removed and put back the same day doesn't either (the
 // notice is keyed by doc, person and day). Someone editing the doc in that save
@@ -17,10 +17,14 @@ package businness
 //   - a save that holds nobody's edit (the collaboration service converting a
 //     doc as it loads it): nobody mentioned anyone;
 //   - a doc's first keeping, when the doc was made before docs' mentions began
-//     to be kept (migration 344). resource_mentions started empty, so without
-//     this an upgrade's first save of each existing doc told everyone its body
-//     already mentioned, by push and by email. A doc made since is kept from
-//     its first save, and that save tells as any other;
+//     to be kept (migration 344) and they never were. Docs' mentions started
+//     unkept, so without this an upgrade's first save of each existing doc
+//     told everyone its body already mentioned, by push and by email. A doc
+//     made since is kept from its first save, and that save tells as any
+//     other. A doc whose mentions Postgres kept before the graph did, and
+//     that the move (mentionMove.go) hasn't reached yet, isn't a first
+//     keeping: its first save in the graph reads that doc's old rows and
+//     tells only whom it adds to them (domain/Doc KeepBodyMentions);
 //   - a quiet save (Change.Quiet): a copy's body, an import's. Nobody wrote
 //     its mentions just now: they were written in the page it copies, or in
 //     the tool it came from. The first edit by a person after it tells only
@@ -42,18 +46,43 @@ import (
 	domain "github.com/akashc777/OneCamp/domain/Doc"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/helpers/bodyrefs"
+	"github.com/akashc777/OneCamp/initializers/dgraphInit"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
-	followModels "github.com/akashc777/OneCamp/models/postgres/Follow"
 )
 
-// Seams for tests: where mentions are kept, and a doc's links.
+// MentionSync is what keeping a doc body's mentions found.
+type MentionSync struct {
+	// Added is the people its body newly mentions: mentioned now and not at the
+	// last keeping.
+	Added []string
+	// First says its mentions had never been kept before: the doc had no
+	// Mention node, and Postgres kept no rows for it.
+	First bool
+	// Since is when docs' mentions began to be kept (migration 344), read for
+	// a first keeping only; zero when that isn't known.
+	Since time.Time
+}
+
+// Seams for tests: where mentions are kept (the doc's Mention node in the
+// graph, domain/Doc bodyMentions.go), what Postgres kept of a doc's mentions
+// before the graph did (read on its first keeping only), and a doc's links.
 var (
-	syncMentions = func(ctx context.Context, docUUID string, people []string) (followModels.MentionSync, error) {
-		if postgresInit.DBConn == nil || postgresInit.DBConn.SqlDB == nil {
-			return followModels.MentionSync{}, nil
+	syncMentions = func(ctx context.Context, docUUID string, people []string) (MentionSync, error) {
+		if dgraphInit.DgraphClient == nil {
+			return MentionSync{}, nil
 		}
-		return followModels.SyncMentions(ctx, "doc", docUUID, people)
+		kept, err := domain.KeepBodyMentions(ctx, docUUID, people, readOldMentions)
+		if err != nil {
+			return MentionSync{}, err
+		}
+		return MentionSync{Added: kept.Added, First: kept.First, Since: kept.Since}, nil
+	}
+	readOldMentions = func(ctx context.Context, docUUID string) (domain.OldMentions, error) {
+		if postgresInit.DBConn == nil || postgresInit.DBConn.SqlDB == nil {
+			return domain.OldMentions{}, nil
+		}
+		return domain.OldMentionsOf(ctx, docUUID)
 	}
 	readDocLinks  = domain.GetDocReferences
 	writeDocLinks = domain.SetDocReferences
@@ -135,7 +164,7 @@ func mentionsSaved(ctx context.Context, c Change) {
 // holding nobody's edit, or for a doc's first keeping when the doc was made
 // before docs' mentions were kept, or isn't known to have been made since (the
 // file comment). Pure.
-func whoToTell(c Change, kept followModels.MentionSync, doc *dgraphStruct.DgraphDoc) []string {
+func whoToTell(c Change, kept MentionSync, doc *dgraphStruct.DgraphDoc) []string {
 	if c.Quiet || (len(c.Contributors) == 0 && len(c.Agents) == 0) {
 		return nil
 	}

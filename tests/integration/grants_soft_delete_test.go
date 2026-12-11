@@ -143,7 +143,7 @@ func TestATakenAdminRoleIsKeptWithWhoAndWhen(t *testing.T) {
 		for _, id := range admins {
 			ids = ids || id == danaID.String()
 		}
-		list, _, err := userBusiness.GetAllAdminUsers(ctx, 0, 50)
+		list, _, err := userBusiness.GetAllAdminUsers(ctx, userDomain.LiveAdmins, 0, 50)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -116,9 +116,6 @@ var (
 	commentArg = `"comment":{"type":"string","maxLength":64,"description":"The comment's id."}`
 )
 
-// errNoComment is a comment the thread hasn't got, or one deleted.
-var errNoComment = v1api.Errorf(http.StatusNotFound, "not_found", "", "there is no such comment in this thread")
-
 // threadChange applies a change to one of the row's threads with its audit
 // row as action, for op, in one transaction (applyItem: the write, the row,
 // the commit): a change the log can't record isn't made, and the thread's
@@ -154,7 +151,7 @@ func threadChange(ctx context.Context, call v1api.Call, op, action string, apply
 	if err != nil {
 		// The change's own refusals are said already; the store's, or the
 		// log's, are the server's (apiErr: a 503 that says when to ask again).
-		if errors.As(err, new(*v1api.Error)) {
+		if errors.As(err, new(*v1api.Error)) || isRefusal(err) {
 			return nil, err
 		}
 		if e := apiErr(err); errors.As(e, new(*v1api.Error)) {
@@ -209,7 +206,7 @@ func serveRowCommentUpdate(ctx context.Context, call v1api.Call) (any, error) {
 		comment, _ := call.Args["comment"].(string)
 		c, err := threadBusiness.Comments.Edit(ctx, who, thread, comment, body)
 		if errors.Is(err, threadBusiness.ErrNotFound) {
-			return nil, false, errNoComment
+			return nil, false, errNoThing
 		}
 		if err != nil {
 			return nil, false, threadErr(ctx, err)
@@ -231,13 +228,13 @@ func serveRowCommentDelete(ctx context.Context, call v1api.Call) (any, error) {
 		i := slices.IndexFunc(v.Comments, func(c threadBusiness.Comment) bool { return strings.EqualFold(c.ID, comment) })
 		id, perr := uuid.Parse(comment)
 		if i < 0 || perr != nil {
-			return nil, false, errNoComment
+			return nil, false, errNoThing
 		}
 		if !strings.EqualFold(v.Comments[i].By.UUID, who.UserUUID) {
-			return nil, false, v1api.Errorf(http.StatusForbidden, "forbidden", "", "a token deletes only its member's own comments")
+			return nil, false, &refusedFor{"a token deletes only its member's own comments"}
 		}
 		if _, err := threadBusiness.Comments.Remove(ctx, who, thread, comment); errors.Is(err, threadBusiness.ErrNotFound) {
-			return nil, false, errNoComment
+			return nil, false, errNoThing
 		} else if err != nil {
 			return nil, false, threadErr(ctx, err)
 		}
@@ -346,7 +343,7 @@ func rowThread(ctx context.Context, who accessBusiness.Subject, row uuid.UUID, t
 		err = threadBusiness.ErrNotFound
 	}
 	if errors.Is(err, threadBusiness.ErrNotFound) {
-		return threadBusiness.View{}, v1api.Errorf(http.StatusNotFound, "not_found", "", "there is no such thread on this row")
+		return threadBusiness.View{}, errNoThing
 	}
 	if err != nil {
 		return threadBusiness.View{}, threadErr(ctx, err)
@@ -379,20 +376,23 @@ func cellAnchor(ctx context.Context, who accessBusiness.Subject, table, row, fie
 
 // threadErr is a refusal of the threads service in the API's one error body,
 // in its own words where it has them, as the app's threads controller answers
-// it (controllers/Thread write). Anything else is the server's: a 503 that
-// says when to ask again.
+// it (controllers/Thread write); a refusal as a table op's (isRefusal), for
+// the op's one pass (refusing) to say by what the caller may know. Anything
+// else is the server's: a 503 that says when to ask again.
 func threadErr(ctx context.Context, err error) error {
 	var invalid *threadBusiness.Invalid
 	var refusal *threadBusiness.Refusal
 	switch {
+	case isRefusal(err):
+		return err
 	case errors.As(err, &invalid):
 		return v1api.Errorf(http.StatusBadRequest, "invalid_argument", "", "%s", invalid.Msg)
 	case errors.As(err, &refusal):
-		return v1api.Errorf(http.StatusForbidden, "forbidden", "", "%s", refusal.Msg)
+		return &refusedFor{refusal.Msg}
 	case errors.Is(err, threadBusiness.ErrForbidden):
-		return v1api.Errorf(http.StatusForbidden, "forbidden", "", "the token's member may not comment on this row")
+		return &refusedFor{"the token's member may not comment on this row"}
 	case errors.Is(err, threadBusiness.ErrNotFound):
-		return v1api.Errorf(http.StatusNotFound, "not_found", "", "there is no such row")
+		return errNoThing
 	case errors.Is(err, threadBusiness.ErrGone):
 		return v1api.Errorf(http.StatusGone, "gone", "tables.trash.restore brings it back", "the row is in its table's trash")
 	}

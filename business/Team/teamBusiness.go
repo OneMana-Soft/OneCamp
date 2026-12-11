@@ -3,6 +3,7 @@ package business
 import (
 	"context"
 	"errors"
+	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	"sort"
 	"strings"
 	"time"
@@ -27,7 +28,7 @@ func CreateTeam(ctx context.Context, teamName string, userInfo *userModels.UserI
 	currentTime := time.Now()
 	teamUUID := uuid.New()
 
-	err = domain.CreateTeam(ctx, teamUUID, teamName, userInfo.UserPostgresInfo.Id, currentTime)
+	err = nameTaken(domain.CreateTeam(ctx, teamUUID, teamName, userInfo.UserPostgresInfo.Id, currentTime), teamName)
 
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/CreateTeam failed to create team in postgress err: %+v", err)
@@ -119,7 +120,7 @@ func UpdateTeamName(ctx context.Context, teamName string, teamUUID uuid.UUID) (e
 
 	currentTime := time.Now()
 
-	err = domain.UpdateTeamNameByTeamUUID(ctx, teamName, teamUUID, currentTime)
+	err = nameTaken(domain.UpdateTeamNameByTeamUUID(ctx, teamName, teamUUID, currentTime), teamName)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/UpdateTeamName failed to update team name in postgress err: %+v", err)
 
@@ -152,8 +153,22 @@ func UpdateTeamName(ctx context.Context, teamName string, teamUUID uuid.UUID) (e
 	return
 }
 
+// AddLiveMemberToTeam adds u (their graph node, as read with the team) to a
+// team when someone asks to: a team's members are live members of the
+// workspace (principalBusiness.MayBeGiven, Postgres deciding, asked before the
+// edge is written). Someone deactivated is refused with a 409 that says so, and
+// someone from outside or a bot with ErrNotAMember.
+func AddLiveMemberToTeam(ctx context.Context, teamUUID uuid.UUID, u *dgraphStruct.DgraphUser) error {
+	if err := principalBusiness.MayBeGiven(ctx, u, principalBusiness.Added); err != nil {
+		return err
+	}
+	return AddMemberToTeam(ctx, teamUUID, u.Uid, u.Uuid)
+}
+
 // AddMemberToTeam adds someone (their graph uid, and their user uuid) to a
-// team.
+// team, unasked: a route adds through AddLiveMemberToTeam. An import copies
+// who was on the team (a deactivated match keeps their history) and the demo
+// seeds live people.
 func AddMemberToTeam(ctx context.Context, teamUUID uuid.UUID, userDgraphUUID string, memberUUID string) (err error) {
 
 	dgraphTeam := dgraphStruct.DgraphTeam{
@@ -181,9 +196,15 @@ func AddMemberToTeam(ctx context.Context, teamUUID uuid.UUID, userDgraphUUID str
 	return
 }
 
-// AddAdminMemberToTeam makes someone (their graph uid, and their user uuid)
-// an admin of a team, and so a member of it.
-func AddAdminMemberToTeam(ctx context.Context, teamUUID uuid.UUID, userDgraphUUID string, memberUUID string) (err error) {
+// AddAdminMemberToTeam makes u (their graph node: uid and uuid, and as read
+// with the team whether they are a bot, from outside or deactivated) an admin
+// of a team, and so a member of it. A team's admin is a live member of the
+// workspace (principalBusiness.MayBeGiven, asked before the edge is written).
+func AddAdminMemberToTeam(ctx context.Context, teamUUID uuid.UUID, u *dgraphStruct.DgraphUser) (err error) {
+	if err = principalBusiness.MayBeGiven(ctx, u, principalBusiness.Promoted); err != nil {
+		return err
+	}
+	userDgraphUUID, memberUUID := u.Uid, u.Uuid
 
 	dgraphTeam := dgraphStruct.DgraphTeam{
 		Uid:  "uid(team)",
@@ -382,7 +403,7 @@ func UnArchiveTeamByTeamUUID(ctx context.Context, teamUUID uuid.UUID, dgraphTeam
 	currentTime := time.Now()
 	zeroUnixTime := time.Time{}
 
-	err = domain.UpdateTeamDeletedTimeToNullByUUID(ctx, teamUUID, currentTime)
+	err = restoreNameTaken(ctx, domain.UpdateTeamDeletedTimeToNullByUUID(ctx, teamUUID, currentTime), teamUUID)
 
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/UnArchiveTeamByTeamUUID failed to remove delete time in team in postgress err: %+v", err)
@@ -450,23 +471,7 @@ func GetDgraphTeamMemberListByTeamUUID(ctx context.Context, teamUUID string, use
 		return
 	}
 
-	adminIndex := 0
-	adminLength := len(dgraphTeam.Admins)
-
-	if adminLength > 0 {
-
-		for _, member := range dgraphTeam.Members {
-			if member.Uuid == dgraphTeam.Admins[adminIndex].Uuid {
-				member.IsAdmin = true
-				adminIndex = adminIndex + 1
-			}
-
-			if adminIndex == adminLength {
-				break
-			}
-		}
-
-	}
+	dgraphStruct.MarkAdmins(dgraphTeam.Members, dgraphTeam.Admins)
 
 	dgraphTeam.Admins = nil
 

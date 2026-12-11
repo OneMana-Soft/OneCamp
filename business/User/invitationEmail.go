@@ -184,7 +184,7 @@ func SendInvitationEmail(ctx context.Context, e InvitationEmail) error {
 		Keep: emailService.InvitationReserve,
 	})
 	if err != nil {
-		helpers.LogWarnWithContext(ctx, "business/SendInvitationEmail to %s not sent: %s (%v)", e.To, emailService.Reason(err), err)
+		helpers.LogWarnWithContext(ctx, "business/SendInvitationEmail to %s not sent: %s (%v)", helpers.AddressTag(e.To), emailService.Reason(err), err)
 	}
 	return err
 }

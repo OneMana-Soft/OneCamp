@@ -46,5 +46,29 @@ func Lay(ctx context.Context, reader string, s workAccess.Standing, p *dgraphStr
 		helpers.LogErrorWithContext(ctx, "business/Triage: counting what waits in project %s's triage: %v", id, err)
 		return
 	}
-	p.Triage = &dgraphStruct.ProjectTriage{On: true, Waiting: n}
+	p.Triage = &dgraphStruct.ProjectTriage{On: true, Waiting: &n}
+}
+
+// LayTakes marks each of projects that takes triage, on and uncounted, for
+// New task's list (GET /project/forNewTask), which offers "Send to triage"
+// beside "Make a task" only where it is on. The list is the reader's own
+// (the projects they may add tasks to), so it tells them nothing they can't
+// see; what waits is the queue's to count, never this list's. One read of the
+// policies for all of them (primeProjects), however many.
+func LayTakes(ctx context.Context, projects []*dgraphStruct.DgraphProject) {
+	ids := make([]string, 0, len(projects))
+	for _, p := range projects {
+		if p != nil && p.Uuid != "" {
+			ids = append(ids, p.Uuid)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	primeProjects(ctx, ids)
+	for _, p := range projects {
+		if p != nil && p.Uuid != "" && triageOn(ctx, p.Uuid) {
+			p.Triage = &dgraphStruct.ProjectTriage{On: true}
+		}
+	}
 }

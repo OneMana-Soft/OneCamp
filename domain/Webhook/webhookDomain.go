@@ -160,3 +160,19 @@ func CleanupOldWebhookLogs(ctx context.Context, retentionDays int) (int64, error
 	count, err := logModels.DeleteOldWebhookLogs(query, cutoff)
 	return count, logDomainError(ctx, "CleanupOldWebhookLogs", err)
 }
+
+// SecretsHeld is, for each of these webhooks, live or removed, what we hold
+// that its far end could echo: its signing secret and its address (business/
+// Hooks HeldSecrets reads the credentials in it), so a reader of its log is
+// never answered them (MaskSecrets). A removed webhook's too: its far end
+// isn't told of the removal, so it goes on trusting that secret. One read for
+// a page.
+func SecretsHeld(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]models.Held, error) {
+	if len(ids) == 0 {
+		return map[uuid.UUID]models.Held{}, nil
+	}
+	// Any w.deleted_at, live or removed: this read is for masking, not signing.
+	query := `SELECT w.id::text, COALESCE(w.secret, ''), COALESCE(w.target_url, '') FROM webhooks w WHERE w.id = ANY($1::uuid[]) /* any w.deleted_at: masking, not signing */`
+	held, err := models.GetWebhookSecretsHeld(ctx, query, ids)
+	return held, logDomainError(ctx, "SecretsHeld", err)
+}

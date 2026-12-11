@@ -1,6 +1,7 @@
 package businness
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/akashc777/OneCamp/business/Access/level"
@@ -107,5 +108,19 @@ func TestATeamIsGivenEditAtMost(t *testing.T) {
 	w := writeOf(SharingChange{Teams: map[string]level.Level{"design": level.Full}, People: map[string]level.Level{"x": level.None}})
 	if w.Teams["design"] != "edit" || w.People["x"] != "" {
 		t.Errorf("written as %v %v", w.Teams, w.People)
+	}
+}
+
+// Given is the people a change gives a level to, never those it takes access
+// from: the doc share guard asks about them alone.
+func TestGivenLeavesOutThoseTakenOff(t *testing.T) {
+	c := SharingChange{People: map[string]level.Level{"ann": level.View, "bea": level.None, "cy": level.Full}, Teams: map[string]level.Level{"design": level.Edit}}
+	got := c.Given()
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"ann", "cy"}) {
+		t.Errorf("Given() = %v, want [ann cy]", got)
+	}
+	if got := (SharingChange{}).Given(); len(got) != 0 {
+		t.Errorf("an empty change gives %v, want no one", got)
 	}
 }

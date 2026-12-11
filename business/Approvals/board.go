@@ -32,10 +32,12 @@ func MoveInto(ctx context.Context, readerUUID string, p *dgraphStruct.DgraphProj
 	if len(rules) == 0 {
 		return
 	}
-	manage := func() bool { return p.Access.Manage }
+	held := func() roleHeld {
+		return roleHeld{manages: p.Access.Manage, role: p.Access.Role, custom: p.Access.CustomRole}
+	}
 	p.Access.MoveInto = make(map[string]bool, len(rules))
 	for _, r := range rules {
-		p.Access.MoveInto[r.Status] = whoMay(r, readerUUID, manage)
+		p.Access.MoveInto[r.Status] = whoMay(r, readerUUID, held)
 	}
 }
 

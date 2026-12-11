@@ -250,8 +250,18 @@ func templated(ctx context.Context, who Who, k Kind, id uuid.UUID, l *Label, err
 // Sources with no label put none. Every copy asks it before its body is
 // written, so a copy never stands without its label.
 func Inherit(ctx context.Context, who Who, kind string, copies map[string]string) error {
-	k, ok := kindOf(kind)
-	if !ok || len(copies) == 0 {
+	return InheritAcross(ctx, who, kind, kind, copies)
+}
+
+// InheritAcross is Inherit for copies of another kind than their sources: a
+// doc written up from a board (business/AI WriteUpBoardDoc) carries the
+// board's label, so a copy made of one kind never launders the label of
+// another. fromKind is the sources', toKind the copies'; the row in the log
+// is the copies' kind's.
+func InheritAcross(ctx context.Context, who Who, fromKind, toKind string, copies map[string]string) error {
+	k, ok := kindOf(toKind)
+	fk, fok := kindOf(fromKind)
+	if !ok || !fok || len(copies) == 0 {
 		return nil
 	}
 	from := make([]string, 0, len(copies))
@@ -265,16 +275,16 @@ func Inherit(ctx context.Context, who Who, kind string, copies map[string]string
 			ids = append(ids, id)
 		}
 	}
-	labelled, err := model.OfItems(ctx, kind, ids)
+	labelled, err := model.OfItems(ctx, fromKind, ids)
 	if err != nil {
-		return fmt.Errorf("label: the %ss' labels couldn't be read: %w", kind, err)
+		return fmt.Errorf("label: the %ss' labels couldn't be read: %w", fromKind, err)
 	}
 	if len(labelled) == 0 {
 		return nil
 	}
-	came, err := model.SourcesOf(ctx, kind, ids)
+	came, err := model.SourcesOf(ctx, fromKind, ids)
 	if err != nil {
-		return fmt.Errorf("label: the %ss' labels couldn't be read: %w", kind, err)
+		return fmt.Errorf("label: the %ss' labels couldn't be read: %w", fromKind, err)
 	}
 	var puts []model.Put
 	var names, items []string
@@ -287,7 +297,7 @@ func Inherit(ctx context.Context, who Who, kind string, copies map[string]string
 		}
 		src, ok := came[fid]
 		if !ok {
-			src = model.Source{Kind: kind, Item: fid}
+			src = model.Source{Kind: fromKind, Item: fid}
 		}
 		puts = append(puts, model.Put{Item: to, Label: l.ID, From: &src})
 		items = append(items, to.String())
@@ -298,13 +308,16 @@ func Inherit(ctx context.Context, who Who, kind string, copies map[string]string
 	if len(puts) == 0 {
 		return nil
 	}
-	summary := fmt.Sprintf("Labelled %s copied from labelled %ss with their labels (%s)", itemCount(len(puts)), k.Noun, strings.Join(names, ", "))
+	summary := fmt.Sprintf("Labelled %s copied from labelled %ss with their labels (%s)", itemCount(len(puts)), fk.Noun, strings.Join(names, ", "))
 	if len(puts) == 1 {
-		summary = fmt.Sprintf("Labelled a copied %s “%s”, as the %s it was copied from", k.Noun, names[0], k.Noun)
+		summary = fmt.Sprintf("Labelled a copied %s “%s”, as the %s it was copied from", k.Noun, names[0], fk.Noun)
 	}
-	meta := map[string]interface{}{"kind": kind, "item_ids": items, "labels": names}
+	meta := map[string]interface{}{"kind": toKind, "item_ids": items, "labels": names}
+	if fromKind != toKind {
+		meta["from_kind"] = fromKind
+	}
 	return recorded(ctx, who, k.Name+".label_inherited", k.Category, summary, meta, func(ctx context.Context) (bool, error) {
-		return true, model.SetEach(ctx, kind, puts, who.UserID, now())
+		return true, model.SetEach(ctx, toKind, puts, who.UserID, now())
 	})
 }
 

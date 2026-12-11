@@ -26,27 +26,16 @@ package integration_test
 //     shows here first, and a read that must stay one query for 10 items and
 //     for 500 gets a line for each (see doc.access.10 and doc.access.500).
 //
-// WHY BUDGETS DON'T FLAKE ON A SHARED MACHINE. The laptop that runs this runs
-// about ten agents' gates beside it, at loads of 40 to 100 on 32 threads.
-// Dgraph runs in its own process, so a thread's CPU time (tests/timing's
-// FastestCPU) can't see its work, and one run's wall time is mostly the
-// machine's load. So:
-//   - each read warms up, then runs budgetRuns times; its p95 is held to
-//     its budget;
-//   - before each read, a calibration query (one indexed node by uuid, the
-//     least work a round trip can do) runs calibrationRuns times, and its
-//     median against calibrationQuiet (the reference median) is how much
-//     slower the machine is now; the budget and target are multiplied by
-//     that, never by less than 1 or more than calibrationMaxScale. Measured,
-//     a read's p95 over the calibration median held within about 1.5x across
-//     runs whose calibration moved fourfold (profile.viewer: 30 ms at 1.9 ms
-//     calibration, 97 ms at 6.5 ms);
-//   - a read over its scaled budget is measured once more, calibration
-//     and all, and fails only if it is over again;
-//   - budgets have honest headroom (step 2 above).
-//   - round trips are counted, not timed, so their assertion is exact.
-// A budget can still catch a read several times slower than today; it
-// cannot catch 20%, and isn't meant to.
+// WHY BUDGETS DON'T FLAKE ON A SHARED MACHINE OR A SMALL ONE. Every read is
+// measured by measureWall (wallbudget_test.go): it warms up, then runs
+// budgetRuns times interleaved with the reference read (the big board's
+// tasks, raw DQL), and its p95 is held to its budget times the reference's
+// p95 over boardTasksQuiet, never less than 1x nor more than wallMaxScale; a
+// read over is measured once more and fails only if over again. Round trips
+// are counted, not timed, so their assertion is exact; what a read keeps is
+// counted by its runner (items). Budgets have honest headroom (step 2
+// above). A budget can still catch a read several times slower than today;
+// it cannot catch 20%, and isn't meant to.
 //
 // Run: integ_rel.sh <wt> <log> '^TestDgraphQueryBudgets$'
 // The scale tier: DGRAPH_FIXTURE_TIER=scale (most of an hour to build).
@@ -54,8 +43,6 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"math"
 	"os"
 	"sort"
 	"strings"
@@ -78,18 +65,20 @@ import (
 type dgraphBudget struct {
 	Query  string        // its runner in budgetRunners
 	Tier   string        // the fixture tier it is measured on
-	P95    time.Duration // fails above this, times the calibration's scale
+	P95    time.Duration // fails above this, times the reference read's scale (measureWall)
 	Target time.Duration // a sensible target it is over today (KNOWN-OVER); 0 when it isn't
 	Trips  int           // Dgraph round trips one call makes, exactly
 	Why    string
 }
 
 // dgraphBudgets is the table: one line a query a tier. Budgets and targets
-// are in calibrated ms (see calibrationQuiet): a read's p95 divided by how
-// much slower than the reference the machine was when it ran. Each budget is
-// about three times the worst calibrated p95 of two measured runs on 18-19
-// Oct 2026 (loads 27 to 57), never under budgetFloor; the calibrated p95s are
-// in the comment after each line, and the raw numbers in the commit.
+// were set in the old calibration's ms, 18-19 Oct 2026, on the laptop: a
+// read's p95 divided by how much slower than a reference lookup the machine
+// was when it ran. Each budget is about three times the worst calibrated p95
+// of two measured runs (loads 27 to 57), never under budgetFloor; the
+// calibrated p95s are in the comment after each line, and the raw numbers in
+// that commit. They now apply as written at boardTasksQuiet and scale by
+// measureWall's reference read.
 var dgraphBudgets = []dgraphBudget{
 	{"profile.viewer", "small", 75 * time.Millisecond, 0, 1, "§1.5 1: every request on a Redis miss; channels, projects, teams, DMs with participants, 3 task counts"}, // 23
 	{"user.byuuid", "small", budgetFloor, 0, 1, "GetDgraphUserInfoByUUID: no cache, 92 call sites; measured 15/20 ms p50/p95 at a load of 88, one trip, so no cache (DG4)"},
@@ -135,48 +124,39 @@ var dgraphBudgets = []dgraphBudget{
 }
 
 const (
-	budgetWarmups = 3
-	budgetRuns    = 20
 	// budgetFloor is the least budget a line may have: a few ms of Go and
 	// gRPC are noise at any load.
 	budgetFloor = 50 * time.Millisecond
-	// calibrationRuns is how many calibration queries make its median.
-	calibrationRuns = 31
-	// calibrationQuiet is the reference calibration median: about the
-	// quietest this machine got while ten agents worked (1.4 to 2 ms at
-	// loads of 27 to 50, 18-19 Oct 2026; 6.5 ms at a load of 48 in a burst).
-	// Below it the budgets apply as written.
-	calibrationQuiet = 1500 * time.Microsecond
-	// calibrationMaxScale bounds how far a busy machine stretches a budget.
-	calibrationMaxScale = 8.0
+	// boardTasksQuiet is the reference read's (the big board's tasks)
+	// quiet p95, below which the budgets apply as written. Measured on the
+	// SR650 in one run (5 Dec 2026): 31 to 38 ms at loads 35 to 39 (median
+	// 35, one window 50). Chosen: 25 ms, about that median times 25/37
+	// (24: the step down to load 25 the removed load rule made; the budgets
+	// were set at loads 27 to 57). The same rule set veryLargeRefQuiet and
+	// inboxRefQuiet. With it the SR650's limits stayed near the old
+	// calibration's (new over old, median 0.84; CODE-REVIEWER-822).
+	boardTasksQuiet = 25 * time.Millisecond
+	// boardTasksLeast is how many of the board's tasks the reference must
+	// read.
+	boardTasksLeast = 1000
 )
 
-// budgetResult is one read's measurement.
-type budgetResult struct {
-	Query    string  `json:"query"`
-	Tier     string  `json:"tier"`
-	P50ms    float64 `json:"p50_ms"`
-	P95ms    float64 `json:"p95_ms"`
-	BudgetMS float64 `json:"budget_ms"`
-	Scale    float64 `json:"scale"`
-	TargetMS float64 `json:"target_ms,omitempty"`
-	Trips    int     `json:"trips"`
-	Items    int     `json:"items"`
-	Status   string  `json:"status"`
-	Load1    string  `json:"load1"`
-	CalMS    float64 `json:"calibration_ms"`
-}
-
-// roundTrips counts the Dgraph calls made through the project's client.
-type roundTrips struct{ n atomic.Int64 }
+// roundTrips counts the Dgraph calls made through the project's client: n
+// all of them, path those on the path of the call that opened the window
+// (integration.OnPath), what it made before it returned.
+type roundTrips struct{ n, path atomic.Int64 }
 
 func (c *roundTrips) intercept(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 	c.n.Add(1)
+	if integration.OnPath(ctx) {
+		c.path.Add(1)
+	}
 	return invoker(ctx, method, req, reply, cc, opts...)
 }
 
 // countingClient points the project's graph client at the test's Dgraph
-// through a connection that counts every call, until t ends.
+// through a connection that counts every call the test's own work makes,
+// until t ends.
 func countingClient(t *testing.T, endpoint string) *roundTrips {
 	t.Helper()
 	c := &roundTrips{}
@@ -185,11 +165,13 @@ func countingClient(t *testing.T, endpoint string) *roundTrips {
 }
 
 // throughInterceptor points the project's graph client at the test's Dgraph
-// through a connection whose every call goes through in, until t ends.
+// through a connection that runs in for every call the test's own work makes
+// (integration.OwnGraphCalls, the window opening now), until t ends. Every
+// other goroutine's calls go straight on, so no caller can count them.
 func throughInterceptor(t *testing.T, endpoint string, in grpc.UnaryClientInterceptor) {
 	t.Helper()
 	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithUnaryInterceptor(in),
+		grpc.WithUnaryInterceptor(integration.OwnGraphCalls(in)),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(256<<20)))
 	if err != nil {
 		t.Fatalf("a counting graph client: %v", err)
@@ -202,65 +184,10 @@ func throughInterceptor(t *testing.T, endpoint string, in grpc.UnaryClientInterc
 	})
 }
 
-func percentile(sorted []time.Duration, p float64) time.Duration {
-	i := int(math.Ceil(p*float64(len(sorted)))) - 1
-	return sorted[max(0, min(i, len(sorted)-1))]
-}
-
-func ms(d time.Duration) float64 { return math.Round(float64(d)/1e4) / 100 }
-
-func load1() string {
-	b, _ := os.ReadFile("/proc/loadavg")
-	f := strings.Fields(string(b))
-	if len(f) == 0 {
-		return "?"
-	}
-	return f[0]
-}
-
-// calibrate is how many times slower than quiet the machine reads now.
-func calibrate(ctx context.Context, t *testing.T, viewerUUID string) (float64, time.Duration) {
-	t.Helper()
-	q := `query c($id: string) { c(func: eq(user_uuid, $id)) { uid user_name } }`
-	times := make([]time.Duration, calibrationRuns)
-	for i := range times {
-		start := time.Now()
-		txn := dgraphInit.DgraphClient.NewReadOnlyTxn()
-		_, err := txn.QueryWithVars(ctx, q, map[string]string{"$id": viewerUUID})
-		_ = txn.Discard(ctx)
-		times[i] = time.Since(start)
-		if err != nil {
-			t.Fatalf("calibration: %v", err)
-		}
-	}
-	sort.Slice(times, func(a, b int) bool { return times[a] < times[b] })
-	median := percentile(times, 0.5)
-	return min(max(float64(median)/float64(calibrationQuiet), 1), calibrationMaxScale), median
-}
-
-// measure times one read: its p50 and p95 over budgetRuns runs after
-// budgetWarmups, the round trips of one call, and what it read.
-func measure(ctx context.Context, f *dgfixture.Fixture, run budgetRunner, trips *roundTrips) (p50, p95 time.Duration, perCall, items int, err error) {
-	for i := 0; i < budgetWarmups; i++ {
-		if _, err = run(ctx, f); err != nil {
-			return
-		}
-	}
-	before := trips.n.Load()
-	if items, err = run(ctx, f); err != nil {
-		return
-	}
-	perCall = int(trips.n.Load() - before)
-	times := make([]time.Duration, budgetRuns)
-	for i := range times {
-		start := time.Now()
-		if _, err = run(ctx, f); err != nil {
-			return
-		}
-		times[i] = time.Since(start)
-	}
-	sort.Slice(times, func(a, b int) bool { return times[a] < times[b] })
-	return percentile(times, 0.5), percentile(times, 0.95), perCall, items, nil
+// lineRead is a line's read on the fixture, for measureWall.
+func lineRead(b dgraphBudget, f *dgfixture.Fixture, run budgetRunner) wallRead {
+	return wallRead{Name: b.Query, Budget: b.P95, Target: b.Target,
+		Run: func(ctx context.Context) (int, error) { return run(ctx, f) }}
 }
 
 // linesFor is the tier's lines; measuring only, every runner, those with no
@@ -345,36 +272,14 @@ func TestDgraphQueryBudgets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("fixture %s: %d N-Quads in %d batches, built in %v (load %s); %v", tier.Name, f.Quads, f.Batches, time.Since(start).Round(time.Millisecond), load1(), f.Counts)
+	t.Logf("fixture %s: %d N-Quads in %d batches, built in %v; %v", tier.Name, f.Quads, f.Batches, time.Since(start).Round(time.Millisecond), f.Counts)
 
 	trips := countingClient(t, dg.Endpoint)
-	var results []budgetResult
+	ref := projectTasksRef(f.BoardProject, boardTasksLeast, boardTasksQuiet)
+	var results []wallResult
 	for _, b := range linesFor(tier.Name, measureOnly) {
 		t.Run(b.Query, func(t *testing.T) {
-			run := budgetRunners[b.Query]
-			var r budgetResult
-			for attempt := 1; ; attempt++ {
-				scale, cal := calibrate(ctx, t, f.Viewer.UUID)
-				p50, p95, perCall, items, err := measure(ctx, f, run, trips)
-				if err != nil {
-					t.Fatalf("%s: %v", b.Query, err)
-				}
-				limit := time.Duration(float64(b.P95) * scale)
-				r = budgetResult{Query: b.Query, Tier: tier.Name, P50ms: ms(p50), P95ms: ms(p95), BudgetMS: ms(limit), Scale: math.Round(scale*100) / 100,
-					TargetMS: ms(time.Duration(float64(b.Target) * scale)), Trips: perCall, Items: items, Status: "OK", Load1: load1(), CalMS: ms(cal)}
-				if target := time.Duration(float64(b.Target) * scale); b.Target != 0 && p95 > target {
-					r.Status = fmt.Sprintf("KNOWN-OVER %.1fx target", float64(p95)/float64(target))
-				}
-				if measureOnly || p95 <= limit || attempt == 2 {
-					if !measureOnly && p95 > limit {
-						r.Status = "OVER"
-					}
-					break
-				}
-				t.Logf("%s: p95 %v over %v (scale %.2f, load %s); measuring once more", b.Query, p95, limit, scale, r.Load1)
-			}
-			t.Logf("budget %-20s %s p50=%7.2fms p95=%7.2fms budget=%7.2fms (x%.2f) trips=%d items=%d cal=%.2fms load=%s %s",
-				r.Query, r.Tier, r.P50ms, r.P95ms, r.BudgetMS, r.Scale, r.Trips, r.Items, r.CalMS, r.Load1, r.Status)
+			r := measureWall(ctx, t, tier.Name, lineRead(b, f, budgetRunners[b.Query]), ref, trips, measureOnly)
 			results = append(results, r)
 			if measureOnly {
 				return
@@ -382,8 +287,8 @@ func TestDgraphQueryBudgets(t *testing.T) {
 			if bad, want := tripsOff(b.Query, r.Trips, b.Trips); bad {
 				t.Errorf("%s makes %d Dgraph round trips a call, its line says %s", b.Query, r.Trips, want)
 			}
-			if r.Status == "OVER" {
-				t.Errorf("%s: p95 %.2f ms over its %.2f ms budget (%v scaled x%.2f by the calibration) twice", b.Query, r.P95ms, r.BudgetMS, b.P95, r.Scale)
+			if r.Over() {
+				t.Errorf("%s: p95 %.2f ms over its %.2f ms budget (%v scaled x%.2f by the reference read) twice", b.Query, r.P95ms, r.BudgetMS, b.P95, r.Scale)
 			}
 		})
 	}
@@ -406,15 +311,10 @@ func TestDgraphQueryBudgets(t *testing.T) {
 			}
 			return n, err
 		}
-		scale, _ := calibrate(ctx, t, f.Viewer.UUID)
-		_, p95, _, _, err := measure(ctx, f, slow, trips)
-		if err != nil {
-			t.Fatal(err)
-		}
-		limit := time.Duration(float64(line.P95) * scale)
-		t.Logf("ten profile reads a call: p95 %v against the %v budget (x%.2f)", p95, limit, scale)
-		if p95 <= limit {
-			t.Errorf("ten profile reads a call (p95 %v) are within the %v budget: it would miss a read ten times slower", p95, limit)
+		line.Query = "profile.viewer x10"
+		r := measureWall(ctx, t, tier.Name, lineRead(line, f, slow), ref, trips, false)
+		if !r.Over() {
+			t.Errorf("ten profile reads a call (p95 %.2f ms) are within the %.2f ms budget (x%.2f): it would miss a read ten times slower", r.P95ms, r.BudgetMS, r.Scale)
 		}
 	})
 	if out := os.Getenv("DGRAPH_BUDGET_OUT"); out != "" {

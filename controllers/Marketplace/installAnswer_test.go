@@ -69,8 +69,8 @@ func TestARefusedInstallKeepsItsWords(t *testing.T) {
 		status int
 		words  string
 	}{
-		{&business.Refusal{Status: http.StatusConflict, Msg: "A project or channel by that name was made just now. Try again."}, http.StatusConflict, "made just now"},
-		{fmt.Errorf("around: %w", &business.Refusal{Status: http.StatusForbidden, Msg: "Only a team's admins can make projects in it."}), http.StatusForbidden, "Only a team's admins"},
+		{&helpers.Refusal{Status: http.StatusConflict, Msg: "A project or channel by that name was made just now. Try again."}, http.StatusConflict, "made just now"},
+		{fmt.Errorf("around: %w", &helpers.Refusal{Status: http.StatusForbidden, Msg: "Only a team's admins can make projects in it."}), http.StatusForbidden, "Only a team's admins"},
 	} {
 		w := install(t, c.err)
 		if w.Code != c.status || !strings.Contains(w.Body.String(), c.words) {
@@ -111,6 +111,7 @@ func TestAnInstallItsKindRefusesKeepsItsWords(t *testing.T) {
 		{triggerErr, "failed to install workflow: %w", http.StatusBadRequest, "unsupported trigger type"},
 		{workflowBusiness.ErrThroughToken, "failed to install workflow: %w", http.StatusForbidden, "rules are set in the app, not through a token"},
 		{&helpers.Refusal{Status: http.StatusBadRequest, Msg: "invalid model selection"}, "failed to install agent: %w", http.StatusBadRequest, "invalid model selection"},
+		{&helpers.Refusal{Msg: "only an admin can install that"}, "failed to install agent: %w", http.StatusForbidden, "only an admin can install that"},
 		{errors.New("failed to create agent"), "failed to install agent: %w", http.StatusInternalServerError, ours},
 	} {
 		if c.made == nil || c.words != ours && !strings.Contains(c.made.Error(), c.words) {

@@ -31,6 +31,7 @@ import (
 	"time"
 
 	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
+	notifylevel "github.com/akashc777/OneCamp/business/NotifyLevel"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	taskBusiness "github.com/akashc777/OneCamp/business/Task"
 	workSweep "github.com/akashc777/OneCamp/business/WorkSweep"
@@ -124,7 +125,9 @@ func alert(ctx context.Context, a model.Alert, t *dgraphStruct.DgraphTask, on bo
 	tellAlert(ctx, alertNotice(a, t), []notificationBusiness.NoticeRecipient{{UserUUID: who, Reason: "assignee"}})
 }
 
-// alertNotice is a's alert of task t, as its assignee is told. Pure.
+// alertNotice is a's alert of task t, as its assignee is told; its email is
+// asked again at the send as the task, by the assignee it is for (About).
+// Pure.
 func alertNotice(a model.Alert, t *dgraphStruct.DgraphTask) notificationBusiness.Notice {
 	name := t.Name
 	if name == "" {
@@ -148,6 +151,7 @@ func alertNotice(a model.Alert, t *dgraphStruct.DgraphTask) notificationBusiness
 		Body:          body,
 		Path:          "/app/task/" + t.Uuid,
 		Email:         notificationBusiness.EventTaskSLA,
+		About:         &notificationBusiness.About{Kind: notificationBusiness.AboutTask, Item: t.Uuid, Heard: notifylevel.Named},
 		Push:          &notificationBusiness.Push{Type: firebaseInit.FIREBASE_PUSH_DATA_TYPE_TASK, ID: t.Uuid},
 	}
 }

@@ -27,26 +27,34 @@ type world struct {
 	teams     map[string][]string
 	membersOK bool
 	limit     int
+	// devicesRead counts the reads of people's device counts.
+	devicesRead int
 }
 
 func stub(t *testing.T, w *world) {
 	t.Helper()
-	oldMembers, oldPeople, oldTeams, oldMay, oldLimit := memberIDs, readPeople, readTeams, membersMay, adminsOnlyAt
+	oldMembers, oldPeople, oldDevices, oldTeams, oldMay, oldLimit := memberIDs, readPeople, devicesOf, readTeams, membersMay, adminsOnlyAt
 	t.Cleanup(func() {
-		memberIDs, readPeople, readTeams, membersMay, adminsOnlyAt = oldMembers, oldPeople, oldTeams, oldMay, oldLimit
+		memberIDs, readPeople, devicesOf, readTeams, membersMay, adminsOnlyAt = oldMembers, oldPeople, oldDevices, oldTeams, oldMay, oldLimit
 	})
 	memberIDs = func(context.Context, string) ([]string, error) { return w.members, nil }
 	readPeople = func(_ context.Context, ids []string) ([]*dgraphStruct.DgraphUser, error) {
 		var out []*dgraphStruct.DgraphUser
 		for _, id := range ids {
-			u := &dgraphStruct.DgraphUser{Uid: "0x" + id[len(id)-2:], Uuid: id, IsBot: id == scout}
-			if w.here[id] {
-				one := 1
-				u.DevicesConnected = &one
-			}
-			out = append(out, u)
+			// The graph keeps no device count (H2-E1): devicesOf fills it.
+			out = append(out, &dgraphStruct.DgraphUser{Uid: "0x" + id[len(id)-2:], Uuid: id, IsBot: id == scout})
 		}
 		return out, nil
+	}
+	devicesOf = func(_ context.Context, users ...*dgraphStruct.DgraphUser) {
+		w.devicesRead++
+		for _, u := range users {
+			n := 0
+			if w.here[u.Uuid] {
+				n = 1
+			}
+			u.DevicesConnected = &n
+		}
 	}
 	readTeams = func(_ context.Context, ids []string) ([]*dgraphStruct.DgraphTeam, error) {
 		var out []*dgraphStruct.DgraphTeam
@@ -189,6 +197,33 @@ func TestWhoAMessageReaches(t *testing.T) {
 	}
 	if got, _ := InChannel(ctx, "c-1", Asked{}, as(maya)); got != nil {
 		t.Errorf("nothing asked reached %v", uuidsOf(got))
+	}
+}
+
+// H2-E1: who is here is read from their devices once per message, for
+// everyone it could reach, and only when @here decides who it reaches.
+func TestHereReadsDevicesOnceAndOnlyWhenItDecides(t *testing.T) {
+	w := &world{members: []string{maya, jonas, sam, ada}, here: map[string]bool{jonas: true}, membersOK: true}
+	stub(t, w)
+	ctx := context.Background()
+	maya := &userModels.UserInfo{UserDgraphInfo: dgraphStruct.DgraphUser{Uid: "0xa1", Uuid: maya}}
+	for _, c := range []struct {
+		asked Asked
+		reads int
+	}{
+		{Asked{Broadcasts: []Broadcast{Here}}, 1},
+		{Asked{Broadcasts: []Broadcast{Channel}}, 0},
+		{Asked{Broadcasts: []Broadcast{Here, Everyone}}, 0},
+	} {
+		w.devicesRead = 0
+		if _, err := InChannel(ctx, "c-1", c.asked, maya); err != nil || w.devicesRead != c.reads {
+			t.Errorf("%v read devices %d times (%v), want %d", c.asked.Broadcasts, w.devicesRead, err, c.reads)
+		}
+	}
+	w.devicesRead = 0
+	here, err := HereOf(ctx, []string{jonas, sam, ada})
+	if err != nil || !here[jonas] || len(here) != 1 || w.devicesRead != 1 {
+		t.Errorf("HereOf = %v (%v) in %d device reads; want Jonas alone in 1", here, err, w.devicesRead)
 	}
 }
 

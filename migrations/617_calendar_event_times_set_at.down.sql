@@ -1,0 +1,1 @@
+ALTER TABLE events DROP COLUMN IF EXISTS times_set_at;

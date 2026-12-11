@@ -45,3 +45,24 @@ func SortUsersByName(users []*DgraphUser) {
 		return a.Uuid < b.Uuid
 	})
 }
+
+// MarkAdmins marks each of members who is among admins (by uuid) an admin.
+// Pure. A set, not a walk of two sorted lists side by side: a list filtered
+// on its own (a deactivated admin, an external member) can't put the walk
+// out of step.
+func MarkAdmins(members, admins []*DgraphUser) {
+	if len(admins) == 0 {
+		return
+	}
+	isAdmin := make(map[string]bool, len(admins))
+	for _, a := range admins {
+		if a != nil && a.Uuid != "" {
+			isAdmin[a.Uuid] = true
+		}
+	}
+	for _, m := range members {
+		if m != nil && isAdmin[m.Uuid] {
+			m.IsAdmin = true
+		}
+	}
+}

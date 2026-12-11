@@ -17,7 +17,7 @@ import (
 
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
 	settingsBusiness "github.com/akashc777/OneCamp/business/Settings"
-	reviewModel "github.com/akashc777/OneCamp/models/postgres/ClientReview"
+	approvalsModel "github.com/akashc777/OneCamp/models/postgres/Approvals"
 	guestModel "github.com/akashc777/OneCamp/models/postgres/Guest"
 	"github.com/google/uuid"
 )
@@ -120,19 +120,15 @@ type DocReviewView struct {
 	CreatedAt string `json:"created_at"`
 }
 
-func docReviewView(r *reviewModel.DocReview) *DocReviewView {
+func docReviewView(r *approvalsModel.ClientVerdict) *DocReviewView {
 	if r == nil {
 		return nil
 	}
-	return &DocReviewView{Decision: r.Decision, Name: r.Name, Note: r.Note, CreatedAt: r.CreatedAt.UTC().Format("2006-01-02T15:04:05Z07:00")}
+	return &DocReviewView{Decision: reviewWord(r.Verdict), Name: r.Name, Note: r.Comment, CreatedAt: r.DecidedAt.UTC().Format("2006-01-02T15:04:05Z07:00")}
 }
 
 // Seams for tests.
-var (
-	addDocReview  = reviewModel.AddDoc
-	postGuestNote = CreateGuestDocComment
-	latestDoc     = reviewModel.LatestForDoc
-)
+var postGuestNote = CreateGuestDocComment
 
 // ReviewDocAsGuest records a client's verdict on the doc their comment link
 // opens, and says it in the doc's guest conversation, which tells its keepers.
@@ -150,7 +146,10 @@ func ReviewDocAsGuest(ctx context.Context, grant *guestModel.GuestGrant, name, d
 	if err != nil {
 		return nil, err
 	}
-	r, err := addDocReview(grant.ResourceID, grant.Id, decision, SanitizeGuestName(name), note)
+	if ClientVerdict == nil {
+		return nil, errNoVerdicts
+	}
+	r, err := ClientVerdict(ctx, grant, uuid.Nil, approvalsModel.KindDoc, grant.ResourceID, "the doc", decision, SanitizeGuestName(name), note)
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +160,7 @@ func ReviewDocAsGuest(ctx context.Context, grant *guestModel.GuestGrant, name, d
 }
 
 // LatestDocReview is a doc's newest client verdict, for its team.
-func LatestDocReview(docUUID string) (*DocReviewView, error) {
-	r, err := latestDoc(docUUID)
+func LatestDocReview(ctx context.Context, docUUID string) (*DocReviewView, error) {
+	r, err := latestVerdict(ctx, approvalsModel.KindDoc, docUUID)
 	return docReviewView(r), err
 }

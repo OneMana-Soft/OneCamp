@@ -344,8 +344,10 @@ or links changed; `field_ids` is all of them. `change` is what kind of change it
 changed). A change is at most 1,000 rows, except a field's, which can change every
 row of its table: its event names at most 1,000 and `rows_changed` says how many
 it changed. `source` is where the change came from: `person` (in the app), `api`,
-`agent`, `automation`, `import`, `form` or `system`; `actor_id` is who made it and
-`agent_id` the agent acting for them, when one did. A change by no one names neither.
+`agent`, `automation`, `import`, `form` or `system`; an edit OneCamp's AI made in
+the app for the person who asked says `agent`, and `source_detail` says `ai` (only
+it sends `source_detail`). `actor_id` is who made it and `agent_id` the agent
+acting for them, when one did. A change by no one names neither.
 With `change_set_id`, which every API write answers, a sync tells its own changes
 from everyone else's. A webhook sent only ids keeps every key here but `table_name`,
 `change` and `rows_changed`. A table's event goes only to webhooks whose owners can

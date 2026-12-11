@@ -100,7 +100,7 @@ var Tasks Writer = todaysWrites{}
 
 // Seams for tests: today's check and business functions.
 var (
-	taskFor      = taskBusiness.TaskFor
+	taskFor      = taskBusiness.TaskForAll
 	setStatus    = taskBusiness.UpdateTaskStatusByTaskUUID
 	setEstimate  = taskBusiness.UpdateTaskEstimate
 	deleteTask   = taskBusiness.ArchiveTaskByTaskUUID
@@ -201,6 +201,44 @@ func prepare(op Op) (prepared, error) {
 	return p, nil
 }
 
+// needsOf is what ops ask of Work Access, each need once, in their order: a
+// status, the dates, the assignee and a field's value their own needs (a
+// task's assignee who comments may make them), a deletion or a restore a
+// deletion (only the tasks a member made), its planning and its content
+// theirs (a project's field rules may keep each, asana-14), anything else a
+// change. Pure.
+func needsOf(ops []Op) []workAccess.Need {
+	if len(ops) == 0 {
+		return []workAccess.Need{workAccess.NeedEditTask}
+	}
+	var out []workAccess.Need
+	seen := map[workAccess.Need]bool{}
+	for _, op := range ops {
+		n := workAccess.NeedEditTask
+		switch op.Kind {
+		case OpStatus:
+			n = workAccess.NeedSetStatus
+		case OpStart, OpDue:
+			n = workAccess.NeedSetDates
+		case OpAssignee:
+			n = workAccess.NeedSetAssignee
+		case OpField:
+			n = workAccess.NeedSetFields
+		case OpPriority, OpTags, OpEstimate, OpCycle:
+			n = workAccess.NeedSetPlan
+		case OpName, OpDescription:
+			n = workAccess.NeedSetContent
+		case OpDelete, OpRestore:
+			n = workAccess.NeedDeleteTask
+		}
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 func (todaysWrites) Apply(ctx context.Context, who *userModels.UserInfo, taskID uuid.UUID, ops []Op, _ int64) (*dgraphStruct.DgraphTask, []Change, error) {
 	if who == nil {
 		return nil, nil, taskBusiness.ErrTaskNotVisible
@@ -218,22 +256,10 @@ func (todaysWrites) Apply(ctx context.Context, who *userModels.UserInfo, taskID 
 		}
 		values[i] = p
 	}
-	// One check for the batch, by the most it asks (deleting asks more of a
-	// member than changing: only the tasks they made).
-	need := workAccess.NeedEditTask
-	for _, op := range ops {
-		if op.Kind == OpDelete || op.Kind == OpRestore {
-			need = workAccess.NeedDeleteTask
-		}
-	}
-	task, _, err := taskFor(ctx, taskID, who, need)
+	// One check for the batch, on one read: each op's own need.
+	task, _, err := taskFor(ctx, taskID, who, needsOf(ops)...)
 	if err != nil {
 		return nil, nil, err
-	}
-	if need == workAccess.NeedDeleteTask && len(ops) > 1 {
-		if _, _, err := taskFor(ctx, taskID, who, workAccess.NeedEditTask); err != nil {
-			return nil, nil, err
-		}
 	}
 	// An assignee is someone in the task's project who can be given work
 	// (their account isn't deactivated: the refusal says so by name) and who

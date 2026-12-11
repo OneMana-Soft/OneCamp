@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -469,6 +470,126 @@ func TestTheOrganiserHearsOfAnswersInTheirInbox(t *testing.T) {
 	if _, err := h.s.Update(ctx, maya, e.ID, EventPatch{Sequence: seq(1), EmailOnAnswers: &yes}); !errors.Is(err, ErrOnlyCreatorChanges) {
 		t.Errorf("a guest set it: %v", err)
 	}
+}
+
+// Each email of an event's (an invitation, a change, a guest's answer to its
+// organiser, its call's recap) waits in the queue as any may, so it names
+// its event (About) for the send to ask again: someone taken off it since,
+// or an event put in the trash, is sent nothing (business/Notification's
+// re-check, by the event rule). A cancellation, and the word to a guest
+// taken off, are for those no longer on it: they ask nothing.
+func TestAnEventsEmailsAreAskedAgainOfTheirEventAtTheSend(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	sam, maya, lee := h.member("Sam"), h.member("Maya"), h.member("Lee")
+	e := h.create(sam, "Design review", maya, lee)
+	got := captureNotices(t)
+	for _, tl := range h.tells.of(toldMade) {
+		h.s.tellMembers(ctx, sam, tl, true)
+	}
+	// Sam moves it, takes Lee off and asks to hear answers by email.
+	start, end := timed(time.Date(2026, 10, 16, 10, 15, 0, 0, time.UTC), 15, "Europe/London")
+	keep, yes := []GuestInput{{UUID: maya.UserDgraphInfo.Uuid}}, true
+	if _, err := h.s.Update(ctx, sam, e.ID, EventPatch{Sequence: seq(0), Start: &start, End: &end, Attendees: &keep, EmailOnAnswers: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	h.s.tellMembers(ctx, sam, h.tells.of(toldChanged)[0], true)
+	if _, err := h.s.Answer(ctx, maya, e.ID, AnswerInput{Answer: Accepted}); err != nil {
+		t.Fatal(err)
+	}
+	answers := h.tells.of(toldAnswered)
+	h.s.tellMembers(ctx, maya, answers[len(answers)-1], true)
+	_, recapped := recapEvent(t, h, sam, maya)
+	captureMail(t, true)
+	if err := h.s.tellRecap(ctx, recapped, launchRecap); err != nil {
+		t.Fatal(err)
+	}
+	// Sam cancels it: Maya's cancellation goes, the event in the trash.
+	if err := h.s.Delete(ctx, sam, e.ID, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	h.s.tellMembers(ctx, sam, h.tells.of(toldCancelled)[0], true)
+	told := map[string]int{}
+	for _, c := range *got {
+		told[c.n.Kind]++
+		var want *notificationBusiness.About
+		switch c.n.Kind {
+		case noticeInvited, noticeUpdated, noticeAnswered, noticeRecap:
+			want = &notificationBusiness.About{Kind: notificationBusiness.AboutEvent, Item: c.n.ResourceUUID}
+		}
+		if !reflect.DeepEqual(c.n.About, want) {
+			t.Errorf("the %s email (%q) is asked again at the send as %+v, want %+v", c.n.Kind, c.n.Email, c.n.About, want)
+		}
+	}
+	for _, kind := range []string{noticeInvited, noticeUpdated, noticeCancelled, noticeAnswered, noticeRecap} {
+		if told[kind] == 0 {
+			t.Errorf("no %s notice was told: %v", kind, told)
+		}
+	}
+}
+
+// The send asks, for every event a batch of queued emails is about, who is
+// still on it, by the event rule in its two reads however many events and
+// people: the organiser and the guests are; someone taken off, anyone on an
+// event in the trash, and a ref to no event are not. Each event is asked by
+// its own guests (two live events with different guests, so a cross either
+// way shows in any row order), and each answer is keyed by the ref as asked:
+// an email about one occurrence of a repeating event carries the
+// occurrence's ref. A read that fails answers nothing, so the batch waits.
+func TestReadersOfManyAsksTheEventRuleInTwoReadsABatch(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	lon := zone(t, "Europe/London")
+	sam, maya, lee, ada := h.member("Sam"), h.member("Maya"), h.member("Lee"), h.member("Ada")
+	review, pricing := h.create(sam, "Design review", maya, lee), h.create(ada, "Pricing", maya)
+	roadmap := h.create(ada, "Roadmap", lee)
+	standUp := h.series(sam, "Stand-up", "FREQ=WEEKLY", time.Date(2026, 10, 20, 9, 15, 0, 0, lon), 30, maya)
+	occurrence := instanceRef(uuid.MustParse(standUp.ID), time.Date(2026, 10, 27, 9, 15, 0, 0, lon), false)
+	keep := []GuestInput{{UUID: maya.UserDgraphInfo.Uuid}}
+	if _, err := h.s.Update(ctx, sam, review.ID, EventPatch{Sequence: seq(0), Attendees: &keep}); err != nil {
+		t.Fatal(err)
+	}
+	h.store.mu.Lock()
+	h.store.events[uuid.MustParse(pricing.ID)].DeletedAt = &h.clock
+	h.store.mu.Unlock()
+	id := func(u *model.UserInfo) string { return u.UserDgraphInfo.Uuid }
+	h.store.resetReads()
+	got, err := h.s.readersOfMany(ctx, map[string][]string{
+		review.ID:         {id(sam), id(maya), id(lee), id(ada)},
+		roadmap.ID:        {id(ada), id(lee), id(maya)},
+		pricing.ID:        {id(ada), id(maya)},
+		occurrence:        {id(sam), id(maya), id(lee)},
+		standUp.ID:        {id(maya)},
+		uuid.NewString():  {id(sam)},
+		"not an event id": {id(sam)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]map[string]bool{
+		review.ID:  {id(sam): true, id(maya): true},
+		roadmap.ID: {id(ada): true, id(lee): true},
+		occurrence: {id(sam): true, id(maya): true},
+		standUp.ID: {id(maya): true},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("still on their events: %v, want %v", got, want)
+	}
+	if events, guests := h.store.readsOf("getMany"), h.store.readsOf("attendees"); events != 1 || guests != 1 {
+		t.Errorf("the batch read the events %d times and their guests %d, want once each", events, guests)
+	}
+
+	t.Run("a read that fails answers nothing, so the batch waits", func(t *testing.T) {
+		for _, read := range []string{"getMany", "attendees"} {
+			h.store.mu.Lock()
+			h.store.failNext = map[string]error{read: errors.New("Postgres is down")}
+			h.store.mu.Unlock()
+			got, err := h.s.readersOfMany(ctx, map[string][]string{review.ID: {id(sam), id(maya)}})
+			if err == nil || got != nil {
+				t.Errorf("with %s failing: readers %v, error %v; want no readers and the error", read, got, err)
+			}
+		}
+	})
 }
 
 // capturedMail is an email to a guest by email.

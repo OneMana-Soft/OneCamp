@@ -30,9 +30,11 @@ import (
 // source gives them: see above. Pure.
 func placed(m importModels.PersonMatch) bool { return m.ByEmail || m.Placeholder }
 
-// sourceMember is one of a team's or project's people who joins it here.
+// sourceMember is one of a team's or project's people who joins it here, by
+// the name the import's report gives them.
 type sourceMember struct {
 	id    uuid.UUID
+	name  string
 	admin bool
 }
 
@@ -52,7 +54,7 @@ func joining(members, admins []string, matched map[string]importModels.PersonMat
 		}
 		seen[s] = true
 		if placed(m) {
-			in = append(in, sourceMember{id: m.ID, admin: slices.Contains(admins, s)})
+			in = append(in, sourceMember{id: m.ID, name: m.Name, admin: slices.Contains(admins, s)})
 		} else {
 			left = append(left, m.Name)
 		}

@@ -20,8 +20,8 @@ func teamInput(mode string, hosts ...string) PageInput {
 }
 
 // gcal-7 H4: a page is solo unless it says collective; a collective page has
-// up to nine hosts besides its owner, each named once; round robin is the next
-// head's, and refused until then.
+// up to nine hosts besides its owner, each named once; a round-robin page
+// (H4b) has the same host rules.
 func TestATeamPageIsCheckedForItsHosts(t *testing.T) {
 	now := time.Date(2026, 11, 18, 6, 0, 0, 0, time.UTC)
 	p, err := CheckPage(teamInput(""), now)
@@ -40,10 +40,13 @@ func TestATeamPageIsCheckedForItsHosts(t *testing.T) {
 	if p, err := CheckPage(teamInput("collective", nine...), now); err != nil || len(p.HostIds) != 9 {
 		t.Fatalf("nine hosts: %d %v; want them kept", len(p.HostIds), err)
 	}
+	if p, err := CheckPage(teamInput("round_robin", nine...), now); err != nil || len(p.HostIds) != 9 || p.TeamMode != "round_robin" {
+		t.Fatalf("round robin (H4b), nine hosts: %v; want it taken as a collective page's", err)
+	}
 	refused := map[string]PageInput{
 		"ten hosts":               teamInput("collective", append(nine, uuid.NewString())...),
 		"a solo page with hosts":  teamInput("solo", a.String()),
-		"round robin (H4b)":       teamInput("round_robin", a.String()),
+		"round robin, ten hosts":  teamInput("round_robin", append(nine, uuid.NewString())...),
 		"a mode of its own":       teamInput("party", a.String()),
 		"a host who isn't a uuid": teamInput("collective", "sam@acme.test"),
 	}

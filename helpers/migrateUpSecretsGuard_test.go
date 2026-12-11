@@ -37,20 +37,8 @@ func TestMigrateUpGivesSqlxOnlyTheMigrations(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "migrations"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	bin := t.TempDir()
+	bin := standInDocker(t, "checked")
 	runLog := filepath.Join(bin, "run.log")
-	fake := `#!/bin/sh
-case "$1" in
-  compose) case " $* " in *" ps "*) echo cid0123;; esac; exit 0;;
-  inspect) echo "onecamp_onecamp-shared-net "; exit 0;;
-  run) for a in "$@"; do printf 'ARG %s\n' "$a"; done > "` + runLog + `"
-       printf 'ENV DATABASE_URL=%s\n' "$DATABASE_URL" >> "` + runLog + `"; exit 0;;
-esac
-exit 0
-`
-	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fake), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	cmd := exec.Command("make", "--no-print-directory", "migrate_up")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -99,6 +87,11 @@ exit 0
 	if want := "postgres://onecamp:" + dbPassword + "@postgres:5432/onecamp?sslmode=disable"; gotURL != want {
 		t.Errorf("DATABASE_URL in docker's environment = %q, want the install's database", gotURL)
 	}
+	// The index check migrate_up ends in runs psql in the postgres container,
+	// where DATABASE_URL (exported to migrate_up) must not reach its command
+	// line, and stopping on an index must print neither.
+	composeKeepsTheDatabaseAway(t, bin, "make migrate_up", dbPassword, livekitPass)
+	migrateStopsOnAnInvalidIndex(t, dir, []string{"migrate_up"}, dbPassword, livekitPass)
 }
 
 // The dev Makefile's migration targets, which the demo's deploys run, follow
@@ -128,6 +121,7 @@ func TestDevMigrationTargetsKeepThePasswordAndDotenvAway(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "migrations"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	withInvalidIndexCheck(t, dir)
 	bin := t.TempDir()
 	log := filepath.Join(bin, "calls.log")
 	// docker and sqlx record their arguments and the URL they were given by
@@ -142,6 +136,7 @@ func TestDevMigrationTargetsKeepThePasswordAndDotenvAway(t *testing.T) {
 { printf '` + tool + `'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'
   printf 'ENV DATABASE_URL=%s\n' "$DATABASE_URL"
   ` + dotenv + `; } >> "` + log + `"
+case " $* " in *" psql "*) echo checked;; esac
 exit 0
 `
 		if err := os.WriteFile(filepath.Join(bin, tool), []byte(body), 0o755); err != nil {
@@ -185,4 +180,5 @@ exit 0
 			}
 		}
 	}
+	migrateStopsOnAnInvalidIndex(t, dir, []string{"migrate_server_up", "ONECAMP_NET=onecamp-beta_onecamp-shared-net"}, dbPassword)
 }

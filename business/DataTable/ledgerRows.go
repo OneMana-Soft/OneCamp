@@ -20,6 +20,7 @@ import (
 	sweepBusiness "github.com/akashc777/OneCamp/business/Sweep"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/models/pgexec"
+	baseModel "github.com/akashc777/OneCamp/models/postgres/Base"
 	model "github.com/akashc777/OneCamp/models/postgres/DataTable"
 	"github.com/google/uuid"
 )
@@ -228,7 +229,8 @@ func Batch(ctx context.Context, tableId uuid.UUID, in BatchInput, actor Actor) (
 		return nil, storeFailed("failed to load fields")
 	}
 	// The cell index reads none again, in this request's ledger write alone
-	// (fieldsForWrite): what runs on after it takes ctx.
+	// (fieldsForWrite): what runs on after it takes ctx. Nor do the edit
+	// rules (ruled: a new row's defaults, which field shows a link where).
 	wctx := rowQuery.WithFieldsRead(ctx, tableId, fields)
 	var problems BatchErrors
 	refuse := func(index *int, row uuid.UUID, err error) {
@@ -335,7 +337,7 @@ func Batch(ctx context.Context, tableId uuid.UUID, in BatchInput, actor Actor) (
 	}
 	cs := newChangeSet(ctx, tableId, actor, batchKind(in))
 	cs.Operation = in.Operation
-	done, err := model.ApplyBatch(wctx, tableId, actor.UserID, b, aiColumns(fields), maxValuesBytes, maxLinks, keys, cs, observe)
+	done, err := model.ApplyBatch(wctx, tableId, actor.UserID, b, aiColumns(fields), maxValuesBytes, maxLinks, keys, cs, ruled(t, actor))
 	if err != nil {
 		return nil, batchErr(err)
 	}
@@ -353,18 +355,30 @@ func Batch(ctx context.Context, tableId uuid.UUID, in BatchInput, actor Actor) (
 	if done.Linked || len(b.Patch) > 0 {
 		tellLinkedLater(ctx, tableId)
 	}
-	// Continuous AI autofill, row by row as a single write's, one after
-	// another rather than all at once.
+	// Continuous AI autofill of every row the batch made or changed (a new
+	// row's every cell it was made with, changedIn), as one piece of work, as
+	// the batch is one action (autofillRows): its cells are asked of
+	// the edit rules together, then asked of the model one after another
+	// rather than all at once, into one change set of the writer's that one
+	// undo puts back, the rest queued in one write to the outbox.
 	later := context.WithoutCancel(ctx)
 	helpers.GoSafeNamed("tables.batch.autofill", func() {
+		var rows []rowWrite
 		for i := range stored {
-			r := stored[i]
-			if written := changedIn(cs, r.Id); len(written) > 0 {
-				AutofillRowOnWrite(later, t, fields, &r, written, actor)
+			if written := changedIn(cs, stored[i].Id); len(written) > 0 {
+				rows = append(rows, rowWrite{row: &stored[i], changed: written})
 			}
 		}
+		autofillRows(later, t, fields, rows, cs, actor)
 	})
 	return out, nil
+}
+
+// rowWrite is a row a write changed, and the cells it changed (by field id):
+// what a write hands its autofill (autofillRows).
+type rowWrite struct {
+	row     *model.Row
+	changed map[string]bool
 }
 
 // tellLinkedLater has the readers of the tables linking with these tables look
@@ -376,10 +390,12 @@ func tellLinkedLater(ctx context.Context, tables ...uuid.UUID) {
 
 // batchErr is what a refused write says: its rows' errors, a conflict with
 // the row as it is (the first stale row's) that keeps every row's error, or
-// why.
+// why. An edit rule's refusal is said as it is (editRules.go).
 func batchErr(err error) error {
 	var re model.RowErrors
 	switch {
+	case isLocked(err):
+		return err
 	case errors.As(err, &re):
 		var out BatchErrors
 		var current *model.Row
@@ -436,7 +452,7 @@ func MoveRows(ctx context.Context, tableId uuid.UUID, rows []uuid.UUID, to Place
 		}
 	}
 	cs := newChangeSet(ctx, tableId, actor, rowLedger.ChangeMove)
-	if err := model.MoveRows(ctx, tableId, actor.UserID, rows, at, keys, cs, observe); err != nil {
+	if err := model.MoveRows(ctx, tableId, actor.UserID, rows, at, keys, cs, ruled(t, actor)); err != nil {
 		return nil, batchErr(err)
 	}
 	announce(ctx, t, cs, liveAndHooks)
@@ -614,7 +630,7 @@ func reverse(ctx context.Context, t *model.DataTable, target *model.ChangeSet, k
 	}
 	cs := newChangeSet(ctx, t.Id, actor, kind)
 	cs.Operation = op
-	done, err := model.ApplyInverse(ctx, t.Id, actor.UserID, target.ID, maxLinks, cs, observe)
+	done, err := model.ApplyInverse(ctx, t.Id, actor.UserID, target.ID, maxLinks, cs, ruled(t, actor))
 	switch {
 	case errors.Is(err, model.ErrUndone):
 		return nil, errUndoneAlready
@@ -622,6 +638,8 @@ func reverse(ctx context.Context, t *model.DataTable, target *model.ChangeSet, k
 		return nil, errTooManyLinks
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, errNotFound
+	case isLocked(err):
+		return nil, err
 	case err != nil:
 		return nil, storeFailed("failed to undo that")
 	}
@@ -1008,7 +1026,7 @@ func RestoreFromTrash(ctx context.Context, tableId uuid.UUID, in RestoreInput, a
 	out.Views = append(out.Views, in.Views...)
 	if len(in.Rows) > 0 {
 		cs := newChangeSet(ctx, tableId, actor, rowLedger.ChangeRestore)
-		if err := model.RestoreRows(ctx, tableId, actor.UserID, in.Rows, maxLinks, cs, observe); err != nil {
+		if err := model.RestoreRows(ctx, tableId, actor.UserID, in.Rows, maxLinks, cs, ruled(t, actor)); err != nil {
 			return nil, batchErr(err)
 		}
 		out.ChangeSet, out.Rows = cs.ID, in.Rows
@@ -1089,7 +1107,7 @@ func restoreField(ctx context.Context, t *model.DataTable, id uuid.UUID, actor A
 	// The column brought back is a change set of its own (the row ledger),
 	// so an undo pressed next sends it back to the trash (V-455).
 	cs := newChangeSet(ctx, t.Id, actor, rowLedger.ChangeRestore)
-	if err := columnWrite(ctx, []uuid.UUID{f.Id}, cs, "failed to bring the field back", func(ctx context.Context) error {
+	if err := columnWrite(ctx, t, actor, []uuid.UUID{f.Id}, cs, "failed to bring the field back", func(ctx context.Context) error {
 		if l.inverseOf == "" {
 			if err := model.RestoreFields(ctx, both...); err != nil {
 				return storeFailed("failed to bring the field back")
@@ -1160,8 +1178,31 @@ func TablesTrash(ctx context.Context, actor Actor) ([]TrashTable, error) {
 	return out, nil
 }
 
-// RestoreTable brings a deleted table back, for its creator or an admin.
+// errBaseDeleted is a table in the trash whose base was deleted since: it
+// comes back only into a base its restorer picks (409, code base_deleted),
+// never into another one unasked (the Tables base would show it to the
+// workspace). Its answers say BaseDeletedWords.
+var errBaseDeleted = errors.New("tables: the table's base was deleted")
+
+// BaseDeletedWords is what a restore refused for errBaseDeleted tells the
+// person, in the app's 409 (the ledger's writeErr) and the API's 400
+// (apiErr) alike: the answer's words, never the error's.
+const BaseDeletedWords = "Its base was deleted. Pick a base to restore it into."
+
+// IsBaseDeleted is errBaseDeleted.
+func IsBaseDeleted(err error) bool { return errors.Is(err, errBaseDeleted) }
+
+// RestoreTable brings a deleted table back into its base, for its creator or
+// an admin: errBaseDeleted when that base was deleted (RestoreTableInto).
 func RestoreTable(ctx context.Context, id uuid.UUID, actor Actor) (*model.DataTable, error) {
+	return RestoreTableInto(ctx, id, uuid.Nil, actor)
+}
+
+// RestoreTableInto is RestoreTable into base into when one is named
+// (uuid.Nil: its own): a base the restorer may add to (BaseToAdd's rule),
+// held while the table comes back, so a delete of it waits and then counts
+// the table.
+func RestoreTableInto(ctx context.Context, id, into uuid.UUID, actor Actor) (*model.DataTable, error) {
 	t, err := model.GetDeletedTable(ctx, id)
 	if err != nil {
 		return nil, storeFailed("failed to read the trash")
@@ -1172,10 +1213,36 @@ func RestoreTable(ctx context.Context, id uuid.UUID, actor Actor) (*model.DataTa
 	if !canManage(t, actor) {
 		return nil, errForbidden
 	}
-	if err := model.RestoreTable(ctx, id); err != nil {
+	base := t.BaseID
+	if into != uuid.Nil {
+		base, err = BaseToAdd(ctx, into, actor)
+	} else {
+		err = roomIn(ctx, base)
+	}
+	if err != nil {
+		return nil, err
+	}
+	done, err := model.RestoreTableInto(ctx, id, base)
+	if err != nil {
+		return nil, storeFailed("failed to restore the table")
+	}
+	if !done {
+		b, err := baseModel.Get(ctx, base)
+		switch {
+		case err != nil:
+			return nil, storeFailed("failed to load the base")
+		case b == nil && into == uuid.Nil:
+			return nil, errBaseDeleted
+		case b == nil:
+			return nil, errBaseGone
+		}
 		return nil, errNotFound
 	}
-	t.DeletedAt = nil
+	if t, err = model.GetTableByID(ctx, id); err != nil || t == nil {
+		return nil, storeFailed("failed to read the table")
+	}
 	pgexec.AfterCommit(ctx, func(ctx context.Context) { tellLinkedLater(ctx, id) })
+	// Its entry and its rows' come back to search.
+	TableSearchChanged(ctx, id)
 	return t, nil
 }

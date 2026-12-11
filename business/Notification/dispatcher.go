@@ -29,6 +29,7 @@ import (
 	userDomain "github.com/akashc777/OneCamp/domain/User"
 	prefDomain "github.com/akashc777/OneCamp/domain/UserNotificationPreference"
 	"github.com/akashc777/OneCamp/helpers"
+	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	configModels "github.com/akashc777/OneCamp/models/postgres/Config"
 	emailQueueModels "github.com/akashc777/OneCamp/models/postgres/NotificationEmailQueue"
 	suppressionModels "github.com/akashc777/OneCamp/models/postgres/NotificationEmailSuppression"
@@ -271,8 +272,14 @@ func Dispatch(ctx context.Context, evt Event) int {
 		helpers.LogErrorWithContext(ctx, "notification/Dispatch prefs err: %+v", err)
 	}
 
-	// Step 6: dispatch per-recipient with all gates pre-resolved.
-	enqueued := 0
+	// Step 6: dispatch per-recipient with all gates pre-resolved: who is
+	// still in line, then, read for all of them at once, the device sets of
+	// those who want this email only while away.
+	type recipient struct {
+		user *userModels.User
+		pref *prefModels.UserNotificationPreference
+	}
+	inLine := make([]recipient, 0, len(to))
 	for _, user := range to {
 		pref := prefs[user.Id]
 		if pref == nil && evt.Requested {
@@ -281,7 +288,18 @@ func Dispatch(ctx context.Context, evt Event) int {
 		if pref == nil {
 			continue
 		}
-		if dispatchPrepared(ctx, evt, user, pref) {
+		inLine = append(inLine, recipient{user, pref})
+	}
+	var awayOnly []string
+	for _, r := range inLine {
+		if whyUnwanted(evt.Type, evt.Requested, r.pref) == "" && onlyWhileAway(evt, r.pref) {
+			awayOnly = append(awayOnly, r.user.Id.String())
+		}
+	}
+	deviceSets := deviceSetSizes(ctx, awayOnly)
+	enqueued := 0
+	for _, r := range inLine {
+		if dispatchPrepared(ctx, evt, r.user, r.pref, deviceSets) {
 			enqueued++
 		}
 	}
@@ -335,9 +353,10 @@ var enqueueEmail = emailQueueModels.AtomicEnqueue
 // dispatchPrepared is the per-recipient enqueue step run after Dispatch
 // has resolved the user, suppression, and preferences in batch. The
 // remaining gates (online-check, quiet-hours, render, dedup) all happen
-// here.
-func dispatchPrepared(ctx context.Context, evt Event, user *userModels.User, pref *prefModels.UserNotificationPreference) bool {
-	if !evt.Requested && (!pref.EmailEnabled || !eventEnabledForPref(evt.Type, pref)) {
+// here; deviceSets is deviceSetSizes' answer for every recipient the online
+// check applies to.
+func dispatchPrepared(ctx context.Context, evt Event, user *userModels.User, pref *prefModels.UserNotificationPreference, deviceSets map[string]int64) bool {
+	if whyUnwanted(evt.Type, evt.Requested, pref) != "" {
 		return false
 	}
 	// Nothing goes out that its reader can't stop: an email they didn't ask
@@ -345,14 +364,14 @@ func dispatchPrepared(ctx context.Context, evt Event, user *userModels.User, pre
 	// List-Unsubscribe header, worker.go), so one without a token is not
 	// queued.
 	if !evt.Requested && pref.UnsubscribeToken == "" {
-		helpers.LogErrorWithContext(ctx, "notification/dispatchPrepared a %s to %s has no unsubscribe token: not queued", evt.Type, user.Id)
+		helpers.LogErrorWithContext(ctx, "notification/dispatchPrepared a %s to %s has no unsubscribe token: not queued", evt.Type, helpers.HashString(user.Id.String()))
 		return false
 	}
 
 	// Online check. Skip the email when the user has at least one
 	// MQTT-connected device, unless the event opts out (digests,
 	// calendar reminders).
-	if !evt.SkipOnlineCheck && pref.EmailOnlyWhenOffline && isUserOnline(ctx, user.Id.String()) {
+	if onlyWhileAway(evt, pref) && isUserOnline(ctx, user.Id.String(), deviceSets) {
 		return false
 	}
 
@@ -409,6 +428,7 @@ func dispatchPrepared(ctx context.Context, evt Event, user *userModels.User, pre
 		"actor_uuid":        evt.ActorUUID,
 		"recipient":         user.Id.String(),
 		"deferred":          fmt.Sprintf("%t", deferred),
+		"requested":         evt.Requested,
 		"unsubscribe_token": unsubscribeToken,
 	}
 	if evt.About != nil {
@@ -458,6 +478,24 @@ func ctaURLFor(evt Event, recipientUUID string) string {
 	return evt.CTAURL
 }
 
+// whyUnwanted is why someone with the settings p doesn't want an email of
+// kind t, or "" when they do: the one rule both doors ask, the enqueue
+// (dispatchPrepared) and the claim (stillWanted). An email they asked for by
+// itself (requested) is wanted whatever their switches say; any other needs
+// their email on and that kind's switch on (eventEnabledForPref). p may be
+// nil only when requested. Pure.
+func whyUnwanted(t EventType, requested bool, p *prefModels.UserNotificationPreference) string {
+	switch {
+	case requested:
+		return ""
+	case !p.EmailEnabled:
+		return whyEmailOff
+	case !eventEnabledForPref(t, p):
+		return whyKindOff
+	}
+	return ""
+}
+
 // eventEnabledForPref maps the EventType to the right toggle in the prefs.
 func eventEnabledForPref(t EventType, p *prefModels.UserNotificationPreference) bool {
 	switch t {
@@ -496,19 +534,41 @@ func eventEnabledForPref(t EventType, p *prefModels.UserNotificationPreference) 
 	}
 }
 
+// onlyWhileAway is whether the online check applies: the person wants email
+// only while offline, and the event doesn't opt out of the check.
+func onlyWhileAway(evt Event, pref *prefModels.UserNotificationPreference) bool {
+	return !evt.SkipOnlineCheck && pref.EmailOnlyWhenOffline
+}
+
+// deviceSetSizes returns how many devices each of userUUIDs has connected,
+// per their device sets in Redis (H2-E1), read for all of them in one round
+// trip. The sizes are the sets' own: isUserOnline applies the person's status.
+func deviceSetSizes(ctx context.Context, userUUIDs []string) map[string]int64 {
+	people := make([]*dgraphStruct.DgraphUser, len(userUUIDs))
+	for i, id := range userUUIDs {
+		people[i] = &dgraphStruct.DgraphUser{Uuid: id}
+	}
+	userDomain.DevicesConnectedOf(ctx, people...)
+	sizes := make(map[string]int64, len(people))
+	for i, p := range people {
+		if p.DevicesConnected != nil {
+			sizes[userUUIDs[i]] = int64(*p.DevicesConnected)
+		}
+	}
+	return sizes
+}
+
 // isUserOnline returns true when the user has at least one MQTT-connected
-// device, per the user_device_connected counter we already increment on
-// MQTT connect. Best-effort: errors fall through to "offline" so the email
-// goes out; it's better to over-email than to silently drop a notification.
-func isUserOnline(ctx context.Context, userUUID string) bool {
+// device (deviceSets, from deviceSetSizes) and hasn't set themselves offline
+// (userDomain.DevicesShown). Best-effort: errors fall through to "offline" so
+// the email goes out; it's better to over-email than to silently drop a
+// notification.
+func isUserOnline(ctx context.Context, userUUID string, deviceSets map[string]int64) bool {
 	dgraphUser, err := userDomain.GetActiveDgraphUserInfoByUUID(ctx, userUUID)
 	if err != nil || dgraphUser == nil {
 		return false
 	}
-	if dgraphUser.DevicesConnected == nil {
-		return false
-	}
-	return *dgraphUser.DevicesConnected > 0
+	return userDomain.DevicesShown(dgraphUser.Status, deviceSets[userUUID]) > 0
 }
 
 // deliveryTime is when an email may go out: after a pause, then past quiet

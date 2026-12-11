@@ -75,7 +75,7 @@ func recordSinks(t *testing.T, stored *dgraphStruct.DgraphPost, storedErr error)
 		createSearchEntry(p, files)
 		return nil
 	}
-	notifyPost = func(_ context.Context, title, body, _, ch string, mentions []*dgraphStruct.DgraphUser, _ *dgraphStruct.DgraphChannel, post string, author *dgraphStruct.DgraphUser, replyTo string, tell outboxBusiness.Told) {
+	notifyPost = func(_ context.Context, title, body, _, ch string, mentions []*dgraphStruct.DgraphUser, _ *dgraphStruct.DgraphChannel, post string, author *dgraphStruct.DgraphUser, replyTo string, tell *outboxBusiness.Notices) {
 		var ids []string
 		for _, m := range mentions {
 			ids = append(ids, m.Uuid)
@@ -89,13 +89,20 @@ func recordSinks(t *testing.T, stored *dgraphStruct.DgraphPost, storedErr error)
 		rec.events = append(rec.events, data.(map[string]interface{}))
 		rec.mu.Unlock()
 	}
+	// The events sink's way out records what the fan-out's does.
+	pDurable := dispatchPostDurable
+	t.Cleanup(func() { dispatchPostDurable = pDurable })
+	dispatchPostDurable = func(ctx context.Context, _ uuid.UUID, kind string, data map[string]interface{}) error {
+		dispatchPost(ctx, kind, data)
+		return nil
+	}
 	firstTime = func(context.Context, outboxBusiness.Event, string, string) bool { return true }
 	readPost = func(context.Context, string) (*dgraphStruct.DgraphPost, error) { return stored, storedErr }
 	t.Cleanup(func() {
 		publishPost = prev[0].(func(*mqttStruct.MqttPost, string))
 		createSearchEntry = prev[1].(func(*openSearchStruct.OpenSearchPost, []*dgraphStruct.DgraphAttachment))
 		indexPost = prev[2].(func(context.Context, *openSearchStruct.OpenSearchPost, []*dgraphStruct.DgraphAttachment) error)
-		notifyPost = prev[3].(func(context.Context, string, string, string, string, []*dgraphStruct.DgraphUser, *dgraphStruct.DgraphChannel, string, *dgraphStruct.DgraphUser, string, outboxBusiness.Told))
+		notifyPost = prev[3].(func(context.Context, string, string, string, string, []*dgraphStruct.DgraphUser, *dgraphStruct.DgraphChannel, string, *dgraphStruct.DgraphUser, string, *outboxBusiness.Notices))
 		dispatchPost = prev[4].(func(context.Context, string, interface{}))
 		firstTime = prev[5].(func(context.Context, outboxBusiness.Event, string, string) bool)
 		readPost = prev[6].(func(context.Context, string) (*dgraphStruct.DgraphPost, error))

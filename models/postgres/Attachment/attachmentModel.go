@@ -3,6 +3,8 @@ package models
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/akashc777/OneCamp/helpers"
@@ -55,6 +57,16 @@ func CreateAttachment(query string, attachmentUUID uuid.UUID, objKey string, src
 	return
 }
 
+// CreateAttachmentsOfPlace runs domain's one-statement insert of a place's
+// file rows: ids and objKeys pair up by position.
+func CreateAttachmentsOfPlace(ctx context.Context, query string, ids, objKeys []string, srcKey, srcValue string, createdByUUID uuid.UUID) error {
+	if _, err := pgexec.Exec(ctx, query, pq.Array(ids), pq.Array(objKeys), srcKey, srcValue, createdByUUID); err != nil {
+		helpers.LogErrorWithContext(ctx, "models/CreateAttachmentsOfPlace failed: %+v", err)
+		return err
+	}
+	return nil
+}
+
 func CreateAttachmentForChannelsAndChats(query string, args ...interface{}) (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), postgresInit.DBConn.DBTimeout)
 	defer cancel()
@@ -82,7 +94,18 @@ func CreateAttachmentForChannelsAndChats(query string, args ...interface{}) (err
 //	return
 //}
 
+// ErrNotFound is a file id with no attachment in the place asked: an answer
+// (helpers.ErrNotFound, which helpers.WriteReadFailure answers as a 404 "File
+// not found"), not a read that failed. GetAttachmentByObjUUID wraps it with
+// sql.ErrNoRows, so a caller that asks for either finds it.
+var ErrNotFound = helpers.NotFound("File not found")
+
 func GetAttachmentByObjUUID(query string, objUUID string, srcKey string) (returnAttachment *Attachment, err error) {
+	// A file id is a uuid (attachments.id): anything else names no file, and
+	// Postgres would answer it with an error (22P02), not with no rows.
+	if _, perr := uuid.Parse(objUUID); perr != nil {
+		return nil, fmt.Errorf("%w: %w", ErrNotFound, sql.ErrNoRows)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), postgresInit.DBConn.DBTimeout)
 	row := postgresInit.DBConn.SqlDB.QueryRowContext(ctx, query, objUUID, srcKey)
 	defer func() {
@@ -112,6 +135,9 @@ func GetAttachmentByObjUUID(query string, objUUID string, srcKey string) (return
 		attachment.DeletedAt = deletedAt.Time
 	}
 
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: %w", ErrNotFound, err)
+	}
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
 			"models/GetAttachmentByObjUUID Failed to get attachment from postgres err: %+v",

@@ -1,9 +1,13 @@
 package helpers
 
 import (
+	"encoding/base64"
 	"errors"
 	"net/url"
 	"testing"
+	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestListPaging(t *testing.T) {
@@ -110,6 +114,33 @@ func TestOpenLimit(t *testing.T) {
 	for in, want := range map[string]int{"": 1000, "openLimit=x": 1000, "openLimit=0": 1000, "openLimit=-5": 1000, "openLimit=500": 500, "openLimit=2000": 2000, "openLimit=99999": 5000} {
 		if got := OpenLimit(q(in)); got != want {
 			t.Errorf("%q: got %d, want %d", in, got, want)
+		}
+	}
+}
+
+// A time cursor carries its row's at whole (a timestamptz's microseconds and
+// more), so the page after needs no lookup; "" is the first page, and a string
+// no list handed out is refused.
+func TestTimeCursorCarriesTheTimeWhole(t *testing.T) {
+	at := time.Date(2026, 12, 2, 2, 30, 0, 999999999, time.FixedZone("IST", 19800))
+	id := uuid.New()
+	c := TimeCursor(at, id)
+	if len(c) > 90 {
+		t.Errorf("a cursor is %d characters, want 90 at most", len(c))
+	}
+	for _, step := range []time.Duration{0, time.Microsecond, -time.Microsecond} {
+		got, gotID, err := ParseTimeCursor(TimeCursor(at.Add(step), id))
+		if err != nil || !got.Equal(at.Add(step)) || gotID != id {
+			t.Errorf("round trip at %v: %v %v %v", at.Add(step), got, gotID, err)
+		}
+	}
+	if got, gotID, err := ParseTimeCursor(""); err != nil || !got.IsZero() || gotID != uuid.Nil {
+		t.Errorf("the first page: %v %v %v", got, gotID, err)
+	}
+	enc := base64.RawURLEncoding.EncodeToString
+	for _, bad := range []string{"not-a-cursor", enc([]byte(id.String())), enc([]byte("yesterday|" + id.String())), enc([]byte(at.Format(time.RFC3339Nano) + "|row-9"))} {
+		if _, _, err := ParseTimeCursor(bad); err == nil {
+			t.Errorf("%q was taken, want refused", bad)
 		}
 	}
 }

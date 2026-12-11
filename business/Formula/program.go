@@ -3,6 +3,7 @@ package formula
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -76,6 +77,8 @@ type Program struct {
 	budget *Budget
 	// linked is each {Link}.{Field} the formulas read (LinkedRef), sorted.
 	linked []string
+	// totals is each column total the formulas that run read (Totals).
+	totals []Total
 }
 
 // LinkedRefs is each {Link}.{Field} the formulas read, as LinkedRef names
@@ -161,9 +164,9 @@ func Compile(fields []Field) *Program {
 	kinds := map[string]Kind{}
 	formulas := map[string]*compiled{}
 	deps := map[string][]string{}
-	isFormula := map[string]bool{}
+	isFormula, names := map[string]bool{}, map[string]string{}
 	for _, f := range fields {
-		isFormula[f.ID] = f.IsFormula
+		isFormula[f.ID], names[f.ID] = f.IsFormula, f.Name
 	}
 	linkedRefs := map[string]bool{}
 	var ids []string
@@ -193,8 +196,19 @@ func Compile(fields []Field) *Program {
 			c.err = errors.New("A formula can't read its own value")
 			continue
 		}
+		if readsOwnColumn(f.ID, c.reads) {
+			c.err = errOwnColumn
+			continue
+		}
 		c.root = root
 		for id := range refs {
+			// A total reads its column's every row, so its formula comes
+			// after the column's: a loop through totals is a loop.
+			for _, read := range fieldsOfRef(id) {
+				if _, total := TotalOf(id); total && isFormula[read] {
+					deps[f.ID] = append(deps[f.ID], read)
+				}
+			}
 			if isFormula[id] {
 				deps[f.ID] = append(deps[f.ID], id)
 			}
@@ -212,20 +226,35 @@ func Compile(fields []Field) *Program {
 		p.linked = append(p.linked, ref)
 	}
 	sort.Strings(p.linked)
+	fieldKind := func(ref string) Kind {
+		if t, ok := TotalOf(ref); ok {
+			return totalKind(t, func(id string) Kind { return kinds[id] })
+		}
+		if _, _, isLinked := SplitLinkedRef(ref); isLinked {
+			return KindText // the list of the linked rows' values
+		}
+		return kinds[ref]
+	}
+	// readsTotals is each formula reading a total, itself or through a
+	// formula it reads: a column no total may add up (errTotalOfTotal).
+	readsTotals := map[string]bool{}
 	for _, id := range ordered {
 		c := formulas[id]
+		if c.err == nil && c.root != nil {
+			c.err = totalsProblem(c.reads, isFormula, readsTotals, kinds, names)
+		}
+		for _, ref := range c.reads {
+			if _, ok := TotalOf(ref); ok || readsTotals[ref] {
+				readsTotals[id] = true
+			}
+		}
 		switch {
 		case c.err != nil:
 			c.kind = KindText
 		case c.root == nil:
 			c.kind = KindBlank
 		default:
-			c.kind = c.root.kind(func(ref string) Kind {
-				if _, _, isLinked := SplitLinkedRef(ref); isLinked {
-					return KindText // the list of the linked rows' values
-				}
-				return kinds[ref]
-			})
+			c.kind = c.root.kind(fieldKind)
 		}
 		kinds[id] = c.kind
 		p.order = append(p.order, *c)
@@ -236,6 +265,7 @@ func Compile(fields []Field) *Program {
 		kinds[id] = KindText
 		p.order = append(p.order, *c)
 	}
+	p.totals = collectTotals(p.order)
 	return p
 }
 
@@ -578,10 +608,7 @@ func (p *Program) Tainted(hidden map[string]bool) map[string]bool {
 				continue
 			}
 			for _, ref := range c.reads {
-				if link, _, ok := SplitLinkedRef(ref); ok {
-					ref = link
-				}
-				if out[ref] {
+				if slices.ContainsFunc(fieldsOfRef(ref), func(id string) bool { return out[id] }) {
 					out[c.id], added = true, true
 					break
 				}

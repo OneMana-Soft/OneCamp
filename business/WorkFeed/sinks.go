@@ -12,6 +12,7 @@ package business
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"sync"
@@ -66,41 +67,60 @@ func RegisterSink(s Sink) {
 	}
 }
 
-// The writer's marks an event carries across, as entities, so its sinks run
-// as the write did: a workflow's or an agent's write never wakes a listener
-// that would answer it again (helpers.WithWorkflowGenerated), and a listener
-// knows whose words it was (business/Webhook handoffOrigin).
-// A mark's value is "1", or for a stranger's submission the door it came
-// through (an entry written before doors were named carries "1": a form).
-var marks = []mark{
-	flag("workflow", helpers.IsWorkflowGenerated, helpers.WithWorkflowGenerated),
-	flag("agent_write", helpers.IsAgentWrite, helpers.WithAgentWrite),
-	flag("github", helpers.IsGitHubOrigin, helpers.WithGitHubOrigin),
-	{"public_submission", helpers.SubmissionDoor, func(ctx context.Context, door string) context.Context {
-		if door == "1" {
-			door = helpers.FormDoor
-		}
-		return helpers.WithSubmissionDoor(ctx, door)
-	}},
-}
+// marksEntity is the entity an entry carries the writer's marks in: every
+// mark of the context it was written on (helpers.Marks, as JSON), so its
+// sinks run as the write did. A workflow's or an agent's write never wakes a
+// listener that would answer it again (helpers.WithWorkflowGenerated), a
+// listener knows whose words it was, and an AI teammate a token's write
+// sets going is held to a member's powers (HANDOFF-MARK).
+const marksEntity = "marks"
 
-// mark is one of the writer's marks: its name in the entry, its value on a
-// ctx ("" when off) and how a sink's ctx takes it back.
-type mark struct {
-	name  string
-	value func(context.Context) string
-	with  func(context.Context, string) context.Context
-}
-
-// flag is a mark that is on or off.
-func flag(name string, is func(context.Context) bool, with func(context.Context) context.Context) mark {
-	value := func(ctx context.Context) string {
-		if is(ctx) {
-			return "1"
-		}
-		return ""
+// writersMarks is ctx's marks as an entry's entities: all of them in
+// marksEntity, and the ones an entry named one by one before, by their old
+// names, for a process of an older build that delivers it (the Outbox runs
+// sinks on whichever process is up): "1" for on, for a stranger's submission
+// the door it came through, else a member's door (the chat door), never both.
+// None when ctx has none. What the write read of the store (a project with no
+// cycle schedule, tasks it made open) is never written: a sink runs after the
+// write, perhaps hours after, and reads the store itself (runSink).
+func writersMarks(ctx context.Context) map[string]string {
+	m := helpers.MarksOf(ctx)
+	m.NoCycleSchedule, m.OpenTasks = nil, nil
+	raw, err := json.Marshal(m)
+	if err != nil || string(raw) == "{}" {
+		return nil
 	}
-	return mark{name, value, func(ctx context.Context, _ string) context.Context { return with(ctx) }}
+	out := map[string]string{marksEntity: string(raw)}
+	for name, on := range map[string]bool{"workflow": m.WorkflowGenerated, "agent_write": m.AgentWrite, "github": m.GitHub} {
+		if on {
+			out[name] = "1"
+		}
+	}
+	if m.Door != "" {
+		out["public_submission"] = m.Door
+	} else if m.ArrivalDoor != "" {
+		out["arrival_door"] = m.ArrivalDoor
+	}
+	return out
+}
+
+// marksOf is the writer's marks an entry carries: marksEntity, or for an
+// entry written before it, the ones it named one by one (a submission's door
+// "1" is a form's, written before doors were named).
+func marksOf(entities map[string]string) helpers.Marks {
+	var m helpers.Marks
+	if raw := entities[marksEntity]; raw != "" && json.Unmarshal([]byte(raw), &m) == nil {
+		return m
+	}
+	m = helpers.Marks{WorkflowGenerated: entities["workflow"] != "", AgentWrite: entities["agent_write"] != "", GitHub: entities["github"] != "",
+		ArrivalDoor: entities["arrival_door"]}
+	if door := entities["public_submission"]; door != "" {
+		m.PublicSubmission = true
+		if door != "1" {
+			m.Door = door
+		}
+	}
+	return m
 }
 
 // eventsFor is the Outbox entries for changes just numbered seqs, one for each
@@ -111,6 +131,7 @@ func eventsFor(ctx context.Context, changes []Change, seqs []int64) []outboxBusi
 	if helpers.IsBulkImport(ctx) || len(changes) != len(seqs) {
 		return nil
 	}
+	marked := writersMarks(ctx)
 	sinksMu.RLock()
 	defer sinksMu.RUnlock()
 	var out []outboxBusiness.Entry
@@ -120,10 +141,8 @@ func eventsFor(ctx context.Context, changes []Change, seqs []int64) []outboxBusi
 			continue
 		}
 		entities := map[string]string{"sequence": strconv.FormatInt(seqs[i], 10), c.ResourceKind: c.ResourceUUID, "project": c.ProjectUUID}
-		for _, m := range marks {
-			if v := m.value(ctx); v != "" {
-				entities[m.name] = v
-			}
+		for name, v := range marked {
+			entities[name] = v
 		}
 		out = append(out, outboxBusiness.Entry{Topic: Topic, Kind: c.Kind, Key: c.ResourceKind + ":" + c.ResourceUUID,
 			Entities: entities, Actor: c.Actor, Sinks: append([]string(nil), names...)})
@@ -146,12 +165,10 @@ func runSink(ctx context.Context, s Sink, ev outboxBusiness.Event) error {
 	if len(rows) == 0 || rows[0].Sequence != seq {
 		return nil
 	}
-	for _, m := range marks {
-		if v := ev.Entities[m.name]; v != "" {
-			ctx = m.with(ctx, v)
-		}
-	}
-	return s.Run(ctx, ev.EventID, entryOf(rows[0]))
+	// What the write read of the store isn't trusted: a sink runs after it,
+	// perhaps long after (a try again), and reads the store itself. The entry
+	// carries none (writersMarks), and one that does is read as stale.
+	return s.Run(marksOf(ev.Entities).Context(ctx, false), ev.EventID, entryOf(rows[0]))
 }
 
 // handOn releases the events a write's transaction committed and delivers

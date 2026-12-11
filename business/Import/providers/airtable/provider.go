@@ -231,6 +231,22 @@ func (p *Provider) schema(ctx context.Context, tok, baseID string) (*schemaOf, e
 	return &s, nil
 }
 
+// baseName is the name of base id, which its tables are made in a base of
+// (the schema doesn't say it): "" when the list of bases can't be read, which
+// costs the import nothing but the name.
+func (p *Provider) baseName(ctx context.Context, tok, id string) string {
+	bs, err := p.bases(ctx, tok)
+	if err != nil {
+		return ""
+	}
+	for _, b := range bs {
+		if b.ID == id {
+			return b.Name
+		}
+	}
+	return ""
+}
+
 // BaseOf reads a base: its tables and fields now, its records as the
 // importer asks for them, a page at a time.
 func (p *Provider) BaseOf(ctx context.Context, j *importModels.Job, opts importProvider.JobOptions, baseID string, read func(rows int)) (dataTableBusiness.ImportBase, error) {
@@ -243,7 +259,7 @@ func (p *Provider) BaseOf(ctx context.Context, j *importModels.Job, opts importP
 		return dataTableBusiness.ImportBase{}, err
 	}
 	m := newMapping(s)
-	out := dataTableBusiness.ImportBase{}
+	out := dataTableBusiness.ImportBase{Name: p.baseName(ctx, tok, baseID)}
 	rows := 0
 	for _, t := range s.Tables {
 		t := t

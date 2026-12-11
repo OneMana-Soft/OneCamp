@@ -93,8 +93,29 @@ func TestRollupsOfRollups(t *testing.T) {
 		t.Errorf("a rollup adding up what adds it up: %v, want %q", err, goesRound)
 	}
 
-	// (The AI edition also reads Projects for a second person here, as an agent
-	// does; this edition has no agents.)
+	// Read for a member too, who can't open Orders: what Orders adds up to
+	// isn't theirs, so neither is what adds that up.
+	if _, _, err := UpdateTable(w.ctx, orders.Id, TablePatch{Visibility: optStr(model.VisibilityPrivate)}, w.me); err != nil {
+		t.Fatalf("make Orders private: %v", err)
+	}
+	b, err := GetBundle(AlsoFor(w.ctx, w.member), projects.Id, w.me)
+	if err != nil {
+		t.Fatalf("read Projects for the member as well: %v", err)
+	}
+	for _, r := range b.Rows {
+		if r.Id != launch {
+			continue
+		}
+		cells := parseRowValues(r.Values)
+		for _, f := range []*model.Field{total, biggest, viaFormula} {
+			if why := errorOf(cells[f.Id.String()]); why == "" {
+				t.Errorf("read for the member as well, %s adds up Orders: %#v", f.Name, cells[f.Id.String()])
+			}
+		}
+		if why := errorOf(cells[total.Id.String()]); why != "The rollup this adds up can't be worked out" {
+			t.Errorf("read for the member as well, the total says %q", why)
+		}
+	}
 
 	// A chain that comes back round some other way (made before these
 	// checks, or by two people at once) says so when it's read, and the read

@@ -220,7 +220,7 @@ func HandleUndoArchiveJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	count, err := business.UndoArchiveJob(ctx, jobId)
+	count, left, err := business.UndoArchiveJob(ctx, jobId)
 	if err != nil {
 		var alreadyRunning *business.ArchiveAlreadyRunningError
 		if errors.As(err, &alreadyRunning) {
@@ -235,7 +235,19 @@ func HandleUndoArchiveJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": fmt.Sprintf("Undone archive job — %d items restored", count), "count": count})
+	// left: the run's items deleted again since it ran, by a later run or by
+	// hand, which the undo leaves deleted (business UndoArchiveJob).
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": undoMessage(count, left), "count": count, "left": left})
+}
+
+// undoMessage says what an undo did: how many items it restored, and how many
+// of the run's it left deleted because they were deleted again since. Pure.
+func undoMessage(restored, left int) string {
+	msg := fmt.Sprintf("Undone archive job — %d items restored", restored)
+	if left > 0 {
+		msg += fmt.Sprintf("; %d left deleted: deleted again since this run", left)
+	}
+	return msg
 }
 
 // HandleGetRecentArchivedItems returns recently archived items for the restore UI.

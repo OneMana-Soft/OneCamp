@@ -160,7 +160,7 @@ func (c *dailyCounter) roll(now time.Time) {
 // InvitationsLeftToday is how many more invitations can be emailed today
 // before the reserve for password resets, and whether the day has a cap at
 // all (when it doesn't, left means nothing). Email being off is
-// IsEmailEnabled's to say.
+// EssentialEmailEnabled's to say.
 func InvitationsLeftToday() (left int, capped bool) {
 	return LeftToday(InvitationReserve)
 }

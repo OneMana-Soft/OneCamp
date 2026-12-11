@@ -72,6 +72,9 @@ var (
 	// ErrReadOnly is a change to a calendar the link may only read. It is a
 	// refusal too.
 	ErrReadOnly = fmt.Errorf("%w: the calendar can only be read", ErrRefused)
+	// ErrGone is a change to an event the provider no longer has there: it
+	// was deleted there, or is another account's. It is a refusal too.
+	ErrGone = fmt.Errorf("%w: the event isn't there", ErrRefused)
 	// ErrRevoked is a link the provider no longer answers for: its access
 	// was revoked or the account disconnected. Nothing syncs until the
 	// person connects it again.

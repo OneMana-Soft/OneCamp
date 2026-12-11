@@ -1,5 +1,7 @@
 # Who may call each route: see router/routeAccess_test.go for the columns and their words.
 # METHOD	PATTERN	GATE	TOKEN	DEMO	CHECK	REFUSAL	NOTE
+GET	/.well-known/caldav	public	none	public	public	-	CalDAV discovery (RFC 6764): a 301 to /caldav/, nothing read (gcal-8 H5a)
+PROPFIND	/.well-known/caldav	public	none	public	public	-	CalDAV discovery (RFC 6764): a 301 to /caldav/, nothing read (gcal-8 H5a)
 GET	/activity/comments	session	none	member	TODO(activity)	-	
 POST	/activity/dismiss	session	none	member	self	TestNobodyChangesAnothersPriority	takes items out of the caller's own Priority or puts them back (inbox_marks rows of their own, user from the session, never the body); keys are opaque and only match inside their own feed, so the answer is 204 whatever they name
 GET	/activity/mentions	session	none	member	TODO(activity)	-	
@@ -101,6 +103,7 @@ GET	/admin/auth/oauth-config	admin	none	refused	gate	gate
 POST	/admin/auth/oauth-config	admin	none	refused	gate	gate	
 GET	/admin/calendar/feeds	admin	none	refused	gate	gate	every live calendar link (basecamp-05): whose, of what, made when; never its address, token or hash; a calendar's name only when the admin may see it
 DELETE	/admin/calendar/feeds/{feedId}	admin	none	refused	gate	gate	stops any live calendar link by its id: audited (calendar.feed.stopped by=admin, naming its person), and its person is shown who stopped it
+POST	/admin/calendar/people/{userId}/time-off	admin	none	refused	admin	TestOnlyAnAdminInTheAppSetsSomeonesTimeOff	set a live member's time off (V-1705): audited first (calendar.time_off_set_for), and writes only that person's out_of_office event
 POST	/admin/calendar/rooms	admin	none	refused	gate	gate	add a room (audited)
 PATCH	/admin/calendar/rooms/{roomId}	admin	none	refused	gate	gate	change a room (audited)
 POST	/admin/calendar/rooms/{roomId}/retire	admin	none	refused	gate	gate	retire a room: it keeps its bookings (audited)
@@ -108,6 +111,8 @@ GET	/admin/calendar/sync	admin	none	refused	gate	gate	every Google and Outlook s
 POST	/admin/calendar/sync/break	admin	none	refused	gate	gate	breaks a person's sync link (TestCalendarSyncLedgerAdmin): its tokens cleared, audited (calendar.sync.link.broken by=admin, naming its person), and its person is told an admin disconnected it; never connects or acts as them
 GET	/admin/capabilities	admin	none	refused	gate	gate	
 POST	/admin/capabilities	admin	none	refused	gate	gate	
+GET	/admin/channel-idle-archive	admin	none	refused	gate	gate	the business refuses a non-admin too (TestQuietChannelsArchiveThemselves)
+POST	/admin/channel-idle-archive	admin	none	refused	gate	gate	the business refuses a non-admin too (TestQuietChannelsArchiveThemselves)
 GET	/admin/config/email	admin	none	refused	gate	gate	
 POST	/admin/config/email	admin	none	refused	gate	gate	
 DELETE	/admin/config/email/logo	admin	none	refused	gate	gate	
@@ -270,6 +275,9 @@ POST	/admin/webhooks/{webhookId}/regenerate-secret	admin	none	refused	gate	gate
 POST	/admin/webhooks/{webhookId}/regenerate-token	admin	none	refused	gate	gate	
 POST	/admin/webhooks/{webhookId}/resume	admin	none	refused	gate	gate	
 POST	/admin/webhooks/{webhookId}/test	admin	none	refused	gate	gate	
+POST	/admin/workRoles	admin	none	refused	gate	gate	makes one of the workspace's own project roles (jira-14): its admins only, never through a token
+PUT	/admin/workRoles/{role_id}	admin	none	refused	gate	gate	changes one of the workspace's own project roles and its holders' rows' floor (jira-14): its admins only
+POST	/admin/workRoles/{role_id}/delete	admin	none	refused	gate	gate	removes one of the workspace's own project roles, kept (soft); its holders hold their row's floor again (jira-14): its admins only
 GET	/agent-skills	session	none	member	capability:agent.manage	gate	
 POST	/agent-skills	session	none	member	capability:agent.manage	gate	
 POST	/agent-skills/{id}/delete	session	none	member	capability:agent.manage	gate	
@@ -338,6 +346,7 @@ POST	/ai/nudges/{id}/dismiss	session	none	member	TODO(ai)	-
 GET	/ai/pending-actions	session	none	member	TODO(ai)	-	
 POST	/ai/pending-actions/{id}/approve	session	none	member	TODO(ai)	-	
 POST	/ai/pending-actions/{id}/reject	session	none	member	TODO(ai)	-	
+POST	/ai/query/from-words	session	none	member	member	gate	this edition answers 501: it has no AI to read words into a query
 POST	/ai/release-notes	session	none	member	TODO(ai)	-	
 POST	/ai/schedule/confirm	session	none	member	TODO(ai)	-	
 POST	/ai/schedule/prep	session	none	member	TODO(ai)	-	
@@ -388,7 +397,18 @@ POST	/auth/signup	public	none	public	public	-	invited-user registration
 GET	/auth/token	session	none	member	self	TestTheCollabTokenIsThisServersOwnSession	the caller's own session token, this server's own; another workspace's session on the zone gets 401
 GET	/auth/validate-token	public	none	public	public	-	checks a mailed token before showing a form
 GET	/avatar/{obj_uuid}	session	none	member	TODO(avatar)	-	
+GET	/bases	session	none	member	object:base	TestAnOutsiderGetsNothingFromAPrivateBase	the bases that open to the caller (their own, the workspace's, every one for an admin), each counting only the tables they open (business/Base List)
+POST	/bases	session	none	member	member	gate	any member makes a base, theirs and private unless they show it to the workspace; nobody signed in is refused (business/Base Create)
+POST	/bases/generate	session	none	member	member	gate	this edition answers 501: it has no AI to draft a base
+GET	/bases/{id}	session	none	member	object:base	TestAnOutsiderGetsNothingFromAPrivateBase	a base that opens to the caller and the tables in it they open; any other is the same 404 as none
+POST	/bases/{id}/delete	session	none	member	object:base	TestAnOutsiderGetsNothingFromAPrivateBase	an empty base to the trash: its owner or an admin (BaseChanges); the Tables base stays
+POST	/bases/{id}/duplicate	session	none	member	object:base	TestAnOutsiderDuplicatesNothing	a copy of the tables the caller opens in a base that opens to them, into a new private base of theirs; never a table they don't open
+GET	/bases/{id}/snapshots	session	none	member	object:base	TestAnOutsiderGetsNothingFromAPrivateBase	a base's snapshots, each counted by the tables the caller opens; one covering none of them isn't listed
+POST	/bases/{id}/snapshots	session	none	member	object:base	TestAnOutsiderGetsNothingFromAPrivateBase	takes a snapshot: those who add to the base; it names a version only on the tables they edit (NameVersion's rule)
+POST	/bases/{id}/snapshots/{snapshot_id}/restore	session	none	member	object:base	TestARestorePutsBackOnlyWhatItsRestorerManages	puts back only the tables the caller manages (PutBackTable's rule); the rest are counted, never named
+POST	/bases/{id}/update	session	none	member	object:base	TestAnOutsiderGetsNothingFromAPrivateBase	its owner or an admin (BaseChanges); closing it asks first (409 loses) and is refused while guest links open its tables
 GET	/basicSelfProfile	session	none	member	TODO(basicselfprofile)	-	
+POST	/board/aiAsk	session	none	member	object:board	gate	this edition answers 501: it has no AI to ask about a board
 POST	/board/aiCluster	session	none	member	TODO(board)	-	
 POST	/board/aiGenerate	session	none	member	TODO(board)	-	
 POST	/board/aiGenerateStream	session	none	member	TODO(board)	-	
@@ -396,9 +416,12 @@ POST	/board/aiGenerateUI	session	none	member	TODO(board)	-
 POST	/board/aiPlan	session	none	member	TODO(board)	-	
 POST	/board/aiRefineDiagram	session	none	member	TODO(board)	-	
 POST	/board/aiRefineUI	session	none	member	TODO(board)	-	
+POST	/board/aiWriteUp	session	none	member	object:board	gate	this edition answers 501: it has no AI to write a board up
+POST	/board/aiWriteUpDoc	session	none	member	object:board	gate	this edition answers 501: it has no AI to write a board up
 POST	/board/comment	session	none	member	object:board	TestABoardsCommentersCommentOnTheServer	A comment written by the server (miro-32 Can comment): the board's owners, co-owners, editors and commenters add a pin, reply and delete their own messages (business/Board CanComment; 403 with words for a viewer, and for deleting another's message; 404 for a board the caller cannot read); the author is always the caller
 POST	/board/commentDelete	session	none	member	object:board	TestABoardsCommentersCommentOnTheServer	The web's mirror of a comment deleted on the live canvas: the board's edit right only (CanEdit; 403 with words), as only editors write the canvas; a commenter's deletion is mirrored by POST /board/comment
 POST	/board/commentMention	session	none	member	object:board	TestABoardsCommentersCommentOnTheServer	The web's mirror of a comment written on the live canvas: the board's edit right only (CanEdit; 403 with words), as only editors write the canvas; a commenter's comment is mirrored by POST /board/comment
+POST	/board/copyBoardSnapshot	session	none	member	object:board	TestAVersionRestoredIntoACopyIsTheirsWithTheLabel	A version restored into a copy (miro-35): the board's owner, co-owners and editors (CanEdit; 403 with words); the copy is the caller's own private board with the board's label, the board untouched
 POST	/board/createBoard	session	none	member	TODO(board)	-	
 POST	/board/deleteBoard	session	none	member	TODO(board)	-	
 GET	/board/getBoardAttachment/{board_uuid}/{obj_uuid}	session	none	member	TODO(board)	-	
@@ -406,16 +429,19 @@ GET	/board/getBoardCalls/{board_uuid}	session	none	member	object:board	TestABoar
 GET	/board/getBoardInfo/{board_uuid}	session	none	member	TODO(board)	-	
 GET	/board/getBoardList	session	none	member	TODO(board)	-	
 GET	/board/getBoardPermissions	session	none	member	TODO(board)	-	
-GET	/board/getBoardSnapshots	session	none	member	TODO(board)	-	
+GET	/board/getBoardSnapshot	session	none	member	object:board	TestABoardsVersionIsPreviewedOnlyByItsEditors	One version's drawing, to preview before a restore (miro-35): the board's owner, co-owners and editors (CanEdit; 403 with words), a version of this board only (404); a member who may only read the board is refused
+GET	/board/getBoardSnapshots	session	none	member	object:board	TestABoardsVersionIsPreviewedOnlyByItsEditors	A board's version history (miro-35): the board's owner, co-owners and editors (CanEdit; 403 with words), a deleted board 404; every version it keeps in one page at the default retention, before for the next page of a longer window; a member who may only read the board is refused
 GET	/board/getFrameNotes/{board_uuid}	session	none	member	object:board	TestPresenterNotesReachOnlyWhoMayPresent	Presenter notes (miro-28 2a): who may present the board reads them (business/Board CanPresent, the board's edit right, as the web's Present and a call's present_board): 403 for a viewer or commenter, 404 for a board the caller can't read; only for frames on the board. Share-link and call guests never pass the gate; no export, AI, search or MCP reads them (TestOnlyTheBoardsNotesReadTheNotesStore)
 GET	/board/getViewers	session	none	member	TODO(board)	-	
+GET	/board/guestLinkHistory	session	none	member	object:board	TestBoardLinkHistoryIsItsOwnersAndCoOwners	the board's owner and co-owners (CanManage): its links' and invites' rows; an editor 403, a non-reader 404
+POST	/board/inviteGuest	session	none	member	object:board	TestInvitedGuestReachesThatBoardAlone	who may share the board (MayShare: owner, co-owners, editors while the switch is on), the guest policy on; a role at most theirs, never co-owner; the guest reaches that board alone
 POST	/board/polls	session	none	member	object:board	TestBoardPollsReachOnlyWhoMayOpenTheBoard	Polls on a slide (miro-28 to_win 4): who may edit the board (business/Board CanEdit) starts one on a frame its stored document holds (409 frame_not_on_board otherwise): 403 for a viewer or commenter, 404 for a board the caller can't open; chat's one poll engine (business/Poll), no channel and no post; told on the board's own topic. Votes and closes go through /poll/{id}, which asks the board
 GET	/board/polls/{board_uuid}	session	none	member	object:board	TestBoardPollsReachOnlyWhoMayOpenTheBoard	A board's polls (miro-28 to_win 4), to whoever may open it (CanRead): 404 for anyone else and for a deleted board
 POST	/board/protect	session	none	member	object:board	TestAnEditorIsRefusedAndTheRefusalIsInTheLog	Protected objects (miro-44): only the board's owner or a workspace admin locks and lifts (403 for anyone else, recorded as refused); a board the caller cannot read answers 404; every lock and lift is in the admin audit log before it is made
 POST	/board/recordExport	session	none	member	object:board	TestRecordBoardExportTellsOnlyAReadableBoardsExport	An export the canvas made in the browser, told to the admin audit log (miro-44); a board the caller cannot read answers 404; past its 60 a member in the limiter's window, the first held tell writes one board.export_held row naming the member (miro-44 (a))
 POST	/board/recordView	session	none	member	TODO(board)	-	
 POST	/board/restore	session	none	member	object:board	TestDeletedBoardsComeBackAndNeverOneARuleRemoved	A deleted board back (UX-TB-H2-BE): its maker, or a workspace admin for a board that isn't private; 404 for anyone else, as for a missing board, and for a board a retention rule removed (never written back: TestARestoreNeverWritesBackABoardARuleRemoved); 409 for one back already; one board.restored row in the admin audit log
-POST	/board/restoreBoardSnapshot	session	none	member	TODO(board)	-	
+POST	/board/restoreBoardSnapshot	session	none	member	object:board	TestABoardsVersionIsPreviewedOnlyByItsEditors	A board restored to one of its versions (miro-35): the board's owner, co-owners and editors (CanEdit; 403 with words), a version of this board only (404), a deleted board 404; a member who may only read the board, admin or not, is refused
 POST	/board/saveFrameNote	session	none	member	object:board	TestPresenterNotesReachOnlyWhoMayPresent	A frame's presenter note (miro-28 2a): the board's edit right (CanEdit) writes it, on the version it read (409 stale_note with the note as it now is); at most 10,000 characters; an empty note is its soft delete
 POST	/board/searchUsers	session	none	member	TODO(board)	-	
 GET	/board/trash	session	none	member	self	TestDeletedBoardsComeBackAndNeverOneARuleRemoved	Deleted boards (UX-TB-H2-BE): the caller's own deleted boards, and for a workspace admin every deleted board that isn't private; an editor of someone else's board sees none of theirs
@@ -426,6 +452,17 @@ POST	/boardColab/authorize	session	none	member	object:board	TestTheLiveSessionCh
 GET	/boardColab/getBoard/{board_uuid}	internal	none	n/a	gate	gate	
 POST	/boardColab/guestAuthorize	public	none	public	link:guest	TestTheLiveSessionChecksTakeOnlyTheirOwnTokens	the collaboration service asks for a guest's board link: their collab token is checked against its grant (kind, board, revoked, expired, guest access on); always read-only
 POST	/boardColab/updateBoard	internal	none	n/a	gate	gate	
+GET	/caldav/	token	as-member	n/a	self	TestCalDAVReadActsAsTheTokensMember	CalDAV read (gcal-8 H5a): calendar:read, no apps; the token's member's own paths alone (anyone else's 404), what their calendar shows them
+HEAD	/caldav/	token	as-member	n/a	self	TestCalDAVReadActsAsTheTokensMember	CalDAV read (gcal-8 H5a): calendar:read, no apps; the token's member's own paths alone (anyone else's 404), what their calendar shows them
+OPTIONS	/caldav/	public	none	public	public	-	CalDAV OPTIONS: the DAV and Allow headers, nothing read (gcal-8 H5a)
+PROPFIND	/caldav/	token	as-member	n/a	self	TestCalDAVReadActsAsTheTokensMember	CalDAV read (gcal-8 H5a): calendar:read, no apps; the token's member's own paths alone (anyone else's 404), what their calendar shows them
+DELETE	/caldav/*	token	as-member	n/a	self	TestCalDAVWritesKeepTheAppAndOneCampInStep	CalDAV write (gcal-8 H6): calendar:write, no apps; the token's member's own paths alone (anyone else's 404); creates where the web lets them add, edits and deletes (soft) what the web lets them edit, a guest changes only their own answer
+GET	/caldav/*	token	as-member	n/a	self	TestCalDAVReadActsAsTheTokensMember	CalDAV read (gcal-8 H5a): calendar:read, no apps; the token's member's own paths alone (anyone else's 404), what their calendar shows them
+HEAD	/caldav/*	token	as-member	n/a	self	TestCalDAVReadActsAsTheTokensMember	CalDAV read (gcal-8 H5a): calendar:read, no apps; the token's member's own paths alone (anyone else's 404), what their calendar shows them
+OPTIONS	/caldav/*	public	none	public	public	-	CalDAV OPTIONS: the DAV and Allow headers, nothing read (gcal-8 H5a)
+PROPFIND	/caldav/*	token	as-member	n/a	self	TestCalDAVReadActsAsTheTokensMember	CalDAV read (gcal-8 H5a): calendar:read, no apps; the token's member's own paths alone (anyone else's 404), what their calendar shows them
+PUT	/caldav/*	token	as-member	n/a	self	TestCalDAVWritesKeepTheAppAndOneCampInStep	CalDAV write (gcal-8 H6): calendar:write, no apps; the token's member's own paths alone (anyone else's 404); creates where the web lets them add, edits and deletes (soft) what the web lets them edit, a guest changes only their own answer
+REPORT	/caldav/*	token	as-member	n/a	self	TestCalDAVReportsKeepAnAppInStep	CalDAV reports (gcal-8 H5b): calendar-query, calendar-multiget and sync-collection on one of the token's member's calendars; calendar:read, no apps; anyone else's paths 404, hrefs 404 with no fields, tokens 403
 GET	/calendar/calendars	session	none	member	self	TestSomeoneElsesEventOrCalendarIsRefusedEveryCall	the caller's own calendars, those shared with them and their projects'
 GET	/calendar/calendars/events	session	none	member	object:calendar	TestAPersonsCalendarIsBusyUntilTheyShareIt	per calendar: details only when shared, else busy (or nothing with the workspace's free/busy off)
 PATCH	/calendar/calendars/{calendarId}	session	none	member	object:calendar	TestSomeoneElsesEventOrCalendarIsRefusedEveryCall	its manager (manageable), or the person of a subscribed calendar
@@ -477,6 +514,9 @@ GET	/calendar/subscriptions	session	none	member	self	TestASubscribedCalendarIsRe
 POST	/calendar/subscriptions	session	none	member	self	TestASubscribedCalendarIsReadOnlyAndItsPersonsAlone	a subscription of the caller's own, read by the server's outbound guard
 DELETE	/calendar/subscriptions/{calendarId}	session	none	member	self	TestUnsubscribingRemovesTheCalendarAndEverythingOnIt	the caller's own subscription
 POST	/calendar/subscriptions/{calendarId}/refresh	session	none	member	self	TestSomeoneElsesEventOrCalendarIsRefusedEveryCall	the caller's own subscription
+GET	/calendar/sync/conflicts	session	none	member	self	TestCalendarSyncConflictsKeepMine	the caller's own open sync conflicts (gcal-8 H3a): events they own whose change Google or Outlook replaced; another's are never listed
+POST	/calendar/sync/conflicts/{conflictId}/dismiss	session	none	member	self	TestCalendarSyncConflictsKeepMine	resolves one of the caller's own sync conflicts without an edit; 404 for another's id
+POST	/calendar/sync/conflicts/{conflictId}/keep	session	none	member	self	TestCalendarSyncConflictsKeepMine	puts the caller's losing version back through the ordinary event edit (its checks, its Google send); 404 for another's id
 GET	/calendar/sync/{provider}	session	none	member	self	gate	the caller's own Google or Outlook link
 POST	/calendar/sync/{provider}/move	session	none	member	self	gate	the caller's own Google or Outlook events
 POST	/calendar/teams/{teamId}/calendar	session	none	member	object:team	TestChannelAndTeamCalendarsAreAsTheirContainerIs	a team the caller is in or runs (CanReadTeam); anyone else, a workspace admin too, gets 404
@@ -546,6 +586,7 @@ GET	/ch/userActiveChannelsWithLatestPost	session	none	member	TODO(ch)	-
 GET	/ch/userArchiveChannelsWithLatestPost	session	none	member	TODO(ch)	-	
 GET	/ch/{channelId}/ai-budget	session	none	member	TODO(ch)	-	
 GET	/ch/{channelId}/ai-teammates	session	none	member	TODO(ch)	-	
+POST	/ch/{channelId}/idle-exempt	session	none	member	admin	TestQuietChannelsArchiveThemselves	a workspace admin who can read the channel (others 404, naming nothing)
 GET	/ch/{channelId}/mention-agents	session	none	member	TODO(ch)	-	
 GET	/ch/{channel_uuid}/checkins	session	none	member	TODO(ch)	-	
 POST	/ch/{channel_uuid}/checkins	session	none	member	TODO(ch)	-	
@@ -584,7 +625,16 @@ POST	/conversations/{kind}/{id}/pins	session	none	member	object:conversation	Tes
 POST	/conversations/{kind}/{id}/private-channel	session	none	member	object:conversation	TestSomeoneOutsideAConversationIsRefusedEveryRoute	someone who posts in the DM or group
 GET	/conversations/{kind}/{id}/read-state	session	none	member	object:conversation	TestSomeoneOutsideAConversationIsRefusedEveryRoute	someone who may read it, their own marker
 GET	/conversations/{kind}/{id}/share-choices	session	none	member	object:conversation	TestSomeoneOutsideAConversationIsRefusedEveryRoute	someone who posts in it
+GET	/conversations/{kind}/{id}/tabs	session	none	member	object:conversation	TestConversationTabs	someone who may read it; each tab's item decided for them (EntityLink), a locked tab names nothing
+POST	/conversations/{kind}/{id}/tabs	session	none	member	object:conversation	TestConversationTabs	whoever may pin a message there (pinBusiness.MayPin), and only an item they can open
+POST	/conversations/{kind}/{id}/tabs/order	session	none	member	object:conversation	TestConversationTabs	whoever may pin a message there (pinBusiness.MayPin)
+DELETE	/conversations/{kind}/{id}/tabs/{tab}	session	none	member	object:conversation	TestConversationTabs	the tab's adder or the conversation's admins (a channel's managers; each person of a group DM), never archived
+PATCH	/conversations/{kind}/{id}/tabs/{tab}	session	none	member	object:conversation	TestConversationTabs	the tab's adder or the conversation's admins (a channel's managers; each person of a group DM), never archived
 POST	/conversations/{kind}/{id}/unread	session	none	member	object:conversation	TestSomeoneOutsideAConversationIsRefusedEveryRoute	someone who may read it, their own marker
+GET	/customers	session	none	member	member	TestOnlyMembersUseCustomers	linear-25: a member lists the workspace's customers (name, domain, tier); revenue for a workspace admin only (TestRevenueIsListedForAdminsOnly); a guest or a bot is refused
+POST	/customers	session	none	member	member	TestOnlyMembersUseCustomers	linear-25: a member adds a customer (name, domain) to the workspace's Customers table, written as the table's owner as a form writes; a guest or a bot is refused
+POST	/customers/demand	session	none	member	object:task	TestDemandCountsEachCustomerOnceAndHidesWhatTheyCantSee	linear-25: how many customers asked for each task the reader may see (NeedView); revenue for workspace and project admins only
+POST	/customers/requests	session	none	member	object:task	TestARequestNeedsASourceTheyCanOpenAndAListedCustomer	linear-25: a member who may see the task (NeedView) and open the quoted source (EntityLink) adds a customer's request to it
 GET	/data-sources/	session	none	member	capability:agent.manage	gate	
 POST	/data-sources/	session	none	member	capability:agent.manage	gate	
 GET	/data-sources/queryable	session	none	member	TODO(data-sources)	-	
@@ -720,6 +770,10 @@ POST	/docColab/updateDoc	internal	none	n/a	gate	gate
 DELETE	/drafts	session	none	member	TODO(drafts)	-	
 GET	/drafts	session	none	member	TODO(drafts)	-	
 PUT	/drafts	session	none	member	TODO(drafts)	-	
+GET	/emoji	session	none	member	member	gate	the workspace's own emoji (chat B25b): names, aliases and who added each, every member's apps draw :name: and reactions from them
+POST	/emoji	session	none	member	member	TestAdminsOnlyKeepsAddingCustomEmojiToAdmins	add a custom emoji (chat B25b): any member, or only workspace admins when chat.custom_emoji_admins_only is on; the picture checked (PNG, JPG or GIF, under 256 KB, 50 frames) and scanned as every upload
+DELETE	/emoji/{id}	session	none	member	self	TestOnlyItsAdderOrAnAdminDeletesACustomEmoji	delete a custom emoji (chat B25b): whoever added it, or a workspace admin; its :name: stays as words
+GET	/emoji/{name}/picture	session	none	member	member	gate	a custom emoji's picture by its name or alias (chat B25b), any member's to see as a profile picture is; 404 for a deleted one
 POST	/entities	session	none	member	TODO(entities)	-	
 GET	/event/bookingPages	session	none	member	self	gate	the caller's own booking pages
 POST	/event/bookingPages	session	none	member	self	TestBookingPages	a page of the caller's own: an id must be theirs (SavePage: id and user_id), and an address someone else's page holds, live or deleted, is a clash
@@ -799,7 +853,7 @@ GET	/guest/doc-attachment/{token}/{obj_uuid}	public	none	public	link:guest	-	sha
 GET	/guest/doc-comments/{token}	public	none	public	link:guest	-	share-link token
 POST	/guest/doc-comments/{token}	public	none	public	link:guest	-	share-link token
 POST	/guest/doc-review/{token}	public	none	public	link:guest	-	share-link token (comment links only)
-GET	/guest/links	session	none	member	object:guest-link	TestOnlyWhoMayShareSomethingManagesItsGuestLinks	the links to a doc, board, table, channel or project the caller may share (mayShare); someone who may not share a doc sees only their own links to it
+GET	/guest/links	session	none	member	object:guest-link	TestOnlyWhoMayShareSomethingManagesItsGuestLinks	the links to a doc, board, table, channel or project the caller may share (mayShare); someone who may not share a doc sees only their own links to it; a board's editor sees the invites they made
 POST	/guest/links	session	none	member	object:guest-link	TestOnlyWhoMayShareSomethingManagesItsGuestLinks	who may share the thing (mayShare): a doc's owner, a board's creator or editors, a table's managers, a channel's or project's admins or a workspace admin
 POST	/guest/links/copy	session	none	member	member	TestACopyIsThePersonsOwn	any member may copy a page its publisher lets be copied, once it's unlocked, as a person and never an agent; the copy is their own
 PATCH	/guest/links/{id}	session	none	member	object:guest-link	TestM4_OnlyManagersMintChangeOrRevokeBoardLinks	a board link's role, password and end: the board's owner and co-owners only (mayShare -> CanManage, miro-33)
@@ -1151,7 +1205,13 @@ GET	/tables/trash	session	none	member	TODO(tables)	-
 GET	/tables/{id}	session	none	member	TODO(tables)	-	
 POST	/tables/{id}/aggregate	session	none	member	TODO(tables)	-	
 GET	/tables/{id}/ai-fills	session	none	member	object:table	gate	this edition answers 501: it has no AI fills
+GET	/tables/{id}/changes	session	none	member	TODO(tables)	-	without-ai: main proves who reads it in TestTableChangesSeen_PermissionFilter_Integration, which drives the AI's table tool, so this line has no test here yet
+GET	/tables/{id}/changes/marks	session	none	member	TODO(tables)	-	without-ai: main proves who reads it in TestTableChangesSeen_PermissionFilter_Integration, which drives the AI's table tool, so this line has no test here yet
+POST	/tables/{id}/changes/seen	session	none	member	TODO(tables)	-	without-ai: main proves who reads it in TestTableChangesSeen_PermissionFilter_Integration, which drives the AI's table tool, so this line has no test here yet
+GET	/tables/{id}/comments	session	none	member	object:table	TestATablesCommentsAreOneList	whoever may open the table (its rows are decided by it); anyone else is told it isn't there
 POST	/tables/{id}/delete	session	none	member	TODO(tables)	-	
+GET	/tables/{id}/edit-rules	session	none	member	object:table	TestTableEditRules	the table's column and row edit rules, for a manager of the table (its maker or an admin); a member is refused 403 in words, a table they can't open is 404
+PUT	/tables/{id}/edit-rules	session	none	member	object:table	TestTableEditRules	sets who edits each column and whether a row is left to whoever added it and its assignees, by a manager of the table, audited in one transaction; a member is refused 403, a table they can't open is 404
 GET	/tables/{id}/editing	session	none	member	object:table	TestTableEditAccess	who edits the table's rows (its general level and the people chosen), for a manager of the table (its maker or an admin); a member is refused 403, a table they can't open is 404
 POST	/tables/{id}/editing	session	none	member	object:table	TestTableEditAccess	changes who edits the table's rows, by a manager of the table, in one transaction with its audit entry (table.editing.changed); a member is refused 403, a private table or a non-member chosen is refused in words (400)
 POST	/tables/{id}/export	session	none	member	object:table	TestAnExportOfATableTheReaderCantOpenIsNotFound	a table the reader can open (loadViewable; else not found), its rows as the reader reads them; one row in the admin audit log (table.exported: the reader, the table's id)
@@ -1167,18 +1227,26 @@ GET	/tables/{id}/forms	session	none	member	object:table	TestATablesFormsAreItsMa
 POST	/tables/{id}/forms	session	none	member	object:table	TestATablesFormsAreItsManagersAlone	makes or changes one of the table's own forms, by a manager of the table; its answers always add rows to that table, as the saver
 POST	/tables/{id}/forms/{form_id}/delete	session	none	member	object:table	TestATablesFormsAreItsManagersAlone	deletes one of the table's own forms, by a manager of the table; the rows it added stay
 GET	/tables/{id}/forms/{form_id}/submissions	session	none	member	object:table	TestATablesFormsAreItsManagersAlone	the latest answers to one of the table's own forms, by a manager of the table
+POST	/tables/{id}/formula/assist	session	none	member	object:table	gate	this edition answers 501: it has no AI to write a formula
 POST	/tables/{id}/formula/preview	session	none	member	TODO(tables)	-	
+POST	/tables/{id}/move	session	none	member	object:table	TestAMoveThatClosesATableAsksFirstAndGuestLinksStopIt	moves a table its caller manages into a base they add to; a move closing it asks first, and is refused while guests read it by link
 POST	/tables/{id}/presence	session	none	member	object:table	TestPresenceOnATable	whoever may open the table
 POST	/tables/{id}/purge	session	none	member	object:table	TestOnlyFullAccessDeletesATableForGoodAndOnlyFromTheTrash	a table in the trash, deleted for good: its owner, full access or an admin, as docs decide (accessBusiness.OpenDeleted, PurgeNeeds); one never theirs to see is not found, a live one a conflict
 POST	/tables/{id}/query	session	none	member	object:table	TestRowQuerySummarisesEveryRowItKeeps	whoever may open the table; its rows as they may see them
 POST	/tables/{id}/query-plan	session	none	member	TODO(tables)	-	
 POST	/tables/{id}/redo	session	none	member	TODO(tables)	-	
 POST	/tables/{id}/restore	session	none	member	TODO(tables)	-	
+GET	/tables/{id}/row-templates	session	none	member	object:table	TestRowTemplatesAreMadeByManagersAndUsedByEditors	a table's record templates in their order: whoever edits its rows (loadEditable); one who may only view is refused (403 read only); a table they can't open answers as every table route, and nothing of its templates is said
+POST	/tables/{id}/row-templates	session	none	member	object:table	TestRowTemplatesAreMadeByManagersAndUsedByEditors	makes a record template: whoever manages the table (its creator or an admin, the agent's member too under AlsoFor); an editor or a viewer is refused; 50 live a table, each name once; cells checked as a row write checks them
+POST	/tables/{id}/row-templates/{tid}/delete	session	none	member	object:table	TestRowTemplatesAreMadeByManagersAndUsedByEditors	a record template to the trash (soft): whoever manages the table; another table's template id is 404
+POST	/tables/{id}/row-templates/{tid}/update	session	none	member	object:table	TestRowTemplatesAreMadeByManagersAndUsedByEditors	changes a record template's name, cells or place: whoever manages the table; another table's template id is 404
+POST	/tables/{id}/row-templates/{tid}/use	session	none	member	object:table	TestAnOutsiderGetsNothingOfATablesRowTemplates	a new row from a record template: CreateRow as the caller (whoever edits the rows; edit rules and field kinds checked as the table is now, a field gone left out); a viewer or an outsider is refused, nothing written
 GET	/tables/{id}/rows	session	none	member	TODO(tables)	-	
 POST	/tables/{id}/rows	session	none	member	TODO(tables)	-	
 POST	/tables/{id}/rows/batch	session	none	member	TODO(tables)	-	
 POST	/tables/{id}/rows/move	session	none	member	TODO(tables)	-	
 GET	/tables/{id}/rows/pick	session	none	member	TODO(tables)	-	
+POST	/tables/{id}/rows/restore-to	session	none	member	object:table	TestRestorePermissions_Integration	puts a whole table back to a time: its owner or a workspace admin (loadEditable, then canManage, the agent's member too under AlsoFor); a member granted edit, one who may only view and an agent for a viewer are refused; a preview writes nothing
 POST	/tables/{id}/rows/transform	session	none	member	object:table	TestATransformOfATableTheReaderCantOpenIsNotFound	a table the reader can open (loadViewable; else not found): a find and a dry run read its rows as the reader reads them; a write is a paste's (Batch as the caller, every cell checked)
 POST	/tables/{id}/rows/{rowId}/delete	session	none	member	TODO(tables)	-	
 GET	/tables/{id}/rows/{rowId}/history	session	none	member	TODO(tables)	-	
@@ -1186,11 +1254,22 @@ POST	/tables/{id}/rows/{rowId}/links	session	none	member	TODO(tables)	-
 GET	/tables/{id}/rows/{rowId}/page	session	none	member	TODO(tables)	-	
 POST	/tables/{id}/rows/{rowId}/page	session	none	member	TODO(tables)	-	
 POST	/tables/{id}/rows/{rowId}/patch	session	none	member	TODO(tables)	-	
+POST	/tables/{id}/rows/{rowId}/restore	session	none	member	object:table	TestRestorePermissions_Integration	puts one row back to a change: a member the table lets edit it (loadEditable: its owner, a workspace admin, a member granted edit; the agent's member too under AlsoFor); one who may only view and an agent for a viewer are refused
 POST	/tables/{id}/rows/{rowId}/update	session	none	member	TODO(tables)	-	
+GET	/tables/{id}/rules	session	none	member	object:table	TestATablesRulesRunAsTheirMakerForItsViewersOnly	whoever may open the table (DataTable CanView); someone who can't finds nothing (404)
+POST	/tables/{id}/rules	session	none	member	object:table	TestATablesRulesRunAsTheirMakerForItsViewersOnly	the table's creator or an admin (DataTable CanManage), never through a token: a viewer is refused (403); someone who can't open it finds nothing (404)
+GET	/tables/{id}/rules/runs	session	none	member	object:table	TestATablesRulesRunAsTheirMakerForItsViewersOnly	whoever may open the table (DataTable CanView); someone who can't finds nothing (404)
+POST	/tables/{id}/rules/{rule_id}	session	none	member	object:table	TestATablesRulesRunAsTheirMakerForItsViewersOnly	the table's creator or an admin (DataTable CanManage), never through a token: a viewer is refused (403); someone who can't open it finds nothing (404)
+POST	/tables/{id}/rules/{rule_id}/active	session	none	member	object:table	TestATablesRulesRunAsTheirMakerForItsViewersOnly	the table's creator or an admin (DataTable CanManage), never through a token: a viewer is refused (403); someone who can't open it finds nothing (404)
+POST	/tables/{id}/rules/{rule_id}/delete	session	none	member	object:table	TestATablesRulesRunAsTheirMakerForItsViewersOnly	the table's creator or an admin (DataTable CanManage), never through a token: a viewer is refused (403); someone who can't open it finds nothing (404)
 GET	/tables/{id}/trash	session	none	member	TODO(tables)	-	
 POST	/tables/{id}/trash/restore	session	none	member	TODO(tables)	-	
 POST	/tables/{id}/undo	session	none	member	TODO(tables)	-	
 POST	/tables/{id}/update	session	none	member	TODO(tables)	-	
+GET	/tables/{id}/versions	session	none	member	object:table	TestVersionPermissions_Integration	a table's named versions, newest first: whoever opens the table (loadViewable; the agent's member too under AlsoFor); a private table's non-member is refused
+POST	/tables/{id}/versions	session	none	member	object:table	TestVersionPermissions_Integration	names a time of a table: whoever edits its rows (loadEditable); one who may only view, or an agent for one, is refused; 1,000 live and 5,000 in all a table
+DELETE	/tables/{id}/versions/{versionId}	session	none	member	object:table	TestVersionPermissions_Integration	deletes a named version, softly: its namer, or one who manages the table (owner or workspace admin), the actor and AlsoFor's person each; another table's version is not found
+PATCH	/tables/{id}/versions/{versionId}	session	none	member	object:table	TestVersionPermissions_Integration	renames a named version: its namer, or one who manages the table (owner or workspace admin), the actor and AlsoFor's person each; another table's version is not found
 POST	/tables/{id}/views	session	none	member	object:table	TestASharedViewIsItsManagersToChange	a view of one's own on a table one can open, or a shared one by a manager of the table
 POST	/tables/{id}/views/{viewId}/delete	session	none	member	object:table	TestASharedViewIsItsManagersToChange	one's own view, or a shared one by a manager of the table; another's own view isn't found (TestAViewOfOnesOwnIsTheirsAlone)
 POST	/tables/{id}/views/{viewId}/lock	session	none	member	object:table	TestALockedViewTakesNoChangeUntilUnlocked	a shared view, by a manager of the table; one's own view is never locked
@@ -1265,13 +1344,17 @@ POST	/task/updateTaskPoints	session	none	member	object:task	TestLinear05PointsAr
 POST	/task/updateTaskPriority	session	none	member	TODO(task)	-	
 POST	/task/updateTaskStartDate	session	none	member	TODO(task)	-	
 POST	/task/updateTaskStatus	session	none	member	TODO(task)	-	
-GET	/task/views	session	none	member	TODO(task)	-	
-POST	/task/views	session	none	member	TODO(task)	-	
-POST	/task/views/delete	session	none	member	TODO(task)	-	
+GET	/task/views	session	none	member	object:view	TestSharedTaskViewsKeepTheirRule	a list's views by the one rule (business/TaskView): its owner's, its project's to the project's people, the workspace's to members; a list the caller can't see answers 404
+POST	/task/views	session	none	member	object:view	TestSharedTaskViewsKeepTheirRule	saves a view in a list the caller can see, shared only as they may (project: members who edit tasks; workspace: admins; a saved search: any member may share it, never a guest or bot)
+POST	/task/views/default	session	none	member	object:view	TestSharedTaskViewsKeepTheirRule	the project's admins (NeedManage), and only of its live project views
+POST	/task/views/delete	session	none	member	object:view	TestSharedTaskViewsKeepTheirRule	a view's owner, or the project's admins for a project view, or workspace admins for the workspace's
+POST	/task/views/update	session	none	member	object:view	TestSharedTaskViewsKeepTheirRule	a view the caller may change (owner; project members who edit tasks; workspace admins); who sees it is its owner's to choose, only as they may save it (a saved search: any member may share it, never a guest or bot)
 GET	/task/{task_ref}/restriction	session	none	member	TODO(task)	-	
 PUT	/task/{task_ref}/restriction	session	none	member	TODO(task)	-	
 GET	/task/{task_uuid}/impact	session	none	member	TODO(task)	-	
 GET	/task/{task_uuid}/links	session	none	member	object:task	TestJHWorkHierarchyAndTypedLinks	someone who may read the task (NeedView); a linked task they may not see now is left out and not counted
+GET	/task/{task_uuid}/requests	session	none	member	object:task	TestOnlyMembersUseCustomers	linear-25: someone who may read the task (NeedView) reads its customer requests; a source they can't open is answered without its link
+POST	/task/{task_uuid}/requests/delete	session	none	member	object:task	TestARequestIsRemovedByItsAdderOrTheTasksEditors	linear-25: whoever added the request, the task's editors (NeedEditTask) or a workspace admin take it off (kept, stamped)
 POST	/team/addAdminRole	session	none	member	TODO(team)	-	
 POST	/team/addMember	session	none	member	TODO(team)	-	
 GET	/team/checkTeamNameExist	session	none	member	TODO(team)	-	
@@ -1300,6 +1383,8 @@ POST	/threads/{thread_id}/resolve	session	none	member	object:thread	TestAThreadI
 POST	/threads/{thread_id}/task	session	none	member	object:thread	TestWhoCannotTakePart	whoever may resolve it, with a task they can see (taskread, CanViewTask); the sync then moves each side by its own rule
 GET	/unfurl	session	none	member	member	gate	any member's link preview: read anonymously through safefetch (nothing inside the network), the same card for everyone, within the person's fetch window
 GET	/unfurl/embeds	session	none	member	member	gate	the hosts an admin added to the ones docs can embed, which every doc's embeds follow
+POST	/unfurl/hide	session	none	member	member	TestOnlyTheSenderOrAChannelAdminHidesAPreview	take one link's card off a message (chat P4): the sender still in its place, or an admin of its channel; read by the message's id from the graph, never the client's; only that link's data-preview attribute changes, no edit time; a deleted message 404, a server-written one refused
+GET	/unfurl/picture	session	none	member	member	TestAPictureIsServedAsOnlyAPicture	a message link card's thumbnail or icon (chat P4): only the picture of the link's own card, read through safefetch, kept a day, served nosniff + sandbox CSP; 404 while chat.link_previews is off; within the person's and the workspace's fetch windows
 POST	/unfurl/store	session	none	member	object:doc	TestStoreRemoteKeepsAPictureForAnEditorOnly	edit on the doc (Access Resolver): below view not found, below edit refused, and nothing fetched for either
 POST	/updateUserProfile	session	none	member	TODO(updateuserprofile)	-	
 POST	/updateUserTheme	session	none	member	TODO(updateusertheme)	-	
@@ -1309,6 +1394,10 @@ GET	/user/allUsers	session	none	member	TODO(user)	-
 GET	/user/assignedTaskList	session	none	member	TODO(user)	-	
 GET	/user/assignedTaskListForKanban	session	none	member	TODO(user)	-	
 GET	/user/botKinds	session	none	member	TODO(user)	-	
+POST	/user/chatSections	session	none	member	self	TestChatSectionsAreTheirOwnersAlone	makes a sidebar section owned by the caller alone (owner from the session); a rule section is one per person
+POST	/user/chatSections/move	session	none	member	self	TestChatSectionsAreTheirOwnersAlone	files a conversation the caller is in into one of their own sections (or back, or Starred); another's section or a conversation they are not in is the same 404
+DELETE	/user/chatSections/{section_uuid}	session	none	member	self	TestChatSectionsAreTheirOwnersAlone	soft-deletes the caller's own section (MayChange: uuid + type + owner); another's uuid is a 404 naming nothing
+PATCH	/user/chatSections/{section_uuid}	session	none	member	self	TestChatSectionsAreTheirOwnersAlone	renames, folds, reorders the caller's own section (MayChange: uuid + type + owner); another's uuid is a 404 naming nothing
 POST	/user/clearUserEmojiStatus	session	none	member	TODO(user)	-	
 GET	/user/dm-ai-suggestions	session	none	member	TODO(user)	-	
 GET	/user/dm-ai-targets	session	none	member	TODO(user)	-	
@@ -1380,18 +1469,24 @@ POST	/v1/tables/{id}/rows	token	as-member	n/a	object:table	TestATokenActsAsAMemb
 POST	/v1/tables/{id}/rows/batch	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	
 POST	/v1/tables/{id}/rows/get	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	
 POST	/v1/tables/{id}/rows/query	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	
+POST	/v1/tables/{id}/rows/restore-to	token	as-member	n/a	object:table	TestRestorePermissions_Integration	the session route's check (owner or workspace admin) for a token with tables:write acting as its member: an admin's token acts as the member it is
 DELETE	/v1/tables/{id}/rows/{row}	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	
 GET	/v1/tables/{id}/rows/{row}	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	
 PATCH	/v1/tables/{id}/rows/{row}	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	
 GET	/v1/tables/{id}/rows/{row}/comments	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	a row's comment threads with their comments, for a token with tables:read acting as a member the row's own table lets read it; a row the named table doesn't hold, or a table they can't open, is 404
 POST	/v1/tables/{id}/rows/{row}/comments	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	starts a thread on a row or one of its cells, or replies in one of its threads, as the token's member (a token bound to an agent comments as the agent), for a token with tables:write acting as a member the row's own table lets comment; 404 for a row the named table doesn't hold, a thread on another row or a table they can't open
 GET	/v1/tables/{id}/rows/{row}/history	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	
+POST	/v1/tables/{id}/rows/{row}/restore	token	as-member	n/a	object:table	TestRestorePermissions_Integration	the session route's check (a member the table lets edit) for a token with tables:write acting as its member
 DELETE	/v1/tables/{id}/rows/{row}/threads/{thread}/comments/{comment}	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	deletes (soft) a comment the token's member wrote, with its audit row in one transaction; another person's comment is 403 (a token never moderates), a thread on another row or a row the table doesn't hold is 404
 PATCH	/v1/tables/{id}/rows/{row}/threads/{thread}/comments/{comment}	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	edits a comment the token's member wrote, with its audit row in one transaction; another person's comment is 403, a thread on another row or a row the table doesn't hold is 404
 POST	/v1/tables/{id}/rows/{row}/threads/{thread}/reopen	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	reopens a thread on the row, with its audit row in one transaction, for its starter or someone who can edit the row (403 otherwise); a thread on another row is 404
 POST	/v1/tables/{id}/rows/{row}/threads/{thread}/resolve	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	resolves a thread on the row, with its audit row in one transaction, for its starter or someone who can edit the row (403 otherwise); a thread on another row is 404
 GET	/v1/tables/{id}/trash	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	
 POST	/v1/tables/{id}/trash/restore	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	
+GET	/v1/tables/{id}/versions	token	as-member	n/a	object:table	TestVersionPermissions_Integration	the session route's check for a token with tables:read acting as its member
+POST	/v1/tables/{id}/versions	token	as-member	n/a	object:table	TestVersionPermissions_Integration	the session route's check for a token with tables:write acting as its member: an admin's token edits only where its member may
+DELETE	/v1/tables/{id}/versions/{version}	token	as-member	n/a	object:table	TestVersionPermissions_Integration	the session route's check for a token with tables:write acting as its member: an admin's token deletes only its own
+PATCH	/v1/tables/{id}/versions/{version}	token	as-member	n/a	object:table	TestVersionPermissions_Integration	the session route's check for a token with tables:write acting as its member: an admin's token renames only its own
 GET	/v1/tables/{id}/views	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	the table's shared views and the caller's own, for a token with tables:read acting as a member who may open the table; a table they can't open is 404
 POST	/v1/tables/{id}/views	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	adds a view, with its audit row in one transaction: a personal one for anyone who opens the table, a shared one for a manager of the table only (403 otherwise); a table they can't open is 404
 POST	/v1/tables/{id}/views/batch	token	as-member	n/a	object:table	TestATokenActsAsAMemberAcrossTheAPI	creates, changes and deletes up to 100 views under an idempotency key, checked whole first, each by the view rule (own views for anyone who opens the table, shared ones for its managers) and each with its audit row in one transaction
@@ -1405,6 +1500,7 @@ GET	/v1/unread	token	as-member	n/a	self	TestATokenActsAsAMemberAcrossTheAPI
 POST	/webhook/incoming/{token}	public	none	public	link:webhook	-	the 32-byte path token IS the credential — It only posts messages: its own slash commands (and their relay to a caller's response_url) were removed in P-API part 3; a payload naming a command is answered with where they went (business/Webhook SlashCommandsMoved).
 POST	/webhooks/resend	public	none	public	signed:resend	-	Svix signature verified in the handler, refused without the secret; rate limited per address
 GET	/work/changes	session	none	member	self	TestWorkChangesShowEachReaderOnlyWhatTheyMaySee	WCL-1: what changed in the caller's work since their place in the log; a project they can't view and a task kept from them never show; a place the log no longer has is 410
+GET	/workRoles	session	none	member	member	TestCustomProjectRolesAreTheWorkspacesOwn	the workspace's own project roles, names and what each adds (no people), for the role picker: every member; a guest is refused (403)
 GET	/workflows	session	none	member	capability:workflow.manage	gate	
 POST	/workflows	session	none	member	capability:workflow.manage	gate	
 POST	/workflows/draft	session	none	member	capability:workflow.manage	gate	

@@ -323,11 +323,20 @@ func TestAPreviewShowsTheTableASheetComesInto(t *testing.T) {
 	if _, err := preview(w.me, tb.Id); err != nil {
 		t.Errorf("its owner's preview into Deals: %v", err)
 	}
+	// Asked by that member (AlsoFor: an agent they ask, its owner the
+	// sponsor), the owner's preview is refused too, until they're chosen.
+	forMember := AlsoFor(w.ctx, w.member)
+	if _, err := previewIn(forMember, w.me, tb.Id); !errors.Is(err, errViewOnlyTarget) {
+		t.Errorf("the owner's preview asked by a member who views Deals: %v, want %v", err, errViewOnlyTarget)
+	}
 	if _, _, err := SetEditing(w.ctx, tb.Id, EditingChange{Add: []uuid.UUID{w.member.UserID}}, w.me); err != nil {
 		t.Fatalf("choosing the member to edit Deals: %v", err)
 	}
 	if _, err := preview(w.member, tb.Id); err != nil {
 		t.Errorf("a chosen member's preview into Deals: %v", err)
+	}
+	if _, err := previewIn(forMember, w.me, tb.Id); err != nil {
+		t.Errorf("the owner's preview asked by a chosen member: %v", err)
 	}
 }
 

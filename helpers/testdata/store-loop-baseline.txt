@@ -103,6 +103,8 @@ business/Calendar/access.go :: DecideMany :: bookingModel.PageById
 business/Calendar/access.go :: DecideMany :: domain.GetDgraphEventInfoByUUID
 business/Calendar/availability.go :: BusySeenBy :: BusyFor
 business/Calendar/bookingReminders.go :: planGuestReminders :: schedulerBusiness.Enqueue
+business/Calendar/caldavWrite.go :: davEdit :: .instanceEdited
+business/Calendar/caldavWrite.go :: davEdit :: .takeInstance
 business/Calendar/focus.go :: EndFocus :: endFocusEvent
 business/Calendar/imip.go :: cancelFor :: .calendarFile
 business/Calendar/imip.go :: cancelFor :: .mailGuest
@@ -188,8 +190,8 @@ business/CallState/calls.go :: openFor :: model.OpenSession
 business/CallState/rooms.go :: BelongsHere :: userDomain.GetUserByUUID
 business/Channel/defaultChannels.go :: JoinDefaultChannels :: joinAsNewMember
 business/Channel/defaultChannels.go :: addMemberRetrying :: AddChannelMemberEdge
+business/Channel/idleArchive.go :: ArchiveIdleChannels :: UpdateChannelInfo
 business/Chat/chatBusiness.go :: notifyChatThreadReply :: publishActivityTo
-business/Chat/chatBusiness.go :: notifyNewChat :: publishActivityTo
 business/Chat/chatReactions.go :: tellChatCommentReactionsGone :: mqttBusiness.PublishChatCommentReaction
 business/Chat/chatReactions.go :: tellChatReactionsGone :: mqttBusiness.PublishChatReaction
 business/Chat/dmList.go :: runDMOrder :: stampUnstampedDMs
@@ -314,7 +316,6 @@ business/DataTable/relations.go :: PickRows :: model.ListRowIDs
 business/DataTable/relations.go :: linkCellsOf :: model.GetTableByID
 business/DataTable/relations.go :: linkCellsOf :: readLinkCells
 business/DataTable/relations.go :: tellTables :: publishLinks
-business/DataTable/rowAccess.go :: RowTitles :: rowNames
 business/DataTable/rowQueryWorked.go :: workedOut :: model.ListRowsAfter
 business/DataTable/sheetImport.go :: targets :: model.ListFields
 business/DataTable/transformRows.go :: deletes :: transformBatch
@@ -528,12 +529,7 @@ business/Import/task_worker.go :: processTaskChunk :: importModels.LogImportErro
 business/Import/task_worker.go :: processTaskChunk :: importModels.ResetChunkForRetry
 business/Import/task_worker.go :: processTaskChunk :: importOneTask
 business/Import/task_worker.go :: processTaskChunk :: waitOutRateLimit
-business/Import/team_project_stages.go :: addProjectMembers :: dgraphUidForUser
-business/Import/team_project_stages.go :: addProjectMembers :: projectBusiness.AddAdminMemberToProject
-business/Import/team_project_stages.go :: addProjectMembers :: projectBusiness.AddMemberToProject
-business/Import/team_project_stages.go :: addTeamMembers :: dgraphUidForUser
-business/Import/team_project_stages.go :: addTeamMembers :: teamBusiness.AddAdminMemberToTeam
-business/Import/team_project_stages.go :: addTeamMembers :: teamBusiness.AddMemberToTeam
+business/Import/team_project_stages.go :: addJoiners :: addJoiner
 business/Import/team_project_stages.go :: runProjectsStage :: importModels.LogImportError
 business/Import/team_project_stages.go :: runProjectsStage :: resolveOneProject
 business/Import/team_project_stages.go :: runTeamsStage :: ensureDefaultTeam
@@ -564,6 +560,7 @@ business/Mqtt/brokerAdmin.go :: recheck :: .clients
 business/Mqtt/brokerAdmin.go :: recheck :: .subscribersOf
 business/Mqtt/brokerAdmin.go :: recheck :: .unsubscribe
 business/Mqtt/brokerAdmin.go :: subscribersOf :: .call
+business/Mqtt/mqttBusiness.go :: SendActivities :: .Publish
 business/Mqtt/mqttBusiness.go :: publishTo :: .Publish
 business/Notice/notice.go :: Dismiss :: markSeen
 business/Notification/deliver.go :: deliverHalves :: firebaseInit.FirebaseApp.MultiCastPush
@@ -576,6 +573,7 @@ business/Notification/worker.go :: workerLoop :: reapStale
 business/Outbox/outbox.go :: DeliverMany :: deliverBatch
 business/Outbox/outbox.go :: Drain :: .claimDue
 business/Outbox/outbox.go :: Drain :: runClaimed
+business/Outbox/outbox.go :: Only :: .claim
 business/Outbox/outbox.go :: deliverKey :: .claimNextOfKey
 business/Outbox/outbox.go :: deliverKey :: run
 business/Outbox/outbox.go :: purgePass :: .purge
@@ -587,7 +585,6 @@ business/Places/places.go :: Add :: model.Put
 business/Policy/registry.go :: ListAll :: .info
 business/Policy/scoped.go :: PrimeScopes :: .Set
 business/Post/durable.go :: takeBackPost :: outboxBusiness.Cancel
-business/Post/postBusiness.go :: notifyNewPost :: activityBusiness.PublishActivityToUser
 business/Post/postReactions.go :: CreateOrUpdatePostCommentReaction :: activityBusiness.PublishActivityToUser
 business/Post/postReactions.go :: tellPostCommentReactionsGone :: mqttBusiness.PublishPostCommentReaction
 business/Post/postReactions.go :: tellPostReactionsGone :: mqttBusiness.PublishPostReaction
@@ -706,8 +703,6 @@ business/Snapshot/docVersions.go :: remove :: minioInit.MinioClient.RemoveObject
 business/Snapshot/docVersions.go :: takeIdleVersions :: .latest
 business/Snapshot/docVersions.go :: takeIdleVersions :: keepDocVersion
 business/Snapshot/docVersions.go :: takeIdleVersions :: storedBody
-business/TableComments/notify.go :: readers :: notifyAccount
-business/TableComments/notify.go :: readers :: notifyDecide
 business/TableComments/notify.go :: tellComment :: tell
 business/Task/createMany.go :: createOneByOne :: CreateTask
 business/Task/createMany.go :: newTaskNodes :: taskStatusBusiness.Resolve
@@ -753,8 +748,8 @@ business/Webhook/eventHandoff.go :: sweep :: .take
 business/Webhook/eventHandoff.go :: sweepLoop :: .sweep
 business/Webhook/reach.go :: shownTo :: .reach
 business/Webhook/reach.go :: shownTo :: needsOf
-business/Webhook/webhookBusiness.go :: dispatch :: .reach
-business/Webhook/webhookBusiness.go :: dispatch :: channelIsPublic
+business/Webhook/webhookBusiness.go :: toWebhooks :: .reach
+business/Webhook/webhookBusiness.go :: toWebhooks :: channelIsPublic
 business/Webhook/webhookScheduler.go :: StartWebhookCleanupScheduler :: runCleanup
 business/WorkAccess/contract.go :: OfMany :: editWho
 business/Workflow/due.go :: fireDue :: runWorkflow
@@ -763,8 +758,12 @@ business/Workflow/eachTask.go :: runEachTask :: .runTaskAction
 business/Workflow/notices.go :: ruleNotices :: getRule
 business/Workflow/projectRules.go :: prepareProjectRule :: memberOf
 business/Workflow/retention.go :: purgeOldRuns :: purgeRuns
+# 8 Dec 2026, RULES83-2: a table's rules run once a row, as a project's once a task (fireDue :: runWorkflow): each run is claimed by its own event key and acts as its owner on its row, at most 25 rows a rule a change set with one skipped run for the rest (handleRowEvent); a run's row steps, like its task steps, are at most a branch's ten, each a write through the table's own checks (runRowAction).
+business/Workflow/rowTrigger.go :: handleRowEvent :: .recordSkip
+business/Workflow/rowTrigger.go :: handleRowEvent :: runWorkflow
 business/Workflow/runs.go :: runWorkflow :: .madeTask
 business/Workflow/runs.go :: runWorkflow :: .runAction
+business/Workflow/runs.go :: runWorkflow :: .runRowAction
 business/Workflow/runs.go :: runWorkflow :: .runTaskAction
 business/Workflow/taskActions.go :: checkTaskActionsIn :: isAgent
 business/Workflow/taskActions.go :: checkTaskActionsIn :: memberOf
@@ -1106,3 +1105,51 @@ business/DemoSeed/demoSeed.go :: cast :: userDomain.GetUserByEmailId
 business/ContentIO/pipeline.go :: export :: mayLeave
 business/GlobalSearch/engine.go :: withoutKeptWords :: labelBusiness.KeptEach
 business/Label/leave.go :: KeptEach :: MayLeaveEach
+# 1 Dec 2026, calls lane (zoom-17, MAIN's grant 22:2x): the reconcile sweep settles a recording whose egress_ended never
+# came. Per item by nature and capped: ONE read of at most settleLimit (50, sweepEgress.go) recordings without an end,
+# oldest first, and ONE listing of what LiveKit still runs, per pass; only a filed recording missing from that list is
+# looked up by its id (LiveKit's ListEgress takes one egress_id: there is no read by ids), and only one LiveKit says
+# ended is settled, through the webhook's own OnRecordingEnded (the one settle path, claimed once). A pass touches only
+# webhooks that were lost; TestTheSweepSettlesFiftyLostRecordingsAPass pins the cap (the 51st waits for the next pass).
+business/CallControl/sweepEgress.go :: settleLostRecordings :: OnRecordingEnded
+business/CallControl/sweepEgress.go :: settleLostRecordings :: livekitInit.LiveKitService.ListEgresses
+# 30 Nov 2026, slack-23 H1 1b (MAIN's ruling): the Slack bridge reads its record of ONE post again while the
+# read fails, at most three reads 200 ms apart, as tagWithRetry and addMemberRetrying do; a read that answers
+# is never repeated, so a healthy store sees one read. Not per item: a retry of one call.
+business/SlackBridge/outbound.go :: readBridgedPost :: bridgedPost
+# 2 Dec 2026, SA-D1: the doc-body mention move pages through Postgres and the graph,
+# one read and one conditional upsert per page of 50 docs (store audit D1).
+business/Doc/mentionMove.go :: moveBodyMentions :: oldDocMentionsAfter
+business/Doc/mentionMove.go :: moveBodyMentions :: moveDocMentions
+# 3 Dec 2026, SA-D3-2: the event-files move pages through Postgres and the graph, one read and one
+# upsert per page of 100 live rows (store audit D3).
+business/Calendar/eventFilesMove.go :: MoveEventFiles :: liveFilesAfter
+business/Calendar/eventFilesMove.go :: MoveEventFiles :: entityLinkBusiness.PutLinks
+# 7 Dec 2026, linear-25: pages of a batched read, one call per MaxRowsByID (500) customers, never one per item.
+business/Customer/customers.go :: customersByID :: rowsByID
+# 7 Dec 2026, notion-db-13 (MAIN's grant, CR row 12:17 7 Dec): global search's tables pass pages by key, one read and
+# one set of writes per page of 200: a page of live tables (one read of them; their entries in one bulk, one forget,
+# one trash mark, one unarchive and one reach update-by-query for them all), then a page of whole rows across every
+# table (one read of their tables, one of their fields, one bulk); a table's own change pages its rows the same way.
+business/DataTable/searchEntries.go :: WriteEveryTableSearchEntry :: liveTableIDsAfter
+business/DataTable/searchEntries.go :: WriteEveryTableSearchEntry :: writeTablesSearchEntries
+business/DataTable/searchEntries.go :: searchRowsOf :: columnChangesEntries
+business/DataTable/searchEntries.go :: writeRowsAfter :: searchRowsAfter
+business/DataTable/searchEntries.go :: writeRowsAfter :: writeRowPage
+# 8 Dec 2026, FORMS06-2 (asana-06, the chat door): LayTakes marks the projects on New task's list that take triage. It reads
+# every listed project's triage switch once (primeProjects: PrimeScopes, one read for the whole list) before its loop, so
+# triageOn there reads the primed cache, as waitingNow does (TestTheNewTaskListSaysWhichProjectsTakeTriage holds the one prime).
+business/Triage/lay.go :: LayTakes :: triageOn
+# 8 Dec 2026, AT17 (MAIN grant CR 4852): per table by nature, at most a base's 500 tables: a snapshot names a version and a restore puts back each table under its own rule, and a base's audience change tells each table's own topic; a base copy reads a table's rows a page at a time.
+business/Base/snapshots.go :: RestoreSnapshot :: tableBusiness.PutBackTable
+business/Base/snapshots.go :: TakeSnapshot :: tableBusiness.NameSnapshotVersion
+business/DataTable/baseCopy.go :: rows :: .page
+business/DataTable/bases.go :: tableMoved :: mqttBusiness.PublishTableRow
+# The release line's demo seeder (business/DemoSeed as the line carries it, older than beta's): its loops, as they are.
+business/DemoSeed/demoSeed.go :: Run :: channelBusiness.CheckIfChannelExist
+business/DemoSeed/demoSeed.go :: Run :: channelBusiness.CreateChannel
+business/DemoSeed/demoSeed.go :: Run :: writeConversation
+business/DemoSeed/demoSeed.go :: archiveByName :: channelBusiness.GetBasicDgraphChannelInfoByUUID
+business/DemoSeed/demoSeed.go :: archiveByName :: channelBusiness.UpdateChannelInfo
+business/DemoSeed/demoSeed.go :: cast :: userDomain.GetDgraphUserInfoByUUID
+business/DemoSeed/demoSeed.go :: cast :: userDomain.GetUserByEmailId

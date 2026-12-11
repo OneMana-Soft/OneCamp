@@ -129,6 +129,11 @@ type Edge struct {
 	// Opt is an edge followed only when its target kind is asked for by name
 	// (comments, memory).
 	Opt bool
+	// Kept is a projected node's forward edge that another writer keeps (an
+	// event's links: business/EntityLink, store audit D3): walked like any
+	// edge, but never its projection's, so a re-projection leaves it as it
+	// is, and a node holding one is never dropped (NodeDiff).
+	Kept bool
 }
 
 // DocParent is the doc tree's one edge, from a node to the page or folder it
@@ -142,7 +147,7 @@ const DocParent = "doc_parent"
 // reasons in.
 var Edges = []Edge{
 	// A doc.
-	{From: KindDoc, Rel: "linked_from", Pred: "~linked_docs", To: []Kind{KindTask, KindProject}},
+	{From: KindDoc, Rel: "linked_from", Pred: "~linked_docs", To: []Kind{KindTask, KindProject, KindEvent}},
 	{From: KindDoc, Rel: "links_to", Pred: "doc_mentions", To: []Kind{KindDoc}},
 	{From: KindDoc, Rel: "mentioned_by", Pred: "~doc_mentions", To: []Kind{KindDoc}},
 	{From: KindDoc, Rel: "parent", Pred: DocParent, To: []Kind{KindDoc}},
@@ -163,6 +168,7 @@ var Edges = []Edge{
 	{From: KindTask, Rel: "subtask_of", Pred: "task_parent_task", To: []Kind{KindTask}},
 	{From: KindTask, Rel: "subtask", Pred: "task_sub_tasks", To: []Kind{KindTask}},
 	{From: KindTask, Rel: "linked_from", Pred: "~" + RefersTo, To: RefSources},
+	{From: KindTask, Rel: "linked_from", Pred: "~linked_tasks", To: []Kind{KindEvent}},
 	{From: KindTask, Rel: "links_to", Pred: RefersTo, To: RefTargets},
 	{From: KindTask, Rel: "comment", Pred: "task_comments", To: []Kind{KindComment}, Opt: true},
 	// A project.
@@ -174,7 +180,7 @@ var Edges = []Edge{
 	{From: KindProject, Rel: "memory", Pred: "~mem_project", To: []Kind{KindMemory}, Opt: true},
 	{From: KindProject, Rel: "meeting", Pred: "~cal_event_on", To: []Kind{KindEvent}},
 	// A whiteboard.
-	{From: KindBoard, Rel: "linked_from", Pred: "~linked_boards", To: []Kind{KindTask, KindProject}},
+	{From: KindBoard, Rel: "linked_from", Pred: "~linked_boards", To: []Kind{KindTask, KindProject, KindEvent}},
 	// A channel post.
 	{From: KindMessage, Rel: "shares", Pred: "post_doc", To: []Kind{KindDoc}},
 	{From: KindMessage, Rel: "posted_by", Pred: "post_by", To: []Kind{KindPerson}},
@@ -212,6 +218,11 @@ var Edges = []Edge{
 	{From: KindEvent, Rel: "with", Pred: "cal_event_with", To: []Kind{KindPerson}},
 	{From: KindEvent, Rel: "on_calendar_of", Pred: "cal_event_on", To: []Kind{KindProject, KindChannel, KindTeam}},
 	{From: KindEvent, Rel: "links_to", Pred: RefersTo, To: RefTargets},
+	// The docs, boards and tasks put on a meeting (its files): links its
+	// projection never writes (Kept).
+	{From: KindEvent, Rel: "links_to", Pred: "linked_docs", To: []Kind{KindDoc}, Kept: true},
+	{From: KindEvent, Rel: "links_board", Pred: "linked_boards", To: []Kind{KindBoard}, Kept: true},
+	{From: KindEvent, Rel: "links_to", Pred: "linked_tasks", To: []Kind{KindTask}, Kept: true},
 }
 
 // Gates are the membership edges: who may see a thing, never a connection.

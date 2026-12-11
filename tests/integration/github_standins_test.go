@@ -4,10 +4,11 @@ package integration_test
 
 // GitHub's stand-ins on this edition: the AI edition keeps fakeGitHub and
 // refuseGitHub in its agent_requester_test.go, which this edition doesn't
-// have, and the shared data_move_quiet_test.go calls them. The code is the
-// AI edition's as it is.
+// have, and the shared data_move_quiet_test.go calls them, with
+// startImportWorker. The code is the AI edition's as it is.
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	githubBusiness "github.com/akashc777/OneCamp/business/GitHub"
 )
 
 // fakeGitHub answers GitHub's REST API from canned bodies, by path, until the
@@ -26,6 +30,26 @@ func fakeGitHub(t *testing.T, bodies map[string]string) {
 	real := http.DefaultTransport
 	http.DefaultTransport = githubStandIn{real: real, bodies: bodies}
 	t.Cleanup(func() { http.DefaultTransport = real })
+}
+
+// startImportWorker runs the GitHub import worker until the test ends, then
+// stops it and waits for its loops to end (V-1744): one left running ticks
+// every 30 s for the rest of the process, and a later test's store-tap
+// window counts its Postgres calls as that test's.
+func startImportWorker(t *testing.T) {
+	t.Helper()
+	ctx, stop := context.WithCancel(context.Background())
+	wait := githubBusiness.StartGitHubImportWorker(ctx)
+	t.Cleanup(func() {
+		stop()
+		ended := make(chan struct{})
+		go func() { wait(); close(ended) }()
+		select {
+		case <-ended:
+		case <-time.After(10 * time.Second):
+			t.Errorf("the GitHub import worker's loops still ran 10 s after it was stopped")
+		}
+	})
 }
 
 type githubStandIn struct {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	workAccess "github.com/akashc777/OneCamp/business/WorkAccess"
 	projectDomain "github.com/akashc777/OneCamp/domain/Project"
 	domain "github.com/akashc777/OneCamp/domain/Task"
 	"github.com/akashc777/OneCamp/helpers"
@@ -73,7 +74,25 @@ func UnseeingNew(ctx context.Context, projectID, parent string, to *dgraphStruct
 
 // keepsItsWay is a bot, or a data move.
 func keepsItsWay(ctx context.Context, to *dgraphStruct.DgraphUser) bool {
+	if ctx.Value(ownTaskKey{}) != nil {
+		return false
+	}
 	return to.IsBot || ctx.Value(dataMoveKey{}) != nil
+}
+
+type ownTaskKey struct{}
+
+// HandOverAs is ctx for giving a task to someone, by someone with standing s
+// and facts f on it. When their right to is the assignee's own-task one (they
+// may set its assignee but not change the task otherwise: a commenter who is
+// its assignee, P1-A), the task goes only to someone who may read it already:
+// no way above stays open, so handing it outside its project, even to a bot,
+// stays a right of those who change the task. Pure.
+func HandOverAs(ctx context.Context, s workAccess.Standing, f workAccess.TaskFacts) context.Context {
+	if s.CanOnTask(workAccess.NeedEditTask, f) {
+		return ctx
+	}
+	return context.WithValue(ctx, ownTaskKey{}, true)
 }
 
 // refusalFor is what giving a task to to answers, as they stand to it (s).

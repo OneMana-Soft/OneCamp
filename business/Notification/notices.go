@@ -293,6 +293,7 @@ func NoticeItem(row *followModels.Notice, actor, agent *dgraphStruct.DgraphUser,
 		Agent:        agent.Public(),
 		Data:         row.Data,
 		CreatedAt:    at,
+		Read:         row.ReadAt != nil,
 	}
 	if _, worded := row.Data[NoticeWords]; worded && !canOpen {
 		item.Data = make(map[string]string, len(row.Data))

@@ -83,9 +83,18 @@ func TestTheProjectsPoliciesDefaults(t *testing.T) {
 			listed[in.Key] = in
 		}
 	}
-	if len(listed) != 4 || listed[ProjectsEditWho.Key].Value != "members" || listed[ProjectsCreateWho.Key].Value != "team_admins" ||
+	// Four of the programme's, and asana-14's six field rules, each unset at
+	// "editors": whoever may change the task, exactly today's people.
+	fields := []ChoicePolicy{ProjectsFieldsStatusWho, ProjectsFieldsDatesWho, ProjectsFieldsAssigneeWho, ProjectsFieldsValuesWho,
+		ProjectsFieldsPlanningWho, ProjectsFieldsContentWho}
+	if len(listed) != 4+len(fields) || listed[ProjectsEditWho.Key].Value != "members" || listed[ProjectsCreateWho.Key].Value != "team_admins" ||
 		listed[ProjectsTriage.Key].Value != false || listed[ProjectsTriagePriority.Key].Value != false {
 		t.Errorf("the admin's list: %+v", listed)
+	}
+	for _, p := range fields {
+		if in := listed[p.Key]; in.Value != "editors" || in.IsSet || p.Default != "editors" || Policies.ChoiceIn(ctx, p, project) != "editors" {
+			t.Errorf("%s: listed %+v, default %q: unset must be editors", p.Key, in, p.Default)
+		}
 	}
 	if _, err := Admin.InfoIn(ctx, ProjectsEditWho.Key, project); err != nil {
 		t.Errorf("a project's own Who can change tasks: %v", err)

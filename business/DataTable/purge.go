@@ -259,6 +259,8 @@ func purgeTables(ctx context.Context, ids []uuid.UUID, by resourceEventBusiness.
 	}
 	// The tables that linked to them lost those links with their rows.
 	tellLinkedLater(ctx, gone...)
+	// Their entries and their rows' leave search (searchEntries.go).
+	TableSearchChanged(ctx, gone...)
 	if pass.cut != uuid.Nil {
 		return errPagesLeft
 	}

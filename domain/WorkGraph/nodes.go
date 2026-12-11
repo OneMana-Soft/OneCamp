@@ -45,6 +45,8 @@ type Node struct {
 	Changed time.Time
 	// Have is its own edges by predicate, each target as the edge names it.
 	Have map[string][]Target
+	// Keeps is whether it holds an edge another writer keeps (Edge.Kept).
+	Keeps bool
 }
 
 // NodeFix is one node's change. A dropped node goes with its edges; any
@@ -71,26 +73,60 @@ type EdgeFix struct {
 func nodeEdges(k Kind) []Edge {
 	var out []Edge
 	for _, e := range Edges {
-		if e.From == k && !strings.HasPrefix(e.Pred, "~") {
+		if e.From == k && !e.Kept && !strings.HasPrefix(e.Pred, "~") {
 			out = append(out, e)
 		}
 	}
 	return out
 }
 
+// keptEdges is k's forward edges another writer keeps (Edge.Kept).
+func keptEdges(k Kind) []Edge {
+	var out []Edge
+	for _, e := range Edges {
+		if e.From == k && e.Kept {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// keptFilter is a dropped k node's filter: the node is found, and so deleted,
+// only while it holds none of k's Kept edges. NodeDiff decided the drop from
+// an earlier read; the filter reads again in the delete's own upsert, so a
+// link another writer put on in between (PutLinks, which conflicts on the
+// node) keeps the node. Empty for a kind that keeps nothing.
+func keptFilter(k Kind) string {
+	kept := keptEdges(k)
+	if len(kept) == 0 {
+		return ""
+	}
+	not := make([]string, len(kept))
+	for i, e := range kept {
+		not[i] = "NOT has(" + e.Pred + ")"
+	}
+	return " @filter(" + strings.Join(not, " AND ") + ")"
+}
+
 // NodeDiff is the change that makes node (nil: there is none) what p says
-// (nil: there should be none), and whether it changes anything. A projection
+// (nil: there should be none, but a node holding a Kept edge stays, with
+// only its projection's edges taken off), and whether it changes anything. A projection
 // naming a predicate its kind has no forward edge for is refused: a
 // projector writes only the allow-list. Pure.
 func NodeDiff(k Kind, id string, node *Node, p *Projection) (NodeFix, bool, error) {
 	f := NodeFix{Kind: k, UUID: strings.ToLower(id)}
+	if p == nil && node != nil && node.Keeps {
+		// A node holding another writer's edges (Kept) stays, with its
+		// times, and loses only its projection's edges.
+		p = &Projection{Deleted: node.Deleted, Changed: node.Changed}
+	}
 	if p == nil {
 		f.Drop = node != nil
 		return f, f.Drop, nil
 	}
 	edges := nodeEdges(k)
 	for pred := range p.Edges {
-		if _, ok := EdgeFrom(k, pred); !ok || strings.HasPrefix(pred, "~") {
+		if e, ok := EdgeFrom(k, pred); !ok || e.Kept || strings.HasPrefix(pred, "~") {
 			return f, false, fmt.Errorf("work graph: a %s has no edge %q", k, pred)
 		}
 	}
@@ -113,7 +149,8 @@ func NodeDiff(k Kind, id string, node *Node, p *Projection) (NodeFix, bool, erro
 // NodeRequest is the one upsert that applies fixes: each node found by its
 // uuid in the query, as a variable n<i>, and made when it isn't there; its
 // type and times set; its edges changed (writeEdges); a dropped one deleted
-// with every predicate its type holds. Empty for no fixes.
+// with every predicate its type holds, found only while it holds none of the
+// edges another writer keeps (keptFilter). Empty for no fixes.
 func NodeRequest(fixes []NodeFix) (q, set, del string, err error) {
 	var qb, sb, db strings.Builder
 	for i, f := range fixes {
@@ -125,7 +162,11 @@ func NodeRequest(fixes []NodeFix) (q, set, del string, err error) {
 			return "", "", "", fmt.Errorf("work graph: a %s node for %q, which is no uuid", f.Kind, f.UUID)
 		}
 		s, id, v := specs[f.Kind], strings.ToLower(f.UUID), fmt.Sprintf("n%d", i)
-		fmt.Fprintf(&qb, "\t%s as var(func: eq(%s, %q))\n", v, s.UUID, id)
+		filter := ""
+		if f.Drop {
+			filter = keptFilter(f.Kind)
+		}
+		fmt.Fprintf(&qb, "\t%s as var(func: eq(%s, %q))%s\n", v, s.UUID, id, filter)
 		node := "uid(" + v + ")"
 		if f.Drop {
 			fmt.Fprintf(&db, "%s * * .\n", node)
@@ -176,6 +217,9 @@ func nodeFields(k Kind) string {
 	for _, e := range nodeEdges(k) {
 		fmt.Fprintf(&b, " %s { uid %s }", e.Pred, uuidPreds(e.To))
 	}
+	for i, e := range keptEdges(k) {
+		fmt.Fprintf(&b, " kept_%d: count(%s)", i, e.Pred)
+	}
 	return b.String()
 }
 
@@ -208,6 +252,11 @@ func ReadNodes(ctx context.Context, k Kind, ids []string) (map[string]*Node, err
 		node := &Node{UID: uid, UUID: strings.ToLower(id), Deleted: timeOf(n["deleted"]), Changed: timeOf(n["changed"]), Have: map[string][]Target{}}
 		for _, e := range nodeEdges(k) {
 			node.Have[e.Pred] = targetsOf(asNodes(n[e.Pred]), e.To)
+		}
+		for i := range keptEdges(k) {
+			if c, _ := n[fmt.Sprintf("kept_%d", i)].(float64); c > 0 {
+				node.Keeps = true
+			}
 		}
 		out[node.UUID] = node
 	}

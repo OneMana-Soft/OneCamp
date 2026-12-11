@@ -216,3 +216,86 @@ func TestOnlyPeopleInAConversationDeleteItsRecordingsAndBringThemBack(t *testing
 		t.Errorf("bringing back one that's there: %d, want 404", code)
 	}
 }
+
+// UXA4-1: in a direct conversation a recording is deleted, and brought back,
+// only by the person who started it or a workspace admin; the other person may
+// watch it, and is told why they may not change it. A group's stay any of its
+// people's. Outsiders are answered as before (as if there were none).
+func TestADirectConversationsRecordingIsChangedOnlyByItsStarterOrAnAdmin(t *testing.T) {
+	keepRecordingSeams(t)
+	const starter, other, outside = "0x1", "0x2", "0x3"
+	direct := helpers.GetGroupingId("8a1c0000-0000-4000-8000-0000000000a1", "8a1c0000-0000-4000-8000-0000000000a2")
+	group, err := helpers.GenerateGroupID([]string{"8a1c0000-0000-4000-8000-0000000000a1", "8a1c0000-0000-4000-8000-0000000000a2", "8a1c0000-0000-4000-8000-0000000000a3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name, grouping string
+		otherMay       bool
+	}{{"a direct conversation", direct, false}, {"a group", group, true}} {
+		held := recordingsHeld{deleted: map[string]bool{"EG_1": false}, standing: func(rec *dgraphStruct.DgraphRecording, userUid string) {
+			rec.Dm = &dgraphStruct.DgraphDm{GroupingId: c.grouping}
+			rec.RecordingStartedBy = &dgraphStruct.DgraphUser{Uid: starter}
+			if userUid != outside {
+				rec.Dm.ParticipantIsMember = 1
+			}
+		}}
+		liveChatRecording, deletedChatRecording = held.read(false), held.read(true)
+		deleteRecording, restoreRecording = held.write(true), held.write(false)
+		del, restore := HandleDeleteChatRecording, HandleRestoreChatRecording
+
+		outsiderAnsweredAsMissing(t, held, del, c.name+": a delete, a workspace admin's,", outside, true)
+		code, msg := askRecordingAnswer(del, other, false, "EG_1")
+		if c.otherMay {
+			if code != http.StatusOK || !held.deleted["EG_1"] {
+				t.Fatalf("%s: the other person's delete: %d (deleted: %v), want 200", c.name, code, held.deleted["EG_1"])
+			}
+			held.deleted["EG_1"] = false
+			continue
+		}
+		if want := "Only the person who started this recording or a workspace admin can delete it."; code != http.StatusForbidden || msg != want || held.deleted["EG_1"] {
+			t.Errorf("%s: the other person's delete: %d %q (deleted: %v), want 403 %q and nothing changed", c.name, code, msg, held.deleted["EG_1"], want)
+		}
+		if code := askRecording(del, starter, false, "EG_1"); code != http.StatusOK || !held.deleted["EG_1"] {
+			t.Errorf("%s: its starter's delete: %d (deleted: %v), want 200", c.name, code, held.deleted["EG_1"])
+		}
+		if want := "Only the person who started this recording or a workspace admin can restore it."; func() bool {
+			code, msg := askRecordingAnswer(restore, other, false, "EG_1")
+			return code != http.StatusForbidden || msg != want || !held.deleted["EG_1"]
+		}() {
+			t.Errorf("%s: the other person's restore wasn't refused in the sentence, or it came back", c.name)
+		}
+		if code := askRecording(restore, other, true, "EG_1"); code != http.StatusOK || held.deleted["EG_1"] {
+			t.Errorf("%s: a workspace admin in it, not its starter, restoring: %d (deleted: %v), want 200", c.name, code, held.deleted["EG_1"])
+		}
+	}
+
+	// A direct conversation's recording read with no starter (one filed for a
+	// starter with no uid, business/LiveKit/recordingStart.go) is changed by a
+	// workspace admin in it only: either person is refused.
+	held := recordingsHeld{deleted: map[string]bool{"EG_1": false}, standing: func(rec *dgraphStruct.DgraphRecording, userUid string) {
+		rec.Dm = &dgraphStruct.DgraphDm{GroupingId: direct}
+		if userUid != outside {
+			rec.Dm.ParticipantIsMember = 1
+		}
+	}}
+	liveChatRecording, deletedChatRecording = held.read(false), held.read(true)
+	deleteRecording, restoreRecording = held.write(true), held.write(false)
+	del, restore := HandleDeleteChatRecording, HandleRestoreChatRecording
+	for _, person := range []string{starter, other} {
+		if code, msg := askRecordingAnswer(del, person, false, "EG_1"); code != http.StatusForbidden || held.deleted["EG_1"] {
+			t.Errorf("no starter: %s's delete: %d %q (deleted: %v), want 403 and nothing changed", person, code, msg, held.deleted["EG_1"])
+		}
+	}
+	if code := askRecording(del, other, true, "EG_1"); code != http.StatusOK || !held.deleted["EG_1"] {
+		t.Errorf("no starter: a workspace admin in it deleting: %d (deleted: %v), want 200", code, held.deleted["EG_1"])
+	}
+	for _, person := range []string{starter, other} {
+		if code, msg := askRecordingAnswer(restore, person, false, "EG_1"); code != http.StatusForbidden || !held.deleted["EG_1"] {
+			t.Errorf("no starter: %s's restore: %d %q (deleted: %v), want 403 and it still deleted", person, code, msg, held.deleted["EG_1"])
+		}
+	}
+	if code := askRecording(restore, other, true, "EG_1"); code != http.StatusOK || held.deleted["EG_1"] {
+		t.Errorf("no starter: a workspace admin in it restoring: %d (deleted: %v), want 200", code, held.deleted["EG_1"])
+	}
+}

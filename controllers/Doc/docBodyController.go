@@ -118,8 +118,7 @@ func UpdateDocBodyLive(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			helpers.LogErrorWithContext(ctx, "controllers/UpdateDocBodyLive update failed err: %+v", err)
-			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Failed to update doc"})
+			helpers.WriteWriteFailure(w, r, err, "Couldn't rename the doc.", "controllers/UpdateDocBodyLive")
 			return
 		}
 	}

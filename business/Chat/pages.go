@@ -121,18 +121,19 @@ func someone(ctx context.Context, id uuid.UUID) error {
 
 // OpenGroup is group grpID's latest page as who (member is their graph uid)
 // opens it: gated as GroupPage, then marked read, saying how many were
-// unread before. A refused open marks nothing.
-func OpenGroup(ctx context.Context, who uuid.UUID, member, grpID string) (ChatPagination, error) {
+// unread before. A refused open marks nothing. A read made ahead of the open
+// (ahead: helpers.IsReadAhead) answers the same and marks nothing either.
+func OpenGroup(ctx context.Context, who uuid.UUID, member, grpID string, ahead bool) (ChatPagination, error) {
 	chats, err := GroupPage(ctx, member, grpID, messageDomain.Latest, helpers.PageEdge{})
 	if err != nil {
 		return chats, err
 	}
-	return opened(ctx, who, grpID, chats)
+	return opened(ctx, who, grpID, chats, ahead)
 }
 
 // OpenDM is who's DM with other at its latest page, as DMPage reads it, then
-// marked read the same way. A DM with no one marks nothing.
-func OpenDM(ctx context.Context, who uuid.UUID, other string) (ChatPagination, error) {
+// marked read the same way, unless ahead. A DM with no one marks nothing.
+func OpenDM(ctx context.Context, who uuid.UUID, other string, ahead bool) (ChatPagination, error) {
 	grouping, _, err := dmGrouping(who.String(), other)
 	if err != nil {
 		return ChatPagination{}, err
@@ -141,13 +142,21 @@ func OpenDM(ctx context.Context, who uuid.UUID, other string) (ChatPagination, e
 	if err != nil {
 		return chats, err
 	}
-	return opened(ctx, who, grouping, chats)
+	return opened(ctx, who, grouping, chats, ahead)
 }
 
 // opened marks grouping read for who now, in the statement that counts what
-// was unread before (chat B27): the page says it.
-func opened(ctx context.Context, who uuid.UUID, grouping string, chats ChatPagination) (ChatPagination, error) {
-	unread, err := lastseenDomain.OpenChat(ctx, who, grouping, time.Now())
+// was unread before (chat B27): the page says it. A read made ahead of the
+// open (ahead) only counts: the marker, which read receipts read
+// (readReceipts.go), stays where it is until the person opens it.
+func opened(ctx context.Context, who uuid.UUID, grouping string, chats ChatPagination, ahead bool) (ChatPagination, error) {
+	var unread int
+	var err error
+	if ahead {
+		unread, err = lastseenDomain.UnreadChat(ctx, who, grouping)
+	} else {
+		unread, err = lastseenDomain.OpenChat(ctx, who, grouping, time.Now())
+	}
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/Chat opening %s left it unmarked err: %+v", grouping, err)
 		return ChatPagination{}, err

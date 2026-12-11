@@ -88,9 +88,11 @@ func ruleID(w http.ResponseWriter, r *http.Request, param string) (uuid.UUID, bo
 	return id, true
 }
 
-// writeRuleErr says why a rule change didn't happen.
+// writeRuleErr says why a rule change didn't happen. A check whose read
+// failed is ours: 500, its cause logged at the check (V-1286).
 func writeRuleErr(w http.ResponseWriter, err error) {
 	switch {
+	case helpers.WriteCheckFailed(w, err, "rule"):
 	case errors.Is(err, workflowBusiness.ErrThroughToken):
 		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": "Rules are set in the app, not through a token."})
 	case workflowBusiness.IsNotThisProject(err), errors.Is(err, workflowModel.ErrRunNotFound):
@@ -214,29 +216,37 @@ func DeleteProjectRule(w http.ResponseWriter, r *http.Request) {
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Deleted."})
 }
 
+// runsQuery reads a runs list's ?rule= and ?before=, or answers 400 and
+// says so (ok false): one rule's runs, and those started before a time.
+func runsQuery(w http.ResponseWriter, r *http.Request) (rule *uuid.UUID, before *time.Time, ok bool) {
+	if raw := r.URL.Query().Get("rule"); raw != "" {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "That isn't a rule."})
+			return nil, nil, false
+		}
+		rule = &id
+	}
+	if raw := r.URL.Query().Get("before"); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "before is a time."})
+			return nil, nil, false
+		}
+		before = &t
+	}
+	return rule, before, true
+}
+
 // ListProjectRuleRuns handles GET /project/{project_uuid}/rules/runs?rule=&before=&limit=.
 func ListProjectRuleRuns(w http.ResponseWriter, r *http.Request) {
 	projectID, _, ok := projectaccess.Require(w, r, workAccess.NeedView, "")
 	if !ok {
 		return
 	}
-	var rule *uuid.UUID
-	if raw := r.URL.Query().Get("rule"); raw != "" {
-		id, err := uuid.Parse(raw)
-		if err != nil {
-			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "That isn't a rule."})
-			return
-		}
-		rule = &id
-	}
-	var before *time.Time
-	if raw := r.URL.Query().Get("before"); raw != "" {
-		t, err := time.Parse(time.RFC3339Nano, raw)
-		if err != nil {
-			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "before is a time."})
-			return
-		}
-		before = &t
+	rule, before, ok := runsQuery(w, r)
+	if !ok {
+		return
 	}
 	limit := helpers.LimitParam(r.URL.Query(), 50, 100)
 	runs, err := workflowBusiness.ListProjectRuns(r.Context(), projectID, rule, before, limit)

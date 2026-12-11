@@ -98,7 +98,8 @@ func TestACorrectionMadeAnswersTheLine(t *testing.T) {
 }
 
 // M2 + M10: the deleters are the recording's delete rule, reused: a
-// channel's moderators and a workspace admin, anyone in a chat; through an
+// channel's moderators and a workspace admin, anyone in a group; in a direct
+// conversation its starter or a workspace admin in it (UXA4-1); through an
 // API token a workspace admin is only a member.
 func TestTheDeletersAreTheDeleteRulesAndATokenIsOnlyAMember(t *testing.T) {
 	keepTranscriptSeams(t)
@@ -111,6 +112,14 @@ func TestTheDeletersAreTheDeleteRulesAndATokenIsOnlyAMember(t *testing.T) {
 		return &dgraphStruct.DgraphRecording{Channel: &dgraphStruct.DgraphChannel{Uuid: "c1", IsMember: 1, IsAdmin: moderator}}
 	}
 	chat := &dgraphStruct.DgraphRecording{Dm: &dgraphStruct.DgraphDm{GroupingId: "g", ParticipantIsMember: 1}}
+	// The asker (askCorrection's 0x20) and one other person, by a direct
+	// conversation's grouping id; startedBy is the recording's starter.
+	direct := func(startedBy string) *dgraphStruct.DgraphRecording {
+		return &dgraphStruct.DgraphRecording{
+			Dm:                 &dgraphStruct.DgraphDm{GroupingId: helpers.GetGroupingId("22222222-2222-2222-2222-222222222222", "33333333-3333-3333-3333-333333333333"), ParticipantIsMember: 1},
+			RecordingStartedBy: &dgraphStruct.DgraphUser{Uid: startedBy},
+		}
+	}
 	for _, c := range []struct {
 		name         string
 		admin, token bool
@@ -123,6 +132,10 @@ func TestTheDeletersAreTheDeleteRulesAndATokenIsOnlyAMember(t *testing.T) {
 		{"a workspace admin's token", true, true, channel(0), false},
 		{"a moderator's token", false, true, channel(1), true},
 		{"in the chat", false, false, chat, true},
+		{"a direct conversation's starter", false, false, direct("0x20"), true},
+		{"the other person in a direct conversation", false, false, direct("0x30"), false},
+		{"a workspace admin in a direct conversation", true, false, direct("0x30"), true},
+		{"a workspace admin's token in a direct conversation, not its starter", true, true, direct("0x30"), false},
 		{"an event's call", true, false, &dgraphStruct.DgraphRecording{Event: "e1"}, false},
 	} {
 		askCorrection(c.admin, c.token, correctionBody)

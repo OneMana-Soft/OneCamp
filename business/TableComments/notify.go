@@ -24,7 +24,9 @@ import (
 
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
 	dataTableBusiness "github.com/akashc777/OneCamp/business/DataTable"
+	followBusiness "github.com/akashc777/OneCamp/business/Follow"
 	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
+	notifylevel "github.com/akashc777/OneCamp/business/NotifyLevel"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	threadBusiness "github.com/akashc777/OneCamp/business/Thread"
 	userBusiness "github.com/akashc777/OneCamp/business/User"
@@ -51,12 +53,10 @@ func init() {
 // Seams for tests: who people are, what may they open, where a comment is
 // read, and where notices go.
 var (
-	notifyTitles  = dataTableBusiness.RowTitles
-	notifyPeople  = userDomain.GetUserDisplayMapByUUIDs
-	notifyAccount = userDomain.GetActiveUserWithAdminFlagByUserUUID
-	notifyDecide  = func(ctx context.Context, who accessBusiness.Subject, res accessBusiness.Resource) (accessBusiness.Decision, error) {
-		return accessBusiness.Rules.Resolve(ctx, who, res)
-	}
+	notifyTitles   = dataTableBusiness.RowTitles
+	notifyPeople   = userDomain.GetUserDisplayMapByUUIDs
+	notifyAccount  = userDomain.GetActiveUserWithAdminFlagByUserUUID
+	notifyReaders  = dataTableBusiness.RowReadersOfMany
 	notifyComment  = threadModels.GetComment
 	notifyMentions = userBusiness.GetDgraphUserInfoByUUIDs
 	tell           = notificationBusiness.Tell
@@ -169,25 +169,18 @@ func base(e resourceEventBusiness.Event, rt dataTableBusiness.RowTitle, c cast, 
 	}
 }
 
-// readers is, of ids, who may open the row now: each decided as themselves,
-// an admin as an admin (who opens private tables), and nobody deactivated.
+// readers is, of ids, who may open the row now: the "table_row" rule for
+// all of them at once (business/DataTable RowReadersOfMany: an admin as an
+// admin, who opens private tables, and nobody deactivated), the rule the
+// send asks again of the emails told here (About). Nobody, when it can't be
+// read.
 func readers(ctx context.Context, row string, ids []string) map[string]bool {
-	out := map[string]bool{}
-	for _, id := range ids {
-		parsed, err := uuid.Parse(id)
-		if err != nil || out[id] {
-			continue
-		}
-		account, err := notifyAccount(ctx, parsed)
-		if err != nil || account == nil {
-			continue
-		}
-		d, err := notifyDecide(ctx, subjectOf(id, account), accessBusiness.Resource{Kind: Kind, UUID: row})
-		if err == nil && !d.Deleted && d.Level >= accessBusiness.LevelView {
-			out[id] = true
-		}
+	got, err := notifyReaders(ctx, map[string][]string{row: ids})
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "business/TableComments: who may open row %s couldn't be read, so nobody is told: %+v", row, err)
+		return map[string]bool{}
 	}
-	return out
+	return got[row]
 }
 
 // subjectOf is a person told of something as the Access Resolver decides for
@@ -196,12 +189,21 @@ func subjectOf(id string, account *userModels.User) accessBusiness.Subject {
 	return accessBusiness.Subject{UserUUID: id, Admin: account.IsAdmin}
 }
 
+// commentAbout is what an email of a comment on e's row is about, asked
+// again at its send (it may wait out the 15-minute window or quiet hours):
+// the row, by its read rule, as heard (named, or a reply in their thread),
+// with the comment it quotes still there. Pure.
+func commentAbout(e resourceEventBusiness.Event, commentID string, heard notifylevel.Heard) *notificationBusiness.About {
+	return &notificationBusiness.About{Kind: notificationBusiness.AboutTable, Item: e.ResourceUUID, Reply: commentID, Heard: heard}
+}
+
 // tellComment tells of a new thread or a reply.
 func tellComment(ctx context.Context, e resourceEventBusiness.Event, rt dataTableBusiness.RowTitle, c cast) {
 	commentID := e.Data["comment_id"]
 	text, mentioned := commentTold(ctx, commentID)
 	actor := e.Actor.UserUUID
-	everyone := append(append([]string{}, e.Subjects...), mentioned...)
+	followers := rowFollowers(ctx, e.ResourceUUID)
+	everyone := append(append(append([]string{}, e.Subjects...), mentioned...), followers...)
 	can := readers(ctx, e.ResourceUUID, everyone)
 
 	var mentions, others []notificationBusiness.NoticeRecipient
@@ -228,7 +230,35 @@ func tellComment(ctx context.Context, e resourceEventBusiness.Event, rt dataTabl
 			others = append(others, notificationBusiness.NoticeRecipient{UserUUID: id, Reason: "participant"})
 		}
 	}
+	// The row's followers hear every comment on it: a reply in the reply's
+	// notice, a new thread in one of its own (KindCommented).
+	told := map[string]bool{}
+	for _, r := range others {
+		told[r.UserUUID] = true
+	}
+	var follow []notificationBusiness.NoticeRecipient
+	for _, id := range followers {
+		if id == "" || id == actor || isMention[id] || told[id] || !can[id] {
+			continue
+		}
+		told[id] = true
+		follow = append(follow, notificationBusiness.NoticeRecipient{UserUUID: id, Reason: "follow"})
+	}
+	if e.Kind == threadBusiness.ThreadReplied {
+		others = append(others, follow...)
+		follow = nil
+	}
 	words := helpers.TruncateRunes(strings.TrimSpace(helpers.HTMLToPlainText(text)), 300)
+	if len(follow) > 0 {
+		n := base(e, rt, c, KindCommented)
+		// The key a reply has: one inbox item per comment.
+		n.DedupKey = "comment|" + commentID
+		n.Email = notificationBusiness.EventTableComment
+		n.Title = c.who() + " commented on " + place(rt)
+		n.Body = words
+		n.About = commentAbout(e, commentID, notifylevel.Thread)
+		tell(ctx, n, follow)
+	}
 
 	if len(mentions) > 0 {
 		n := base(e, rt, c, KindMentioned)
@@ -236,6 +266,7 @@ func tellComment(ctx context.Context, e resourceEventBusiness.Event, rt dataTabl
 		n.Email = notificationBusiness.EventTableMention
 		n.Title = c.who() + " mentioned you on " + place(rt)
 		n.Body = words
+		n.About = commentAbout(e, commentID, notifylevel.Named)
 		tell(ctx, n, mentions)
 	}
 	if len(others) > 0 {
@@ -245,6 +276,7 @@ func tellComment(ctx context.Context, e resourceEventBusiness.Event, rt dataTabl
 		n.Email = notificationBusiness.EventTableComment
 		n.Title = c.who() + " replied in a thread on " + place(rt)
 		n.Body = words
+		n.About = commentAbout(e, commentID, notifylevel.Thread)
 		tell(ctx, n, others)
 	}
 	if len(outside) > 0 && actor != "" {
@@ -317,4 +349,15 @@ func commentTold(ctx context.Context, commentID string) (string, []string) {
 		}
 	}
 	return row.Body, out
+}
+
+// rowFollowers is who follows all of a row: one read. Nobody, when it can't be
+// read (the comment's other people are still told).
+func rowFollowers(ctx context.Context, row string) []string {
+	got, err := followersOf(ctx, Kind, []string{row}, followBusiness.ModeAll)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "business/TableComments: the followers of row %s couldn't be read, so they weren't told: %+v", row, err)
+		return nil
+	}
+	return got[row]
 }

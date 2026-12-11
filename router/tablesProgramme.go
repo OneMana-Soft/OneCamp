@@ -49,4 +49,6 @@ func mountTablesProgramme(rt tablesRouters) {
 	mountRowLedger(rt)  // A2
 	mountRowPages(rt)   // T2 (rows as pages)
 	mountTableForms(rt) // B5 (a table's own forms)
+	mountTableRules(rt) // B6 (a table's rules on the Rule Catalogue)
+	mountBases(rt)      // airtable-17 (bases, snapshots)
 }

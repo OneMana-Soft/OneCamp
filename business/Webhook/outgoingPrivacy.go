@@ -159,9 +159,12 @@ func idsOnly(data map[string]interface{}) map[string]interface{} {
 // namesSomething is a key that names a thing (an id, a list of ids, where it
 // came from) rather than saying anything. Kept to these on purpose: a field
 // added to an event later stays private until someone decides otherwise.
+// source_detail is decided (claude-sheets-02): where a table's change came
+// from, finer than source (ai, for an edit OneCamp's AI made in the app,
+// whose source says agent), so it goes wherever source goes.
 func namesSomething(key string) bool {
 	switch key {
-	case "source", "surface_kind":
+	case "source", "source_detail", "surface_kind":
 		return true
 	}
 	return strings.HasSuffix(key, "_id") || strings.HasSuffix(key, "_ids") || strings.HasSuffix(key, "_uuid")

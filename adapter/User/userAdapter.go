@@ -98,6 +98,10 @@ type UserFwdMsgInput struct {
 	PostUuid    string                     `json:"fwd_post_uuid,omitempty"`
 	ChannelUuid string                     `json:"fwd_channel_uuid,omitempty"`
 	Attachments []*models.DgraphAttachment `json:"fwd_attachments,omitempty"`
+	// ClientMsgID is the id the app gave this forward when Forward was
+	// pressed: one sent again with it is the same forward (business/Send
+	// Once), never a second one. Optional; without one, every send forwards.
+	ClientMsgID string `json:"client_msg_id,omitempty"`
 }
 
 type UserEmojiStatusInput struct {

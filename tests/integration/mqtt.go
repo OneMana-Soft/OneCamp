@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"time"
 
 	MQTT "github.com/eclipse/paho.mqtt.golang"
 
@@ -50,17 +51,37 @@ func UseMqttClient(t *testing.T, c MQTT.Client) {
 }
 
 // StubMqttClient gives the test a client without a broker: publishing works,
-// and nothing is delivered. For a test about what the broker holds or
-// delivers, SetupBroker.
+// and nothing is delivered (quietMqttClient). For a test about what the
+// broker holds or delivers, SetupBroker; about what was published, RecordMqtt.
 func StubMqttClient(t *testing.T) {
 	t.Helper()
-	UseMqttClient(t, unconnectedMqttClient())
+	UseMqttClient(t, quietMqttClient{unconnectedMqttClient()})
 }
+
+// quietMqttClient is a client without a broker that takes every publish: it
+// answers at once with no error, as a broker that took it would, and delivers
+// nothing. The rest is an unconnected client's. So a stubbed broker says
+// nothing in the server's log, and a test that reads the log hears only the
+// code under test (TestAStubbedBrokerTakesEveryPublish).
+type quietMqttClient struct{ MQTT.Client }
+
+func (quietMqttClient) Publish(string, byte, bool, interface{}) MQTT.Token { return taken{} }
+
+// taken is a broker's answer to a publish it took: done, with no error.
+type taken struct{}
+
+var takenDone = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
+
+func (taken) Wait() bool                     { return true }
+func (taken) WaitTimeout(time.Duration) bool { return true }
+func (taken) Done() <-chan struct{}          { return takenDone }
+func (taken) Error() error                   { return nil }
 
 // MqttRecorder is the server's MQTT client for a test that asks what was
 // published (RecordMqtt): it keeps each publish's topic and payload, in
-// order, and otherwise behaves as a client with no broker. The one recorder
-// for every test that reads publishes.
+// order, and is otherwise StubMqttClient's client: each publish is taken at
+// once and delivered nowhere. The one recorder for every test that reads
+// publishes.
 type MqttRecorder struct {
 	MQTT.Client
 	mu  sync.Mutex
@@ -77,7 +98,7 @@ type Published struct {
 // test (UseMqttClient) and returns it.
 func RecordMqtt(t *testing.T) *MqttRecorder {
 	t.Helper()
-	r := &MqttRecorder{Client: unconnectedMqttClient()}
+	r := &MqttRecorder{Client: quietMqttClient{unconnectedMqttClient()}}
 	UseMqttClient(t, r)
 	return r
 }

@@ -115,8 +115,8 @@ func admitted(t *testing.T, rec *httptest.ResponseRecorder, room, lkURL, secret 
 		t.Fatalf("the 302 goes to %q, want the web's layout page with a fragment", page)
 	}
 	q, err := url.ParseQuery(fragment)
-	if err != nil || len(q) != 2 || strings.Contains(fragment, "egress-own-token") {
-		t.Fatalf("the fragment has %d keys (%v), want lk and t alone", len(q), err)
+	if err != nil || len(q) != 3 || q.Get("b") == "" || strings.Contains(fragment, "egress-own-token") {
+		t.Fatalf("the fragment has %d keys (%v), want lk, t and b (the recorder's board token: calls_recorder_board_test.go) alone", len(q), err)
 	}
 	if want := strings.Replace(lkURL, "http", "ws", 1); q.Get("lk") != want {
 		t.Errorf("the fragment's LiveKit is %q, want %q", q.Get("lk"), want)

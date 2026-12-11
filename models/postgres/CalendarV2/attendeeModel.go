@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	calendarV2Domain "github.com/akashc777/OneCamp/domain/CalendarV2"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/models/pgexec"
 	"github.com/google/uuid"
@@ -46,6 +47,50 @@ type Attendee struct {
 	// ByAway says their decline was made by their out of office (calendar
 	// head C, gcal-9b), not by them: any answer they give clears it.
 	ByAway bool
+	// Earlier is the answer they gave before the event's time last moved,
+	// when it no longer stands (V-816): Response then reads needs_action.
+	// Set by the business as it reads answers (business/Calendar
+	// answerStands), never stored: the answer row itself is the history.
+	Earlier *EarlierAnswer
+}
+
+// EarlierAnswer is an answer given for a time an event no longer has: what
+// it was (accepted, declined, tentative) and when it was given (nil when
+// that was never recorded).
+type EarlierAnswer struct {
+	Response string
+	At       *time.Time
+}
+
+// KeepMoversAnswer leaves the mover's own answer standing after a move
+// (V-816): person's answer on event gets responded_at = at, when they had
+// given one and row had its time set at at by the move; their answer for the
+// instance rid alone instead, when rid is not nil: the one they gave it, or,
+// fromSeries, their series answer written as its own. It answers the kept
+// answer's time, nil when nothing was kept. It runs through pgexec, on the
+// move's transaction (pgexec.WithTx).
+func KeepMoversAnswer(ctx context.Context, event, person, row uuid.UUID, at time.Time, rid *time.Time, fromSeries bool) (*time.Time, error) {
+	q, args := calendarV2Domain.KeepMoversAnswer, []any{event, person, at, row}
+	if rid != nil {
+		q, args = calendarV2Domain.KeepMoversInstanceAnswer, append(args, *rid)
+		if fromSeries {
+			q = calendarV2Domain.KeepMoversSeriesAnswerForInstance
+		}
+	}
+	kept, found, err := pgexec.QueryOne(ctx, q, func(r pgexec.Row) (time.Time, error) {
+		var who uuid.UUID
+		var t time.Time
+		err := r.Scan(&who, &t)
+		return t.UTC(), err
+	}, args...)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "models/CalendarV2.KeepMoversAnswer err: %+v", err)
+		return nil, err
+	}
+	if !found {
+		return nil, nil
+	}
+	return &kept, nil
 }
 
 // Proposal is another time a guest proposed for an event, or one instance of
@@ -150,27 +195,32 @@ func scanAttendee(s scanner) (Attendee, error) {
 }
 
 // MemberGuestsOf is each of these events' first perEvent guests who are
-// members and haven't declined, by the order they were invited: who a
-// meeting's node in the work graph is with. The cap is the query's, so a
-// page of all-hands reads a bounded number of rows.
-func MemberGuestsOf(ctx context.Context, db DB, events []uuid.UUID, perEvent int) (map[uuid.UUID][]uuid.UUID, error) {
-	out := map[uuid.UUID][]uuid.UUID{}
+// members, by the order they were invited, with their answer and when they
+// gave it: whether one declined is the business's to judge, as the answer
+// stands for the event's time (V-816). The cap is the query's, so a page of
+// all-hands reads a bounded number of rows.
+func MemberGuestsOf(ctx context.Context, db DB, events []uuid.UUID, perEvent int) (map[uuid.UUID][]Attendee, error) {
+	out := map[uuid.UUID][]Attendee{}
 	if len(events) == 0 {
 		return out, nil
 	}
-	pairs, err := queryRows(ctx, db, "MemberGuestsOf", `SELECT event_id, user_id FROM (
-			SELECT event_id, user_id, row_number() OVER (PARTITION BY event_id ORDER BY added_at, user_id) AS n
-			FROM event_attendees WHERE event_id = ANY($1::uuid[]) AND user_id IS NOT NULL AND response <> 'declined') g
+	guests, err := queryRows(ctx, db, "MemberGuestsOf", `SELECT event_id, user_id, response, responded_at FROM (
+			SELECT event_id, user_id, response, responded_at, row_number() OVER (PARTITION BY event_id ORDER BY added_at, user_id) AS n
+			FROM event_attendees WHERE event_id = ANY($1::uuid[]) AND user_id IS NOT NULL) g
 		WHERE n <= $2 ORDER BY event_id, n`,
-		func(r *sql.Rows) ([2]uuid.UUID, error) {
-			var p [2]uuid.UUID
-			return p, r.Scan(&p[0], &p[1])
+		func(r *sql.Rows) (Attendee, error) {
+			var a Attendee
+			var user uuid.UUID
+			var responded sql.NullTime
+			err := r.Scan(&a.EventID, &user, &a.Response, &responded)
+			a.UserID, a.RespondedAt = &user, utcOrNil(responded)
+			return a, err
 		}, uuidArray(events), perEvent)
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range pairs {
-		out[p[0]] = append(out[p[0]], p[1])
+	for _, g := range guests {
+		out[g.EventID] = append(out[g.EventID], g)
 	}
 	return out, nil
 }

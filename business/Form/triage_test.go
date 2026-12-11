@@ -32,14 +32,16 @@ func TestASentFormsTaskWaitsInTriage(t *testing.T) {
 	saved := struct {
 		make   func(context.Context, *userModels.UserInfo, uuid.UUID, taskWriter.NewTask) (uuid.UUID, error)
 		arrive func(context.Context, string, uuid.UUID, uuid.UUID, triageBusiness.Source, triageBusiness.Requester) bool
-		record func(context.Context, uuid.UUID, *uuid.UUID, *uuid.UUID, []byte) (uuid.UUID, error)
-		count  func(context.Context, uuid.UUID, time.Time) (int, error)
+		claim  func(context.Context, uuid.UUID, time.Time, int, []byte) (uuid.UUID, bool, error)
+		keep   func(context.Context, uuid.UUID, *uuid.UUID, *uuid.UUID, []byte) error
 		tell   func(context.Context, map[string]interface{})
-	}{makeTask, arriveInTriage, recordSubmission, countSince, tellRules}
+	}{makeTask, arriveInTriage, claimSubmission, keepSubmission, tellRules}
 	t.Cleanup(func() {
-		makeTask, arriveInTriage, recordSubmission, countSince, tellRules = saved.make, saved.arrive, saved.record, saved.count, saved.tell
+		makeTask, arriveInTriage, claimSubmission, keepSubmission, tellRules = saved.make, saved.arrive, saved.claim, saved.keep, saved.tell
 	})
-	countSince = func(context.Context, uuid.UUID, time.Time) (int, error) { return 0, nil }
+	claimSubmission = func(context.Context, uuid.UUID, time.Time, int, []byte) (uuid.UUID, bool, error) {
+		return uuid.New(), true, nil
+	}
 	makeTask = func(context.Context, *userModels.UserInfo, uuid.UUID, taskWriter.NewTask) (uuid.UUID, error) {
 		return made, nil
 	}
@@ -47,9 +49,7 @@ func TestASentFormsTaskWaitsInTriage(t *testing.T) {
 		got = append(got, held{project, task, src, from})
 		return len(got) == 1
 	}
-	recordSubmission = func(context.Context, uuid.UUID, *uuid.UUID, *uuid.UUID, []byte) (uuid.UUID, error) {
-		return uuid.New(), nil
-	}
+	keepSubmission = func(context.Context, uuid.UUID, *uuid.UUID, *uuid.UUID, []byte) error { return nil }
 	told := make(chan struct{}, 2)
 	tellRules = func(context.Context, map[string]interface{}) { told <- struct{}{} }
 	send := func(answers map[string]any) error {

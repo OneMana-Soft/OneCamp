@@ -9,10 +9,7 @@ package business
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphModels "github.com/akashc777/OneCamp/models/dgraph/Activity"
@@ -20,15 +17,8 @@ import (
 	"github.com/google/uuid"
 )
 
-const (
-	// priorityLetsGoAfter is how long an ask stays in Priority unanswered.
-	priorityLetsGoAfter = 7 * 24 * time.Hour
-	// maxDismissKeys is the most keys one dismissal takes: a page of the
-	// feed's collapsed echoes is far fewer.
-	maxDismissKeys = 20
-	// maxKeyBytes is inbox_marks.item_key's limit.
-	maxKeyBytes = 200
-)
+// priorityLetsGoAfter is how long an ask stays in Priority unanswered.
+const priorityLetsGoAfter = 7 * 24 * time.Hour
 
 // ErrBadKey is a dismissal that names no Priority item: no keys, too many,
 // or one that isn't a key the feed sends.
@@ -68,18 +58,11 @@ func itemKey(item *dgraphModels.UnifiedActivityItem) string {
 }
 
 // checkKeys refuses (ErrBadKey) a dismissal of no keys, of more than
-// maxDismissKeys, or of a key that isn't one itemKey makes.
+// helpers.MaxFeedItemKeys, or of a key that isn't one itemKey makes: the
+// check a snooze's keys get too (helpers.ValidFeedItemKeys).
 func checkKeys(keys []string) error {
-	if len(keys) == 0 || len(keys) > maxDismissKeys {
+	if !helpers.ValidFeedItemKeys(keys) {
 		return ErrBadKey
-	}
-	for _, k := range keys {
-		kind, id, ok := strings.Cut(k, "|id|")
-		if !ok || id == "" || len(k) > maxKeyBytes || !utf8.ValidString(k) ||
-			strings.IndexFunc(k, unicode.IsControl) >= 0 ||
-			(kind != "MENTION" && kind != "COMMENT" && kind != "NOTICE") {
-			return ErrBadKey
-		}
 	}
 	return nil
 }
@@ -137,12 +120,14 @@ func clearFromPriority(items []dgraphModels.UnifiedActivityItem, dismissed map[s
 		if it.Priority != PriorityHigh {
 			continue
 		}
-		if at := parseActivityTime(it.Time); !at.IsZero() && now.Sub(at) > priorityLetsGoAfter {
+		// A task that stands so now (PriorityWhy, raiseStanding) is live, not
+		// an ask: the week doesn't let go of it, the task does.
+		if at := parseActivityTime(it.Time); it.PriorityWhy == "" && !at.IsZero() && now.Sub(at) > priorityLetsGoAfter {
 			it.Priority = PriorityNormal
 			continue
 		}
 		if it.Key != "" && dismissed[it.Key] {
-			it.Priority, it.Dismissed = PriorityNormal, true
+			it.Priority, it.Dismissed, it.PriorityWhy = PriorityNormal, true, ""
 		}
 	}
 }

@@ -74,6 +74,10 @@ const (
 	KindTeam    = "team"
 	// KindTranscript is a line said in a call.
 	KindTranscript = "transcript"
+	// KindTable is a table, KindRow one of its rows (business/DataTable
+	// searchEntries.go).
+	KindTable = "table"
+	KindRow   = "row"
 )
 
 // source is one index as the engine reads it.
@@ -295,6 +299,27 @@ var sources = []source{
 		prefix: []string{"event_title"}, prefixBoost: 10,
 		title:  []string{"event_title"},
 		fields: map[string][]string{fieldFrom: {"event_organiser_id"}, inProject: {"event_project_id"}},
+		dates:  map[string]string{"created": "created_date", "updated": updatedQueried},
+	},
+	{
+		index: openSearchStruct.TABLE_INDEX, kind: KindTable,
+		// The table's creator, and everyone while it is shown to the
+		// workspace; an admin, every table (readableTables.go tableReach).
+		reach:  tableReach("table_public", "table_created_by"),
+		text:   fixed("table_name^5", "table_description"),
+		prefix: []string{"table_name"}, prefixBoost: 10,
+		title:  []string{"table_name"},
+		fields: map[string][]string{fieldFrom: {"table_created_by"}},
+		dates:  map[string]string{"created": "created_date", "updated": updatedQueried},
+	},
+	{
+		index: openSearchStruct.TABLE_ROW_INDEX, kind: KindRow,
+		// Its table's: who finds the table finds its rows.
+		reach:  tableReach("row_table_public", "row_table_created_by"),
+		text:   fixed("row_title^5", "row_text"),
+		prefix: []string{"row_title"}, prefixBoost: 10,
+		title:  []string{"row_title"},
+		fields: map[string][]string{fieldFrom: {"row_created_by_user_id"}},
 		dates:  map[string]string{"created": "created_date", "updated": updatedQueried},
 	},
 	{

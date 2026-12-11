@@ -98,9 +98,10 @@ func pinnable(ref conversationBusiness.Ref) bool {
 	return false
 }
 
-// mayPin is whether a decision on a conversation lets its holder pin there:
-// they post in it, and it isn't archived. Pure.
-func mayPin(d accessDecision) bool {
+// MayPin is whether a decision on a conversation lets its holder pin there:
+// they post in it, and it isn't archived. Pure. The one pin rule: a
+// conversation's tabs (business/ConversationTab) are added by it too.
+func MayPin(d accessDecision) bool {
 	return d.Level >= conversationBusiness.LevelPost && !d.Archived
 }
 
@@ -116,7 +117,7 @@ func List(ctx context.Context, who *userModels.UserInfo, ref conversationBusines
 	if err != nil {
 		return Pins{}, err
 	}
-	out := Pins{Pins: []Pin{}, CanPin: mayPin(d), Max: Max}
+	out := Pins{Pins: []Pin{}, CanPin: MayPin(d), Max: Max}
 	rows, err := listPins(ctx, ref.Kind, ref.ID, Max)
 	if err != nil || len(rows) == 0 {
 		return out, err
@@ -214,7 +215,7 @@ func Set(ctx context.Context, who *userModels.UserInfo, ref conversationBusiness
 	if err != nil {
 		return err
 	}
-	if !mayPin(d) {
+	if !MayPin(d) {
 		return cantPin(ref, d)
 	}
 	me, err := uuid.Parse(who.UserDgraphInfo.Uuid)

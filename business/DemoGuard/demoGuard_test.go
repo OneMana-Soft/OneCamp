@@ -139,7 +139,7 @@ func TestTheSeederRecordsWhenItFinished(t *testing.T) {
 // without Docker.
 func TestEveryArchiveAndDeleteAsksFirst(t *testing.T) {
 	for file, act := range map[string]string{
-		"controllers/Channel/channelController.go": "business.UpdateChannelInfo(ctx, &updateChannelNameInfo, channelUUID)",
+		"business/Channel/buttons.go":              "UpdateChannelInfo(ctx, &change, channelUUID)", // the save button and /archive
 		"controllers/Project/projectController.go": "business.ArchiveProjectByProjectUUID(ctx, projectUUID, dgraphProjectInfo)",
 		"controllers/Team/teamController.go":       "business.ArchiveTeamByTeamUUID(ctx, teamUUID, dgraphTeam)",
 	} {
@@ -159,7 +159,28 @@ func TestEveryArchiveAndDeleteAsksFirst(t *testing.T) {
 			t.Errorf("%s: archives or deletes without asking demoGuard.KeepsFromVisitor first", file)
 			continue
 		}
-		if !regexp.MustCompile(`"code":\s*"demo"`).MatchString(before[guard:]) {
+		said := before[guard:]
+		if file == "business/Channel/buttons.go" {
+			// Change refuses with ErrDemoSeeded; the save button's route words
+			// it (and /archive replies with its message).
+			if !strings.Contains(said, "ErrDemoSeeded") {
+				t.Errorf("%s: the demo guard's refusal is not ErrDemoSeeded", file)
+			}
+			ctl, err := os.ReadFile(filepath.Join("..", "..", "controllers", "Channel", "channelController.go"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := string(ctl)
+			at := strings.Index(c, "case errors.Is(err, business.ErrDemoSeeded):")
+			if at < 0 {
+				t.Fatalf("controllers/Channel/channelController.go no longer answers business.ErrDemoSeeded; update this test with where it went")
+			}
+			said = c[at:]
+			if next := strings.Index(said[1:], "\tcase "); next >= 0 {
+				said = said[:next+1]
+			}
+		}
+		if !regexp.MustCompile(`"code":\s*"demo"`).MatchString(said) {
 			t.Errorf("%s: the refusal does not say code \"demo\", which the app words as the demo's", file)
 		}
 	}

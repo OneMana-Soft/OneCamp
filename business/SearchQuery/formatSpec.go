@@ -6,6 +6,11 @@ package business
 // someone never shows them the names its owner saw. A value they may not see
 // is written as (hidden); the compilers leave it out for them anyway.
 //
+// One path: ForReader first makes the spec as the reader reads it (each value
+// that points at something relabelled as they read it, or (hidden) with no
+// id), then writes that same spec as text, so a spec and its text sent to a
+// reader can never disagree, and neither carries what its saver saw.
+//
 // The spec becomes a syntax tree, which the canonical formatter writes, so a
 // formatted spec reads back as the same spec.
 
@@ -20,12 +25,44 @@ import (
 // hidden is a value the reader may not see.
 const hidden = "(hidden)"
 
-// Format is spec as text for who.
+// hiddenValue is a value the reader may not see, as ForReader gives it: the
+// word, and nothing of what it pointed at.
+var hiddenValue = querySpec.Value{Label: hidden}
+
+// Format is spec as text for who: ForReader's text.
 func Format(ctx context.Context, who Asker, spec querySpec.Spec) string {
+	_, text := ForReader(ctx, who, spec)
+	return text
+}
+
+// ForReader is spec as who reads it, and its text, written from that same
+// spec: every value that points at something carries its label as who reads
+// it now, and one they may not see is (hidden), with no id; a list's field
+// they may not see is (hidden) too. What a saved search shows its reader is
+// only this, never the labels or ids its saver's tree keeps; it still runs as
+// kept, inside the reader's own reach. spec itself is never changed.
+func ForReader(ctx context.Context, who Asker, spec querySpec.Spec) (querySpec.Spec, string) {
 	fm := &formatter{ctx: ctx, who: who, scope: spec.Scope}
 	if provider, ok := Fields.scopeFields(spec.Scope.Kind); ok {
 		fm.custom, _ = provider.Fields(ctx, who, spec.Scope)
 	}
+	shown := spec
+	if spec.Filter != nil {
+		f := fm.shown(*spec.Filter)
+		shown.Filter = &f
+	}
+	if spec.Sorts != nil {
+		shown.Sorts = make([]querySpec.Sort, len(spec.Sorts))
+		for i, s := range spec.Sorts {
+			s.Field = fm.shownField(s.Field)
+			shown.Sorts[i] = s
+		}
+	}
+	return shown, fm.text(shown)
+}
+
+// text is a spec ForReader made, as text.
+func (fm *formatter) text(spec querySpec.Spec) string {
 	var syn Syntax
 	if spec.Filter != nil {
 		syn.Root = fm.node(*spec.Filter)
@@ -63,25 +100,72 @@ func (fm *formatter) field(id string) (*Field, string, bool) {
 	return nil, id, false
 }
 
-// values are a condition's values as the reader reads them.
-func (fm *formatter) values(f *Field, vs []querySpec.Value) []string {
+// shownField is a field's id as the reader reads it: a list's own field they
+// may not see is (hidden); every other id is the registry's, the same for all.
+func (fm *formatter) shownField(id string) string {
+	if f, _, _ := fm.field(id); f == nil && strings.HasPrefix(id, "field:") {
+		return hidden
+	}
+	return id
+}
+
+// shown is a condition (or a group of them) as the reader reads it, built
+// anew, so the spec it came from is left as it was. Every value of a field
+// the reader may not see is hidden too.
+func (fm *formatter) shown(f querySpec.Filter) querySpec.Filter {
+	if f.Filters != nil {
+		kids := make([]querySpec.Filter, len(f.Filters))
+		for i, g := range f.Filters {
+			kids[i] = fm.shown(g)
+		}
+		f.Filters = kids
+	}
+	f.Field = fm.shownField(f.Field)
+	if f.Values != nil {
+		field, _, _ := fm.field(f.Field)
+		vs := make([]querySpec.Value, len(f.Values))
+		for i, v := range f.Values {
+			vs[i] = hiddenValue
+			if f.Field != hidden {
+				vs[i] = fm.shownValue(field, v)
+			}
+		}
+		f.Values = vs
+	}
+	return f
+}
+
+// shownValue is a value as the reader reads it: one that points at something
+// carries its label as they read it now, or, when they may not see it,
+// becomes hiddenValue. Any other value is the same for every reader.
+func (fm *formatter) shownValue(f *Field, v querySpec.Value) querySpec.Value {
+	if v.ID == "" {
+		return v
+	}
+	if f != nil && f.Label != nil {
+		if label, ok := f.Label(fm.ctx, fm.who, fm.scope, v); ok && label != "" {
+			v.Label = label
+			return v
+		}
+	}
+	return hiddenValue
+}
+
+// valueTexts are a shown condition's values as text.
+func valueTexts(vs []querySpec.Value) []string {
 	out := make([]string, 0, len(vs))
 	for _, v := range vs {
-		out = append(out, fm.value(f, v))
+		out = append(out, valueText(v))
 	}
 	return out
 }
 
-func (fm *formatter) value(f *Field, v querySpec.Value) string {
+// valueText is a shown value as text: one that points at something (or did,
+// and is hidden from the reader) is its label.
+func valueText(v querySpec.Value) string {
 	switch {
-	case v.ID != "":
-		if f == nil || f.Label == nil {
-			return hidden
-		}
-		if label, ok := f.Label(fm.ctx, fm.who, fm.scope, v); ok {
-			return label
-		}
-		return hidden
+	case v.ID != "" || v == hiddenValue:
+		return v.Label
 	case v.Number != nil:
 		return strconv.FormatFloat(*v.Number, 'f', -1, 64)
 	case v.Relative != "":
@@ -165,8 +249,8 @@ func (fm *formatter) node(f querySpec.Filter) *Node {
 		}
 		return &Node{Kind: f.Op, Children: kids}
 	}
-	field, name, quoted := fm.field(f.Field)
-	values := fm.values(field, f.Values)
+	_, name, quoted := fm.field(f.Field)
+	values := valueTexts(f.Values)
 	if f.Field == "text" && len(values) == 1 && (f.Operator == querySpec.OperatorContains || f.Operator == querySpec.OperatorNotContains) {
 		word := &Node{Kind: NodeWord, Text: values[0]}
 		if needsQuote(values[0]) || Parse(values[0]).Root == nil || Parse(values[0]).Root.Kind != NodeWord {

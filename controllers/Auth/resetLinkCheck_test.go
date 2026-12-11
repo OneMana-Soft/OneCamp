@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -28,8 +29,17 @@ func TestAResetLinkIsCheckedBeforeTheForm(t *testing.T) {
 		CheckResetLink(rec, httptest.NewRequest(http.MethodPost, "/auth/reset-password/check", bytes.NewBufferString(body)))
 		return rec.Code, rec.Body.String()
 	}
-	if code, body := ask(`{"token":"good"}`); code != http.StatusOK || !strings.Contains(body, `"valid": true`) {
+	if code, body := ask(`{"token":"good"}`); code != http.StatusOK {
 		t.Errorf("a good link: %d %s", code, body)
+	} else {
+		var got struct {
+			Data struct {
+				Valid bool `json:"valid"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(body), &got); err != nil || !got.Data.Valid {
+			t.Errorf("a good link: %d %s", code, body)
+		}
 	}
 	for _, body := range []string{`{"token":"made-up"}`, `{"token":""}`, `not json`} {
 		if code, out := ask(body); code != http.StatusBadRequest || !strings.Contains(out, `"reset_link_invalid"`) {

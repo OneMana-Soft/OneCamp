@@ -5,6 +5,7 @@ import (
 	"time"
 
 	weekHours "github.com/akashc777/OneCamp/business/WeekHours"
+	emailQueueModels "github.com/akashc777/OneCamp/models/postgres/NotificationEmailQueue"
 	prefModels "github.com/akashc777/OneCamp/models/postgres/UserNotificationPreference"
 )
 
@@ -211,5 +212,54 @@ func TestDeliveryTimeAfterAFarFocusEnd(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("deliveryTime hasn't answered in 5 s")
+	}
+}
+
+// At the claim the worker asks again of the person (stillWanted): removed
+// since, email off or the kind's switch off (the same switch the enqueue
+// asked, eventEnabledForPref) closes the row, saying why; no settings row is
+// the defaults, every switch on; a kind with no switch goes while email is on.
+func TestTheClaimAsksAgainOfThePerson(t *testing.T) {
+	on := func() *prefModels.UserNotificationPreference {
+		return &prefModels.UserNotificationPreference{EmailEnabled: true, EmailMentions: true, EmailDMs: true, EmailTaskAssigned: true,
+			EmailTaskStatus: true, EmailComments: true, EmailCalls: true, EmailCalendarInvites: true, EmailCalendarChanges: true,
+			EmailCalendarAnswers: true, EmailCalendarRecaps: true, EmailChannelInvites: true}
+	}
+	off := func(change func(*prefModels.UserNotificationPreference)) *prefModels.UserNotificationPreference {
+		p := on()
+		change(p)
+		return p
+	}
+	allOff := &prefModels.UserNotificationPreference{EmailEnabled: true}
+	for _, c := range []struct {
+		name string
+		kind EventType
+		to   emailQueueModels.Recipient
+		want string
+	}{
+		{"every switch on", EventChatDM, emailQueueModels.Recipient{Prefs: on()}, ""},
+		{"no settings row: the defaults", EventChatDM, emailQueueModels.Recipient{}, ""},
+		{"removed", EventChatDM, emailQueueModels.Recipient{Removed: true, Prefs: on()}, whyRemoved},
+		{"removed, with no settings row", EventTaskAssigned, emailQueueModels.Recipient{Removed: true}, whyRemoved},
+		{"email off", EventTaskAssigned, emailQueueModels.Recipient{Prefs: off(func(p *prefModels.UserNotificationPreference) { p.EmailEnabled = false })}, whyEmailOff},
+		{"DMs off", EventChatDM, emailQueueModels.Recipient{Prefs: off(func(p *prefModels.UserNotificationPreference) { p.EmailDMs = false })}, whyKindOff},
+		{"DMs off, a mention", EventChannelMention, emailQueueModels.Recipient{Prefs: off(func(p *prefModels.UserNotificationPreference) { p.EmailDMs = false })}, ""},
+		{"comments off, a proposal", EventDocProposal, emailQueueModels.Recipient{Prefs: off(func(p *prefModels.UserNotificationPreference) { p.EmailComments = false })}, whyKindOff},
+		{"tasks off, an SLA alert", EventTaskSLA, emailQueueModels.Recipient{Prefs: off(func(p *prefModels.UserNotificationPreference) { p.EmailTaskAssigned = false })}, whyKindOff},
+		{"every switch off, a kind with none", EventCalendarReminder, emailQueueModels.Recipient{Prefs: allOff}, ""},
+		{"email off, a reminder they asked for", EventCalendarReminder, emailQueueModels.Recipient{Requested: true, Prefs: off(func(p *prefModels.UserNotificationPreference) { p.EmailEnabled = false })}, ""},
+		{"tasks off, an email they asked for", EventTaskAssigned, emailQueueModels.Recipient{Requested: true, Prefs: off(func(p *prefModels.UserNotificationPreference) { p.EmailTaskAssigned = false })}, ""},
+		{"removed, a reminder they asked for", EventCalendarReminder, emailQueueModels.Recipient{Removed: true, Requested: true, Prefs: on()}, whyRemoved},
+		{"settings unreadable", EventChatDM, emailQueueModels.Recipient{Unreadable: true}, whyUnreadable},
+		{"settings unreadable, a reminder they asked for", EventCalendarReminder, emailQueueModels.Recipient{Unreadable: true, Requested: true}, whyUnreadable},
+		{"removed, settings unreadable", EventChatDM, emailQueueModels.Recipient{Removed: true, Unreadable: true}, whyRemoved},
+	} {
+		// A retry (attempts > 0) is asked the same as the first try.
+		for _, tries := range []int{0, 2} {
+			got := stillWanted(&emailQueueModels.QueueItem{EventType: string(c.kind), Attempts: tries, To: c.to})
+			if want := map[bool]string{true: "", false: "suppressed: " + c.want}[c.want == ""]; got != want {
+				t.Errorf("%s, after %d tries: the claim says %q, want %q", c.name, tries, got, want)
+			}
+		}
 	}
 }

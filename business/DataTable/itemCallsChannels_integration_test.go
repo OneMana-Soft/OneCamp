@@ -220,6 +220,16 @@ func TestCallAndChannelLinksAreNamedForTheirReader(t *testing.T) {
 		}
 	})
 
+	t.Run("an agent asked by Bo names only what both may open", func(t *testing.T) {
+		a := read(AlsoFor(ctx, bo), &maya)
+		if got := show(a[chField.Id.String()]); got != "channel:hidden | channel:general | channel:launch | channel:hidden" {
+			t.Errorf("for Bo, the agent reads channels %s", got)
+		}
+		if got := show(a[callField.Id.String()]); !strings.HasPrefix(got, "call:hidden | call:Call in #general") {
+			t.Errorf("for Bo, the agent reads calls %s", got)
+		}
+	})
+
 	t.Run("a link of a kind the field doesn't take is refused", func(t *testing.T) {
 		for f, wrong := range map[*model.Field]map[string]any{chField: ref("call", reorg), callField: ref("channel", channels["general"]), anyField: ref("meeting", uuid.NewString())} {
 			if _, err := UpdateRow(ctx, tb.Id, row.Id, RowInput{Values: map[string]interface{}{f.Id.String(): []any{wrong}}}, maya); err == nil {

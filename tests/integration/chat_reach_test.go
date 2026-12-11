@@ -111,13 +111,21 @@ func newReachWorld(t *testing.T) *reachWorld {
 		}
 		node := map[string]any{"uid": "_:" + name, "dgraph.type": "User", "user_uuid": id.String(), "user_name": name,
 			"user_deleted_at": liveAt}
+		// Jonas, Sam and Scout each have a device connected, as the broker's
+		// connect event records it (H2-E1: presence is a set in Redis, not a
+		// count in the graph); Sam has set himself offline.
 		switch name {
 		case "jonas":
-			node["user_device_connected"], node["user_status"] = 1, "online"
+			node["user_status"] = "online"
 		case "sam":
-			node["user_device_connected"], node["user_status"] = 1, "offline"
+			node["user_status"] = "offline"
 		case "scout":
-			node["user_device_connected"], node["is_bot"] = 1, true
+			node["is_bot"] = true
+		}
+		if name == "jonas" || name == "sam" || name == "scout" {
+			if _, err := userDomain.ConnectDevice(ctx, id.String(), name+"-laptop"); err != nil {
+				t.Fatalf("%s's device: %v", name, err)
+			}
 		}
 		nodes = append(nodes, node)
 	}

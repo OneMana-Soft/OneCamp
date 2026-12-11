@@ -46,7 +46,8 @@ func TestASavedViewDeletedIsKeptWithWhoAndWhen(t *testing.T) {
 		return &info
 	}
 	asAda, asMaya := as("ada"), as("maya")
-	scope := "project:" + uuid.NewString()
+	// My Tasks: a list every member has, so no project need be made.
+	scope := "mine"
 
 	type view struct {
 		ID    string          `json:"id"`

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"time"
 
+	approvalsDomain "github.com/akashc777/OneCamp/domain/Approvals"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/models/pgexec"
 	softDelete "github.com/akashc777/OneCamp/models/postgres/SoftDelete"
@@ -19,13 +20,16 @@ import (
 
 // StatusRule is what moving a task into one of a project's statuses takes.
 type StatusRule struct {
-	ProjectID       uuid.UUID `json:"project_id"`
-	Status          string    `json:"status"`
-	Who             string    `json:"who"`
-	People          []string  `json:"people"`
-	Required        []string  `json:"required"`
-	Approvers       []string  `json:"approvers"`
-	ApprovalsNeeded int       `json:"approvals_needed"`
+	ProjectID uuid.UUID `json:"project_id"`
+	Status    string    `json:"status"`
+	Who       string    `json:"who"`
+	People    []string  `json:"people"`
+	// Roles: with Who "roles", the roles that may (a built-in role's name or
+	// a custom role's id), beside the project's admins.
+	Roles           []string `json:"roles"`
+	Required        []string `json:"required"`
+	Approvers       []string `json:"approvers"`
+	ApprovalsNeeded int      `json:"approvals_needed"`
 	// Client: the project's clients must approve too, through its links.
 	Client    bool      `json:"client"`
 	UpdatedBy uuid.UUID `json:"updated_by"`
@@ -39,15 +43,15 @@ func (r *StatusRule) WantsApproval() bool { return len(r.Approvers) > 0 || r.Cli
 // A rule's columns. Its arrays come as their text ({a,b}), which scanRule's
 // pq.StringArray reads however the row is read: in a pgexec.Batch pgx hands
 // it an array in binary, which it can't read, and the read ran again alone.
-const ruleColumns = `project_id, status, who, people::text, required::text, approvers::text, approvals_needed, client, updated_by, updated_at`
+const ruleColumns = `project_id, status, who, people::text, required::text, approvers::text, approvals_needed, client, updated_by, updated_at, roles::text`
 
 func scanRule(s pgexec.Row) (*StatusRule, error) {
 	var r StatusRule
-	var people, required, approvers pq.StringArray
-	if err := s.Scan(&r.ProjectID, &r.Status, &r.Who, &people, &required, &approvers, &r.ApprovalsNeeded, &r.Client, &r.UpdatedBy, &r.UpdatedAt); err != nil {
+	var people, required, approvers, roles pq.StringArray
+	if err := s.Scan(&r.ProjectID, &r.Status, &r.Who, &people, &required, &approvers, &r.ApprovalsNeeded, &r.Client, &r.UpdatedBy, &r.UpdatedAt, &roles); err != nil {
 		return nil, err
 	}
-	r.People, r.Required, r.Approvers = helpers.NonNil(people), helpers.NonNil(required), helpers.NonNil(approvers)
+	r.People, r.Required, r.Approvers, r.Roles = helpers.NonNil(people), helpers.NonNil(required), helpers.NonNil(approvers), helpers.NonNil(roles)
 	return &r, nil
 }
 
@@ -102,12 +106,12 @@ func CountRules(ctx context.Context, projectID uuid.UUID) (int, error) {
 // (DeleteRule) comes back, live, with what it now says.
 func PutRule(ctx context.Context, r *StatusRule) error {
 	_, err := pgexec.Exec(ctx,
-		`INSERT INTO status_rules (project_id, status, who, people, required, approvers, approvals_needed, client, updated_by, updated_at)
-		 VALUES ($1, $2, $3, $4::uuid[], $5, $6::uuid[], $7, $8, $9, NOW())
+		`INSERT INTO status_rules (project_id, status, who, people, required, approvers, approvals_needed, client, updated_by, updated_at, roles)
+		 VALUES ($1, $2, $3, $4::uuid[], $5, $6::uuid[], $7, $8, $9, NOW(), $10)
 		 ON CONFLICT (project_id, status) DO UPDATE SET who = EXCLUDED.who, people = EXCLUDED.people, required = EXCLUDED.required,
 		   approvers = EXCLUDED.approvers, approvals_needed = EXCLUDED.approvals_needed, client = EXCLUDED.client,
-		   updated_by = EXCLUDED.updated_by, updated_at = NOW(), deleted_at = NULL, deleted_by = NULL`,
-		r.ProjectID, r.Status, r.Who, pq.Array(r.People), pq.Array(r.Required), pq.Array(r.Approvers), r.ApprovalsNeeded, r.Client, r.UpdatedBy)
+		   updated_by = EXCLUDED.updated_by, updated_at = NOW(), deleted_at = NULL, deleted_by = NULL, roles = EXCLUDED.roles`,
+		r.ProjectID, r.Status, r.Who, pq.Array(r.People), pq.Array(r.Required), pq.Array(r.Approvers), r.ApprovalsNeeded, r.Client, r.UpdatedBy, pq.Array(helpers.NonNil(r.Roles)))
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "models/Approvals PutRule: %+v", err)
 	}
@@ -229,17 +233,8 @@ func Request(ctx context.Context, a *Approval) (*Approval, bool, error) {
 // Open opens a request about any item, or answers the one already open for
 // it (created false): one open request per item.
 func Open(ctx context.Context, a *Approval) (*Approval, bool, error) {
-	if a.ID == uuid.Nil {
-		a.ID = uuid.New()
-	}
-	if a.ResourceKind == "" {
-		a.ResourceKind, a.ResourceID = KindTask, a.TaskID.String()
-	}
-	n, err := pgexec.Exec(ctx,
-		`INSERT INTO approvals (id, resource_kind, resource_id, project_id, task_id, to_status, ask, due_at, requested_by, approvers, needed, client_grants)
-		 VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8, $9, $10::uuid[], $11, $12::uuid[]) ON CONFLICT DO NOTHING`,
-		a.ID, a.ResourceKind, a.ResourceID, nilUUID(a.ProjectID), nilUUID(a.TaskID), a.ToStatus, a.Ask, a.DueAt, a.RequestedBy,
-		pq.Array(helpers.NonNil(a.Approvers)), a.Needed, pq.Array(helpers.NonNil(a.ClientGrants)))
+	a.State, a.DecidedAt = Pending, nil
+	n, err := insertApproval(ctx, a)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "models/Approvals Open: %+v", err)
 		return nil, false, err
@@ -253,6 +248,24 @@ func Open(ctx context.Context, a *Approval) (*Approval, bool, error) {
 }
 
 // nilUUID is NULL for the zero id: a doc's request has no project or task.
+// insertApproval is the one way a request is made: open (Open), or settled
+// by the client's answer that opened it (OpenDecided). A settled one's
+// decided_at is the statement's NOW(), as its created_at is: one DB
+// timestamp, the marker approvalsDomain.AskedSQL leaves out.
+func insertApproval(ctx context.Context, a *Approval) (int64, error) {
+	if a.ID == uuid.Nil {
+		a.ID = uuid.New()
+	}
+	if a.ResourceKind == "" {
+		a.ResourceKind, a.ResourceID = KindTask, a.TaskID.String()
+	}
+	return pgexec.Exec(ctx,
+		`INSERT INTO approvals (id, resource_kind, resource_id, project_id, task_id, to_status, ask, due_at, requested_by, approvers, needed, client_grants, state, decided_at)
+		 VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8, $9, $10::uuid[], $11, $12::uuid[], $13, CASE WHEN $14::bool THEN NOW() END) ON CONFLICT DO NOTHING`,
+		a.ID, a.ResourceKind, a.ResourceID, nilUUID(a.ProjectID), nilUUID(a.TaskID), a.ToStatus, a.Ask, a.DueAt, a.RequestedBy,
+		pq.Array(helpers.NonNil(a.Approvers)), a.Needed, pq.Array(helpers.NonNil(a.ClientGrants)), a.State, a.State != Pending)
+}
+
 func nilUUID(id uuid.UUID) any {
 	if id == uuid.Nil {
 		return nil
@@ -316,7 +329,7 @@ func PendingForTasks(ctx context.Context, taskIDs []uuid.UUID) ([]*Approval, err
 const pendingForTasksSQL = `SELECT ` + approvalColumns + ` FROM approvals
 		WHERE resource_kind = $1 AND task_id = ANY($2) AND state = 'pending'`
 
-// LatestFor is a task's newest request, open or not.
+// LatestFor is a task's request the approvals view shows (LatestForItem).
 func LatestFor(ctx context.Context, taskID uuid.UUID) (*Approval, error) {
 	return LatestForItem(ctx, KindTask, taskID.String())
 }
@@ -327,10 +340,16 @@ func PendingForItem(ctx context.Context, kind, id string) (*Approval, error) {
 		WHERE resource_kind = $1 AND COALESCE(resource_id, task_id::text) = $2 AND state = 'pending'`, kind, id)
 }
 
-// LatestForItem is an item's newest request, open or not.
+// LatestForItem is an item's open request, else the one decided last, of
+// the requests someone asked (approvalsDomain.AskedSQL). A link's answer
+// that no open request names is a request settled as it opens, kept in the
+// one ledger; nobody asked it, so the team's approvals view never shows it
+// (store audit F3, CR-783 F1), and the client's verdict shows in the task
+// panel (LatestClientVerdicts).
 func LatestForItem(ctx context.Context, kind, id string) (*Approval, error) {
 	return one(ctx, `SELECT `+approvalColumns+` FROM approvals
-		WHERE resource_kind = $1 AND COALESCE(resource_id, task_id::text) = $2 ORDER BY created_at DESC LIMIT 1`, kind, id)
+		WHERE resource_kind = $1 AND COALESCE(resource_id, task_id::text) = $2 AND `+approvalsDomain.AskedSQL+`
+		ORDER BY state = 'pending' DESC, COALESCE(decided_at, created_at) DESC, created_at DESC LIMIT 1`, kind, id)
 }
 
 // Decider is who answers: a member (User), or a client through one of the
@@ -364,11 +383,7 @@ func DecideAs(ctx context.Context, id uuid.UUID, by Decider, verdict, comment st
 			return err
 		}
 		if by.Grant != uuid.Nil {
-			_, err = pgexec.Exec(ctx,
-				`INSERT INTO approval_decisions (approval_id, grant_id, name, verdict, comment, body_hash, version) VALUES ($1, $2, $3, $4, $5, $6, $7)
-				 ON CONFLICT (approval_id, grant_id) WHERE grant_id IS NOT NULL DO UPDATE SET name = EXCLUDED.name, verdict = EXCLUDED.verdict,
-				 comment = EXCLUDED.comment, body_hash = EXCLUDED.body_hash, version = EXCLUDED.version, decided_at = NOW()`,
-				id, by.Grant, by.Name, verdict, comment, by.BodyHash, by.Version)
+			_, err = pgexec.Exec(ctx, grantDecisionSQL, id, by.Grant, by.Name, verdict, comment, by.BodyHash, by.Version)
 			return err
 		}
 		_, err = pgexec.Exec(ctx,

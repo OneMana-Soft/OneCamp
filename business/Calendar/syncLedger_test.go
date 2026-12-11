@@ -39,7 +39,7 @@ func TestASyncLedgerRowCarriesOnlyLinkMetadataAndCounts(t *testing.T) {
 		got = append(got, k)
 	}
 	slices.Sort(got)
-	want := []string{"account", "dead_sends", "error_class", "id", "last_synced_at", "person", "provider", "refusals", "stale_since", "state"}
+	want := []string{"account", "dead_sends", "error_class", "id", "last_synced_at", "open_conflicts", "person", "provider", "refusals", "stale_since", "state"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("a ledger row's keys are %v, want %v: %s", got, want, raw)
 	}

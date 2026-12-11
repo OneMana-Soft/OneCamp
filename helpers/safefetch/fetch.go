@@ -41,6 +41,23 @@ type Options struct {
 	// Accept and UserAgent are sent as those headers.
 	Accept    string
 	UserAgent string
+	// WebPortsOnly keeps the fetch, and every redirect it follows, to the
+	// web's own ports, 80 and 443: a link someone pasted into a message is a
+	// page, never a service beside one (chat P4). Without it 8080 and 8443
+	// are allowed too.
+	WebPortsOnly bool
+}
+
+// webPort reports whether u's port, as written or by its scheme, is 80 or
+// 443. Pure.
+func webPort(u *url.URL) bool {
+	switch u.Port() {
+	case "":
+		return true
+	case "80", "443":
+		return true
+	}
+	return false
 }
 
 func (o Options) withDefaults() Options {
@@ -174,7 +191,7 @@ func checkHost(raw string, p Policy) (target, string, error) {
 		return target{}, "", ErrHost
 	}
 	if ascii == "metadata" {
-		return target{}, "", ErrHost
+		return target{}, "", noOnes{ErrHost}
 	}
 	// The names below only mean something inside a network, which is exactly
 	// what an operator allowed with PrivateNetwork; what they resolve to is
@@ -211,7 +228,7 @@ func literalHost(host string, p Policy) (t target, written string, isAddress boo
 		}
 	}
 	if !p.addrAllowed(a) {
-		return target{}, "", true, ErrBlocked
+		return target{}, "", true, refusal(ErrBlocked, a)
 	}
 	return target{addr: a}, a.String(), true, nil
 }
@@ -231,7 +248,8 @@ var (
 
 // vetted answers the addresses a target may be reached at: its literal
 // address, or every address its name resolves to, each one allowed by p. A
-// name with any address p refuses is refused whole (ErrResolvesInside).
+// name with any address p refuses is refused whole (ErrResolvesInside),
+// labelled ErrSpecial when any of its addresses is one no policy reaches.
 func vetted(ctx context.Context, t target, p Policy) ([]netip.Addr, error) {
 	if t.addr.IsValid() {
 		return []netip.Addr{t.addr}, nil
@@ -246,7 +264,9 @@ func vetted(ctx context.Context, t target, p Policy) ([]netip.Addr, error) {
 	var v4, v6 []netip.Addr
 	for _, a := range addrs {
 		if !p.addrAllowed(a) {
-			return nil, ErrResolvesInside
+			// Every address is read for the label: a name with an inside
+			// address and a metadata one is no one's under any policy.
+			return nil, refusal(ErrResolvesInside, addrs...)
 		}
 		if a = a.Unmap(); a.Is4() {
 			v4 = append(v4, a)
@@ -321,6 +341,9 @@ func Fetch(ctx context.Context, rawURL string, opt Options) (*Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	if opt.WebPortsOnly && !webPort(u) {
+		return nil, ErrPort
+	}
 	ctx, cancel := context.WithTimeout(ctx, opt.Timeout)
 	defer cancel()
 
@@ -341,6 +364,9 @@ func Fetch(ctx context.Context, rawURL string, opt Options) (*Response, error) {
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) > opt.MaxRedirects {
 				return ErrRedirects
+			}
+			if opt.WebPortsOnly && !webPort(req.URL) {
+				return ErrPort
 			}
 			_, err := checkParsed(req.URL, Policy{})
 			return err

@@ -14,7 +14,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"time"
 
@@ -76,6 +78,17 @@ type DocSnapshotView struct {
 	Contributors []DocSnapshotContributor `json:"contributors"`
 }
 
+// ErrNotAnEditor is a doc's versions, viewers or insights, or a restore,
+// asked by someone who can open the doc but not edit it: a refusal (403) in
+// words for them, never a failure of the server's. Someone who can't open it
+// is told the doc isn't there (editorsOnly).
+var ErrNotAnEditor = &helpers.Refusal{Code: "doc_editors_only", Status: http.StatusForbidden,
+	Msg: "Only people who can edit this doc can see its versions and viewers, or restore one."}
+
+// ErrVersionNotFound is a restore of a version the doc doesn't have: the
+// asker's to correct (404), as the version list they picked from is old.
+var ErrVersionNotFound = helpers.NotFound("That version isn't there any more. Reload the doc's history.")
+
 // ListDocSnapshots returns a doc's version history with contributors resolved.
 // Requires edit access or ownership.
 func ListDocSnapshots(ctx context.Context, docUUID string, userUID string) ([]*DocSnapshotView, error) {
@@ -89,8 +102,8 @@ func ListDocSnapshots(ctx context.Context, docUUID string, userUID string) ([]*D
 	if IsDeleted(doc) {
 		return nil, goneFor(CouldEdit(doc, userUID))
 	}
-	if !CanEdit(doc, userUID) {
-		return nil, errors.New("unauthorized")
+	if err := editorsOnly(doc, userUID); err != nil {
+		return nil, err
 	}
 
 	rows, err := snapshotModels.ListSnapshots(ctx, docUUID, time.Time{}, 50)
@@ -156,8 +169,8 @@ func RestoreDocSnapshot(ctx context.Context, docUUID string, snapshotID uuid.UUI
 	if IsDeleted(doc) {
 		return goneFor(CouldEdit(doc, userUID))
 	}
-	if !CanEdit(doc, userUID) {
-		return errors.New("unauthorized: edit access required to restore")
+	if err := editorsOnly(doc, userUID); err != nil {
+		return err
 	}
 	body, err := ReadDocVersionBody(ctx, docUUID, snapshotID)
 	if err != nil {
@@ -165,13 +178,12 @@ func RestoreDocSnapshot(ctx context.Context, docUUID string, snapshotID uuid.UUI
 	}
 	if _, err := ReplaceBodyLive(ctx, docUUID, body, collab.By{UserUUID: userUUID}, snapshotModels.ReasonManual); err != nil {
 		helpers.LogErrorWithContext(ctx, "business/RestoreDocSnapshot live write failed err: %+v", err)
-		if errors.Is(err, collab.ErrUnavailable) {
-			return errors.New("the document can't be restored just now; try again in a moment")
-		}
 		if errors.Is(err, collab.ErrDocInTrash) {
 			return ErrDocDeleted // deleted while the version was being read
 		}
-		return errors.New("could not restore the document")
+		// The collaboration service not answering (collab.ErrUnavailable)
+		// or the write failing: the server's, to try again.
+		return fmt.Errorf("restore the document: %w", err)
 	}
 	return nil
 }
@@ -183,7 +195,7 @@ func ReadDocVersionBody(ctx context.Context, docUUID string, snapshotID uuid.UUI
 		return "", err
 	}
 	if snap == nil {
-		return "", errors.New("snapshot not found")
+		return "", ErrVersionNotFound
 	}
 	gz, err := getDocSnapshotObject(ctx, snap.ObjectKey)
 	if err != nil {

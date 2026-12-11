@@ -290,6 +290,10 @@ func countsOnlyWhatShows(t *testing.T, what string, p globalSearchBusiness.Globa
 			shown[globalSearchBusiness.KindTeam]++
 		case h.Event != nil:
 			shown[globalSearchBusiness.KindEvent]++
+		case h.Table != nil:
+			shown[globalSearchBusiness.KindTable]++
+		case h.Row != nil:
+			shown[globalSearchBusiness.KindRow]++
 		}
 	}
 	counted := map[string]int{}

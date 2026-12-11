@@ -12,17 +12,17 @@ import (
 	activityBusiness "github.com/akashc777/OneCamp/business/Activity"
 	conversationBusiness "github.com/akashc777/OneCamp/business/Conversation"
 	"github.com/akashc777/OneCamp/helpers"
-	mqttStruct "github.com/akashc777/OneCamp/models/mqtt"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 )
 
 // KindInbox is read.moved's kind for the Inbox.
-const KindInbox = "inbox"
+const KindInbox = activityBusiness.KindInbox
 
 // Seams for tests: the last look's write and the badge's count.
 var (
 	markInboxSeen = activityBusiness.MarkActivitySeen
 	inboxUnread   = activityBusiness.UnreadActivityCount
+	tellInbox     = activityBusiness.TellInboxMoved
 )
 
 // InboxSeen is who opening their Inbox: everything in it until now is seen
@@ -40,15 +40,13 @@ func InboxSeen(ctx context.Context, who *userModels.UserInfo) (*uint64, error) {
 	if err := markInboxSeen(ctx, who.UserPostgresInfo.Id); err != nil {
 		return nil, err
 	}
-	ev := MovedEvent{Kind: KindInbox, Seen: time.Now().UTC().Format(time.RFC3339Nano)}
+	seen, unread := time.Now().UTC().Format(time.RFC3339Nano), 0
 	var count *uint64
 	if n, err := inboxUnread(ctx, who.UserPostgresInfo.Id, who.UserDgraphInfo.Uid); err != nil {
-		helpers.LogErrorWithContext(ctx, "business/ReadState InboxSeen: %s's badge couldn't be counted after the write: %+v", who.UserPostgresInfo.Id, err)
+		helpers.LogErrorWithContext(ctx, "business/ReadState InboxSeen: %s's badge couldn't be counted after the write: %+v", helpers.HashString(who.UserPostgresInfo.Id.String()), err)
 	} else {
-		count, ev.Unread = &n, int(n)
+		count, unread = &n, int(n)
 	}
-	if who.UserDgraphInfo.Uuid != "" {
-		publish(who.UserDgraphInfo.Uuid, mqttStruct.MESSAGE_READ_MOVED, ev)
-	}
+	tellInbox(who.UserDgraphInfo.Uuid, seen, unread)
 	return count, nil
 }

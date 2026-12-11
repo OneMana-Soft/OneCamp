@@ -139,7 +139,9 @@ func TestACallsNotesFromBeforeLinksAreTiedByTheRecapItPosted(t *testing.T) {
 			got[byUid[c.Uid]] = docs
 		}
 		// A's and F's windows overlap: each holds the three recaps posted
-		// in both (the business side keeps the one naming its call).
+		// in both. Three notes docs is more than one, so the business side
+		// links neither call and counts each among those naming more than
+		// one (ManyDocs): it never guesses which doc is the call's.
 		three := strings.Join([]string{bfDocA, bfDocB, bfDocF}, ",")
 		if len(got) != 3 || strings.Join(got["a"], ",") != three || strings.Join(got["f"], ",") != three ||
 			strings.Join(got["d"], ",") != bfDocD {

@@ -118,6 +118,10 @@ type DgraphComment struct {
 	DType          []string            `json:"dgraph.type,omitempty"`
 	// ThreadID is the anchored thread a doc comment belongs to (business/Thread).
 	ThreadID string `json:"comment_thread_id,omitempty"`
+	// Copy is a channel reply's live copy in its channel, when it was also
+	// sent there: read through the reverse of post_broadcast_of (an alias,
+	// never written).
+	Copy []*DgraphPost `json:"comment_copy,omitempty"`
 }
 
 type ReactionCount struct {
@@ -177,6 +181,7 @@ type DgraphChannel struct {
 	IconObj          string             `json:"ch_icon,omitempty"`
 	PosterObj        string             `json:"ch_poster,omitempty"`
 	IsPrivate        *bool              `json:"ch_private,omitempty"`
+	IdleExempt       *bool              `json:"ch_idle_exempt,omitempty"` // kept out of the idle archive (business/Channel idleArchive.go); nil leaves it on a write
 	PostPolicy       string             `json:"ch_post_policy,omitempty"`
 	CreatedAt        *time.Time         `json:"ch_created_at,omitempty"`
 	Recordings       []*DgraphRecording `json:"ch_recording,omitempty"`
@@ -195,6 +200,11 @@ type DgraphChannel struct {
 	// UnreadMentionCount is how many of its unread posts mention the reader:
 	// the sidebar's "@2". Set on the sidebar's read, never stored.
 	UnreadMentionCount uint64 `json:"unread_mention_count,omitempty"`
+	// HasExternal says someone from outside the workspace is in the channel
+	// (an external member who isn't a bot, or a live guest link): the
+	// sidebar's External section. Set on the sidebar's read while the person
+	// has that section on, never stored.
+	HasExternal bool `json:"has_external,omitempty"`
 }
 
 type DgraphUser struct {
@@ -237,9 +247,14 @@ type DgraphUser struct {
 	// ProjectRole is their role in the project a member list is of (admin,
 	// member, commenter or viewer). Never stored.
 	ProjectRole string `json:"user_project_role,omitempty"`
-	DemoVisitor bool   `json:"user_demo_visitor,omitempty"` // on your own profile only: you are the public demo's shared visitor (helpers.IsDemoVisitor). Never stored.
-	IsExternal  bool   `json:"is_external,omitempty"`
-	IsBot       bool   `json:"is_bot,omitempty"`
+
+	// ProjectCustomRole is the workspace's own role they hold there, if any
+	// (jira-14): its id and name, over ProjectRole's floor. Never stored.
+	ProjectCustomRole *ProjectCustomRole `json:"user_project_custom_role,omitempty"`
+
+	DemoVisitor bool `json:"user_demo_visitor,omitempty"` // on your own profile only: you are the public demo's shared visitor (helpers.IsDemoVisitor). Never stored.
+	IsExternal  bool `json:"is_external,omitempty"`
+	IsBot       bool `json:"is_bot,omitempty"`
 	// BotKind says WHICH kind of bot this principal is. Computed at response
 	// time from the email and never stored, the same shape as IsModerator
 	// above. is_bot alone cannot carry it: the assistant, an agent's principal
@@ -263,8 +278,11 @@ type DgraphUser struct {
 	StatusEmoji              []*DgraphUserStatusEmoji `json:"user_emoji_statuses,omitempty"`
 	CallActive               bool                     `json:"user_call_active,omitempty"`
 	DMs                      []*DgraphDm              `json:"user_dms,omitempty"`
-	ThemeColor               string                   `json:"user_theme_color,omitempty"`
-	ThemeMode                string                   `json:"user_theme_mode,omitempty"`
+	// ChatSections are the person's own sidebar sections, on the sidebar's
+	// read alone (business/User readSidebar), never written through a user.
+	ChatSections []*DgraphChatSection `json:"chat_sections,omitempty"`
+	ThemeColor   string               `json:"user_theme_color,omitempty"`
+	ThemeMode    string               `json:"user_theme_mode,omitempty"`
 	// WeeklyCapacity is how many tasks a week they take on (the workload
 	// view); nil, the default applies.
 	WeeklyCapacity *int `json:"user_weekly_capacity,omitempty"`
@@ -272,6 +290,13 @@ type DgraphUser struct {
 	// hours); nil, the default applies.
 	WeeklyHours *int     `json:"user_weekly_hours,omitempty"`
 	DType       []string `json:"dgraph.type,omitempty"`
+}
+
+// ProjectCustomRole names a workspace's own project role on a member list
+// (DgraphUser.ProjectCustomRole). Never stored.
+type ProjectCustomRole struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 type DgraphChat struct {
@@ -581,12 +606,15 @@ type DgraphTask struct {
 	SubTaskCount          uint32          `json:"task_sub_task_count,omitempty"`
 	// SubTaskDone is how many of its live sub-tasks are done or cancelled,
 	// for the progress ring beside the count (the backlog, B3).
-	SubTaskDone uint32                `json:"task_sub_task_done,omitempty"`
-	SubTasks    []*DgraphTask         `json:"task_sub_tasks,omitempty"`
-	DueDate     *time.Time            `json:"task_due_date,omitempty"`
-	StartDate   *time.Time            `json:"task_start_date,omitempty"`
-	Project     *DgraphProject        `json:"task_project,omitempty"`
-	Activity    []*DgraphTaskActivity `json:"task_activities,omitempty"`
+	SubTaskDone uint32        `json:"task_sub_task_done,omitempty"`
+	SubTasks    []*DgraphTask `json:"task_sub_tasks,omitempty"`
+	DueDate     *time.Time    `json:"task_due_date,omitempty"`
+	// DueWhileAway: the assignee's time off covers DueDate, as the reader may
+	// know it (business/Project MarkDueWhileAway): an answer, never stored.
+	DueWhileAway bool                  `json:"due_while_away,omitempty"`
+	StartDate    *time.Time            `json:"task_start_date,omitempty"`
+	Project      *DgraphProject        `json:"task_project,omitempty"`
+	Activity     []*DgraphTaskActivity `json:"task_activities,omitempty"`
 	// How many history lines the task has, and whether lines older than
 	// those in Activity are left: answers only, never stored.
 	ActivityCount   int                 `json:"task_activity_count,omitempty"`
@@ -620,6 +648,12 @@ type DgraphTask struct {
 	BlocksLag  int    `json:"task_blocks|lag,omitempty"`
 	// How many of the tasks it waits on are still open (TASK_BLOCKED_OPEN).
 	BlockedOpen uint32 `json:"task_blocked_open,omitempty"`
+	// How many open tasks wait on it (TASK_BLOCKING_OPEN): My work's focus.
+	BlockingOpen uint32 `json:"task_blocking_open,omitempty"`
+	// FocusReason is why My work's focus order puts it where it is
+	// (domain/Task SortFocus): urgent, sla_at_risk, blocking, this_cycle or
+	// none.
+	FocusReason string `json:"task_focus_reason,omitempty"`
 	// EstimateMinutes is how long the task should take; 0 or unset is none.
 	EstimateMinutes *int `json:"task_estimate_minutes,omitempty"`
 	// EstimatePoints is how big the task is on its project's estimate scale
@@ -634,6 +668,10 @@ type DgraphTask struct {
 	// They live in Postgres and are laid over a task read for the app; they
 	// are never written to Dgraph (see models/dgraph/Task). See business/TaskField.
 	Fields map[string]json.RawMessage `json:"task_fields,omitempty"`
+	// Milestone is the milestone the task is in (Postgres task_milestones),
+	// laid over a list's rows for grouping by milestone (linear-30); never
+	// written to Dgraph.
+	Milestone *TaskMilestone `json:"task_milestone,omitempty"`
 	// Access is what the person it was read for may do with it (Work Access,
 	// set after the read). Never stored.
 	Access *TaskAccess `json:"task_access,omitempty"`
@@ -915,6 +953,11 @@ type DgraphProject struct {
 	// single-project read (business/Triage Lay); never stored in the graph.
 	// None where triage is off or the reader may not read its queue.
 	Triage *ProjectTriage `json:"project_triage,omitempty"`
+	// DefaultView is the id of the project's default view (linear-30), read
+	// with a task list's first page in the same batch as its task facts
+	// (business/Project) and lifted by the controller into its answer's
+	// "default_view"; never stored, never in the project's own JSON.
+	DefaultView string `json:"-"`
 }
 
 type DgraphTeam struct {
@@ -985,6 +1028,11 @@ const TASK_LIVE_FILTER = `not gt(task_deleted_at, "1970-01-01T00:00:00Z")`
 // readerProjects (ReaderProjectsVar).
 const TASK_BLOCKED_OPEN = `task_blocked_open: count(task_blocked_by ` + TASK_OPEN_BLOCKERS + `)`
 
+// TASK_BLOCKING_OPEN counts the live, open tasks that wait on a task, by the
+// same edges TASK_BLOCKED_OPEN counts from the other end (finish to start,
+// only in a project the reader is in): "Blocking N" in My work's focus order.
+const TASK_BLOCKING_OPEN = `task_blocking_open: count(~task_blocked_by ` + TASK_OPEN_BLOCKERS + `)`
+
 // TASK_OPEN_BLOCKERS is the task_blocked_by edges TASK_BLOCKED_OPEN counts,
 // for a read that names them too (a calendar block's first blocker).
 const TASK_OPEN_BLOCKERS = `@facets(NOT eq(kind, "ss") AND NOT eq(kind, "ff") AND NOT eq(kind, "sf")) @filter(` + TASK_LIVE_FILTER + ` AND ` + TASK_OPEN_FILTER + ` AND uid_in(task_project, uid(readerProjects)))`
@@ -1049,3 +1097,9 @@ const ACTIVITY_TYPE_REMOVE_LINK = "linkRemove"
 // name, as making a sub-task does.
 const ACTIVITY_TYPE_PARENT = "parentUpdate"
 const ACTIVITY_TYPE_REMOVE_SUB_TASK = "subTaskRemove"
+
+// TaskMilestone is a task's milestone on a list's row: its id and name.
+type TaskMilestone struct {
+	Id   string `json:"id"`
+	Name string `json:"name"`
+}

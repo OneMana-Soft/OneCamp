@@ -16,6 +16,7 @@ import (
 // madeByItsCaller is each function whose raw statement on a transaction is
 // text its caller hands in, and why that text never only reads.
 var madeByItsCaller = map[string]string{
+	"ApplyInverse": "its raw statement is tableDomain.MarkUndoneSQL, an UPDATE that marks the change set undone, which never only reads",
 	"collectCells": "its callers' statements rewrite a field's cells (setCellsSQL, cellsChangedOf: UPDATE ... RETURNING)",
 	"fieldCells":   "on a transaction it reads FOR UPDATE (UpdateFieldAndCells); FieldCells reads on the pool",
 }

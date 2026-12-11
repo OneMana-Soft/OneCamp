@@ -184,8 +184,9 @@ func CanBeAssigned(u *dgraphStruct.DgraphUser) Eligibility {
 
 // What a person is being given, as Unassignable's refusal says it.
 const (
-	Assigned = "assigned" // a task
-	Added    = "added"    // a place: a channel, a team, a project or a group conversation
+	Assigned = "assigned"        // a task
+	Added    = "added"           // a place: a channel, a team, a project or a group conversation
+	Promoted = "given that role" // a role: a channel's manager, a project's or a team's admin, a workspace admin
 )
 
 // Unassignable is CanBeAssigned's no in the words the person who asked reads, naming

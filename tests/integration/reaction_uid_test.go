@@ -43,9 +43,10 @@ func TestOnlyYourOwnReactionCanBeChangedOrRemoved(t *testing.T) {
 	integration.StubMqttClient(t)
 	dg := integration.SetupDgraph(t)
 
-	// Reacting reads and writes the graph only: two members, a doc both can
-	// read with a comment of Ben's on it, a channel both are in with a post
-	// of Ben's, and Ben's private doc, which Ana can't read.
+	// Reacting with standard emoji (business/Emoji standard.txt; a custom one
+	// is read from Postgres) reads and writes the graph only: two members, a
+	// doc both can read with a comment of Ben's on it, a channel both are in
+	// with a post of Ben's, and Ben's private doc, which Ana can't read.
 	people := map[string]uuid.UUID{"ana": uuid.New(), "ben": uuid.New()}
 	doc, comment, channel, post, notes := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
 	live := "0001-01-01T00:00:00Z"
@@ -146,24 +147,24 @@ func TestOnlyYourOwnReactionCanBeChangedOrRemoved(t *testing.T) {
 
 	// Ana reacts to Ben's comment and changes her mind; so does Ben.
 	anaOnComment := react("ana", docController.CreateOrUpdateDocCommentReaction,
-		docAdapter.InputUpdateReactionForCommentInDoc{CommentId: comment, EmojiReactionUuid: "thumbs-up"})
+		docAdapter.InputUpdateReactionForCommentInDoc{CommentId: comment, EmojiReactionUuid: "+1"})
 	if got := react("ana", docController.CreateOrUpdateDocCommentReaction,
-		docAdapter.InputUpdateReactionForCommentInDoc{CommentId: comment, EmojiReactionUuid: "party", ReactionDgraphUid: anaOnComment}); got != anaOnComment {
+		docAdapter.InputUpdateReactionForCommentInDoc{CommentId: comment, EmojiReactionUuid: "tada", ReactionDgraphUid: anaOnComment}); got != anaOnComment {
 		t.Errorf("changing her reaction answered with %s, want its own uid %s", got, anaOnComment)
 	}
-	if !isReaction(anaOnComment, "party", "ana") {
+	if !isReaction(anaOnComment, "tada", "ana") {
 		t.Errorf("Ana's reaction on the comment after she changed it: %+v", read(anaOnComment))
 	}
 	benOnComment := react("ben", docController.CreateOrUpdateDocCommentReaction,
 		docAdapter.InputUpdateReactionForCommentInDoc{CommentId: comment, EmojiReactionUuid: "eyes"})
 
 	// And to his post.
-	anaOnPost := react("ana", postController.CreateOrUpdateReaction, postAdapter.InputUpdateReactionForPost{Uuid: post, EmojiUuid: "thumbs-up"})
+	anaOnPost := react("ana", postController.CreateOrUpdateReaction, postAdapter.InputUpdateReactionForPost{Uuid: post, EmojiUuid: "+1"})
 	if code, out := call("ana", postController.CreateOrUpdateReaction,
-		postAdapter.InputUpdateReactionForPost{Uuid: post, EmojiUuid: "party", ReactionDgraphUid: anaOnPost}); code != http.StatusOK {
+		postAdapter.InputUpdateReactionForPost{Uuid: post, EmojiUuid: "tada", ReactionDgraphUid: anaOnPost}); code != http.StatusOK {
 		t.Errorf("Ana changing her reaction on the post: %d %s", code, out)
 	}
-	if !isReaction(anaOnPost, "party", "ana") {
+	if !isReaction(anaOnPost, "tada", "ana") {
 		t.Errorf("Ana's reaction on the post after she changed it: %+v", read(anaOnPost))
 	}
 
@@ -175,15 +176,15 @@ func TestOnlyYourOwnReactionCanBeChangedOrRemoved(t *testing.T) {
 		want    int
 	}{
 		{"Ben's private doc, as her reaction on his comment", docController.CreateOrUpdateDocCommentReaction,
-			docAdapter.InputUpdateReactionForCommentInDoc{CommentId: comment, EmojiReactionUuid: "party", ReactionDgraphUid: uids["notes"]}, http.StatusNotFound},
+			docAdapter.InputUpdateReactionForCommentInDoc{CommentId: comment, EmojiReactionUuid: "tada", ReactionDgraphUid: uids["notes"]}, http.StatusNotFound},
 		{"removing Ben's private doc, as her reaction on his comment", docController.DeleteReactionOnCommentDoc,
 			docAdapter.InputUpdateReactionForCommentInDoc{CommentId: comment, ReactionDgraphUid: uids["notes"]}, http.StatusNotFound},
 		{"Ben's private doc, as her reaction on his post", postController.CreateOrUpdateReaction,
-			postAdapter.InputUpdateReactionForPost{Uuid: post, EmojiUuid: "party", ReactionDgraphUid: uids["notes"]}, http.StatusNotFound},
+			postAdapter.InputUpdateReactionForPost{Uuid: post, EmojiUuid: "tada", ReactionDgraphUid: uids["notes"]}, http.StatusNotFound},
 		{"removing Ben's private doc, as her reaction on his post", postController.DeletePostReaction,
 			postAdapter.InputDeleteReactionForPost{Uuid: post, ReactionDgraphUid: uids["notes"]}, http.StatusNotFound},
 		{"changing Ben's reaction", docController.CreateOrUpdateDocCommentReaction,
-			docAdapter.InputUpdateReactionForCommentInDoc{CommentId: comment, EmojiReactionUuid: "party", ReactionDgraphUid: benOnComment}, http.StatusForbidden},
+			docAdapter.InputUpdateReactionForCommentInDoc{CommentId: comment, EmojiReactionUuid: "tada", ReactionDgraphUid: benOnComment}, http.StatusForbidden},
 		{"removing Ben's reaction", docController.DeleteReactionOnCommentDoc,
 			docAdapter.InputUpdateReactionForCommentInDoc{CommentId: comment, ReactionDgraphUid: benOnComment}, http.StatusForbidden},
 		{"her reaction on the comment, named on the post", postController.DeletePostReaction,

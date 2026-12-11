@@ -93,11 +93,11 @@ func TestExplainKeepsSomeoneElsesDayFromTheAsker(t *testing.T) {
 	prev, oldB, oldH := policyBusiness.Policies, busyFor, hoursOf
 	t.Cleanup(func() { policyBusiness.Policies, busyFor, hoursOf = prev, oldB, oldH })
 	policyBusiness.Policies = busyKeptPrivate{prev}
-	busyFor = func(context.Context, string, time.Time, time.Time) (calendarBusiness.Busy, error) {
+	busyFor = func(context.Context, string, time.Time, time.Time, calendarBusiness.BusyOptions) (calendarBusiness.Busy, error) {
 		t.Error("read a calendar the asker may not see")
 		return calendarBusiness.Busy{}, nil
 	}
-	hoursOf = func(context.Context, []uuid.UUID) (map[uuid.UUID]calendarBusiness.WorkingHours, error) {
+	hoursOf = func(context.Context, []uuid.UUID) (map[uuid.UUID]calendarBusiness.SearchedHours, error) {
 		t.Error("read the hours of someone the asker may not see")
 		return nil, nil
 	}
@@ -106,5 +106,29 @@ func TestExplainKeepsSomeoneElsesDayFromTheAsker(t *testing.T) {
 	words, err := Times.Explain(context.Background(), me, maya, calendarBusiness.Interval{Start: at, End: at.Add(time.Hour)})
 	if !errors.Is(err, ErrPrivate) || words != "" {
 		t.Errorf("%q, %v: want ErrPrivate and no words", words, err)
+	}
+}
+
+// V-1698 (L, pin): one person's account of one slot (Explain) has no
+// request's zone to put the default hours in, so a person whose saved zone
+// this server can't load (SearchedHours.NoZone) keeps no hours there, as
+// before the engine searched them in the request's: a Sunday noon in UTC,
+// outside Monday to Friday 09:00 to 18:00 in every zone, is worded as for
+// someone who keeps no hours, never "Outside their working hours".
+func TestExplainGivesNoHoursToSomeoneWhoseSavedZoneCantLoad(t *testing.T) {
+	asker, person := uuid.New(), uuid.New()
+	askerReads(t)
+	hoursOf = func(context.Context, []uuid.UUID) (map[uuid.UUID]calendarBusiness.SearchedHours, error) {
+		return map[uuid.UUID]calendarBusiness.SearchedHours{person: {Source: calendarBusiness.HoursKeptInvalid}}, nil
+	}
+	now := time.Now().UTC()
+	sunday := time.Date(now.Year(), now.Month(), now.Day()+(7-int(now.Weekday()))%7+7, 12, 0, 0, 0, time.UTC)
+	slot := calendarBusiness.Interval{Start: sunday, End: sunday.Add(time.Hour)}
+	got, err := Times.Explain(context.Background(), asker.String(), person.String(), slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := explain(calendarBusiness.Busy{}, nil, slot, false); got != want {
+		t.Errorf("Explain says %q of a Sunday noon for someone whose saved zone can't load, want %q (no hours)", got, want)
 	}
 }

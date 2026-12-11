@@ -230,9 +230,10 @@ func SetExpiry(ctx context.Context, e Expiry) error {
 	return err
 }
 
-// ClearExpiry forgets that a grant ends: it was taken away, or made for good.
-func ClearExpiry(ctx context.Context, kind string, resources []uuid.UUID, principalKind string, principal uuid.UUID) error {
-	if len(resources) == 0 {
+// ClearExpiry forgets that grants end: they were taken away, or made for
+// good. Every principal's on every resource, in one statement.
+func ClearExpiry(ctx context.Context, kind string, resources []uuid.UUID, principalKind string, principals ...uuid.UUID) error {
+	if len(resources) == 0 || len(principals) == 0 {
 		return nil
 	}
 	defer wroteExpiry()
@@ -242,10 +243,14 @@ func ClearExpiry(ctx context.Context, kind string, resources []uuid.UUID, princi
 	for i, r := range resources {
 		ids[i] = r.String()
 	}
+	who := make([]string, len(principals))
+	for i, p := range principals {
+		who[i] = p.String()
+	}
 	_, err := postgresInit.DBConn.SqlDB.ExecContext(c, `
 		DELETE FROM access_grant_expiry
-		WHERE resource_kind = $1 AND resource_uuid = ANY($2::uuid[]) AND principal_kind = $3 AND principal_uuid = $4`,
-		kind, pq.Array(ids), principalKind, principal)
+		WHERE resource_kind = $1 AND resource_uuid = ANY($2::uuid[]) AND principal_kind = $3 AND principal_uuid = ANY($4::uuid[])`,
+		kind, pq.Array(ids), principalKind, pq.Array(who))
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "models/Access ClearExpiry err: %+v", err)
 	}

@@ -19,7 +19,8 @@ package Calendar
 // (POST /entities) names it as they may.
 //
 // HOW. A repeating event's files are its series', on every instance. A file
-// taken off is marked, and putting it on again brings the same row back.
+// taken off removes its link (the edge on the event's node), and putting it on
+// again makes a new one, stamped with its new time.
 // "This and following" carries the series' files onto the new series it
 // makes, and an instance that comes back from the trash on its own carries
 // them too (filesTo: the same things, put on by the same people at the same
@@ -263,7 +264,7 @@ func (s *service) changeFile(ctx context.Context, who *model.UserInfo, id string
 			return nil, err
 		}
 		changed, err = s.store.addFile(ctx, fileRows(e.ID, []FileRef{f}, me, s.now())[0], maxEventFiles)
-		if errors.Is(err, models.ErrFilesFull) {
+		if errors.Is(err, errNoRoom) {
 			return nil, errFilesFull
 		}
 	} else {

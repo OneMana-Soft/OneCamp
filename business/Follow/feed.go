@@ -60,7 +60,7 @@ func feedNotices(ctx context.Context, userUUID string, before time.Time, limit i
 	if err != nil {
 		return nil, nil
 	}
-	rows, err := noticesFor(ctx, me, before, limit)
+	rows, err := noticesFor(ctx, me, before, limit, false)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
@@ -117,16 +117,18 @@ func feedNotices(ctx context.Context, userUUID string, before time.Time, limit i
 	return noticeItems(rows, readable, titles, byID), nil
 }
 
-// noticeTimes is NoticeTimes: the same notices as feedNotices, bare (their
-// kind and time, nobody named, nothing titled or opened), for the Inbox badge
-// to count by the rule the Inbox marks them by. One indexed read; none of the
+// noticeTimes is NoticeTimes: feedNotices' notices, unread only and bare
+// (their kind and time, nobody named, nothing titled or opened), for the
+// Inbox badge to count by the rule the Inbox marks them by. Unread only, as
+// the badge's bound counts them: a read notice never counts, and reading it
+// would push an older unread one off the page. One indexed read; none of the
 // access, title and people reads the Inbox draws them with.
 func noticeTimes(ctx context.Context, userUUID string, before time.Time, limit int) ([]dgraphModels.UnifiedActivityItem, error) {
 	me, err := uuid.Parse(userUUID)
 	if err != nil {
 		return nil, nil
 	}
-	rows, err := noticesFor(ctx, me, before, limit)
+	rows, err := noticesFor(ctx, me, before, limit, true)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}

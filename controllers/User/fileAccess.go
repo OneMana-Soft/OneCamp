@@ -9,8 +9,10 @@ import (
 
 	attachmentBusiness "github.com/akashc777/OneCamp/business/Attachment"
 	docBusiness "github.com/akashc777/OneCamp/business/Doc"
+	emojiBusiness "github.com/akashc777/OneCamp/business/Emoji"
 	fileAccessBusiness "github.com/akashc777/OneCamp/business/FileAccess"
 	business "github.com/akashc777/OneCamp/business/User"
+	workAccess "github.com/akashc777/OneCamp/business/WorkAccess"
 	"github.com/akashc777/OneCamp/controllers/httpx"
 	"github.com/akashc777/OneCamp/helpers"
 	postgressStruct "github.com/akashc777/OneCamp/models/postgres"
@@ -36,6 +38,11 @@ func answerFileAccess(ctx context.Context, w http.ResponseWriter, err error, pla
 	case err == nil:
 		return true
 	case errors.Is(err, fileAccessBusiness.ErrRefused):
+		// A no with words of its own (an archived project's) says them.
+		var because *workAccess.Refusal
+		if errors.As(err, &because) {
+			refused = because.Words()
+		}
 		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"code": "forbidden", "msg": refused})
 	case errors.Is(err, fileAccessBusiness.ErrNoSuchFile):
 		helpers.WriteNotFound(w, "There's no such file.")
@@ -144,3 +151,28 @@ func ServeAvatar(w http.ResponseWriter, r *http.Request) {
 	}
 	mediaRedirect(w, r, att.ObjKey, business.AvatarURLTTL, business.AvatarRedirectMaxAge)
 }
+
+// ServeEmoji answers GET /emoji/{name}/picture for someone signed in with a
+// redirect to the picture of the workspace's live custom emoji called name
+// (or with it as an alias), kept as a profile picture is: any member's to
+// see, fetched once and cached. A name that isn't one, or whose emoji was
+// deleted, is not found, and the app shows ":name:" as words (chat B25b).
+func ServeEmoji(w http.ResponseWriter, r *http.Request) {
+	if _, signedIn := httpx.MustUser(w, r); !signedIn {
+		return
+	}
+	key, err := emojiPicture(r.Context(), chi.URLParam(r, "name"))
+	if err != nil {
+		helpers.LogErrorWithContext(r.Context(), "controllers/ServeEmoji err: %+v", err)
+		helpers.WriteRetryLater(w, "Couldn't open the emoji.")
+		return
+	}
+	if key == "" {
+		helpers.WriteNotFound(w, "There's no custom emoji by that name.")
+		return
+	}
+	mediaRedirect(w, r, key, business.AvatarURLTTL, business.AvatarRedirectMaxAge)
+}
+
+// emojiPicture is business/Emoji's PictureKey, a seam for tests.
+var emojiPicture = emojiBusiness.PictureKey

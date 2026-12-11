@@ -30,6 +30,7 @@ import (
 	calendarBusiness "github.com/akashc777/OneCamp/business/Calendar"
 	_ "github.com/akashc777/OneCamp/business/CallRoom"  // hands the calendar its event calls
 	_ "github.com/akashc777/OneCamp/business/CallState" // hands business/LiveKit the event of a room's call
+	entityLinkBusiness "github.com/akashc777/OneCamp/business/EntityLink"
 	liveKitBusiness "github.com/akashc777/OneCamp/business/LiveKit"
 	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
 	settingsBusiness "github.com/akashc777/OneCamp/business/Settings"
@@ -129,7 +130,7 @@ func TestAnEventsCallRecapOnTheEventAndItsTasks(t *testing.T) {
 	if err := liveKitBusiness.EnsureCallSessionNode(ctx, key, room); err != nil {
 		t.Fatal(err)
 	}
-	liveKitBusiness.EndCallSession(ctx, key, time.Now().Add(-20*time.Minute))
+	liveKitBusiness.EndCallSession(ctx, key, time.Now().Add(-20*time.Minute), time.Now())
 
 	// The recap writes its words and items on the call's node, notes or none.
 	recap := recordingDomain.CallRecap{Text: "**📝 Summary**\n- We ship Friday.", Items: []recordingDomain.ActionItem{
@@ -178,7 +179,7 @@ func TestAnEventsCallRecapOnTheEventAndItsTasks(t *testing.T) {
 	if err := liveKitBusiness.EnsureCallSessionNode(ctx, otherKey, otherRoom); err != nil {
 		t.Fatal(err)
 	}
-	liveKitBusiness.EndCallSession(ctx, otherKey, time.Now().Add(-10*time.Minute))
+	liveKitBusiness.EndCallSession(ctx, otherKey, time.Now().Add(-10*time.Minute), time.Now())
 	if err := recordingDomain.RecordCallArtefacts(ctx, otherKey, "", "", recordingDomain.CallRecap{Text: "- Salaries rise 4%.",
 		Items: []recordingDomain.ActionItem{{Text: "Tell finance the new salaries"}}}); err != nil {
 		t.Fatal(err)
@@ -206,53 +207,70 @@ func TestAnEventsCallRecapOnTheEventAndItsTasks(t *testing.T) {
 		return n
 	}
 	tasks := func() int { return tasksIn(project) }
-	if code, body := makeTask(maya, "0"); code != http.StatusForbidden || tasks() != 0 || !strings.Contains(string(body["msg"]), "made this event") {
-		t.Errorf("Maya, who may add tasks to the project but only read the event, made a task: %d %s, %d tasks", code, body["msg"], tasks())
-	}
-	if code, _ := makeTask(lee, "0"); code != http.StatusNotFound || tasks() != 0 {
-		t.Errorf("Lee, not on the event, made a task: %d, %d tasks", code, tasks())
-	}
-	if code, _ := makeTask(sam, "7"); code != http.StatusNotFound {
-		t.Errorf("an item the call doesn't have: %d", code)
-	}
-	if code, body := makeTaskOn(sam, otherKey, "0"); code != http.StatusNotFound || tasks() != 0 || strings.Contains(fmt.Sprint(body), "finance") {
-		t.Errorf("Sam read Lee's call's recap through his own event: %d %v, %d tasks", code, body, tasks())
-	}
-	// Sam may change the event, and the project he picks has its say too: one
-	// he isn't in is no project of his (its name untold), and one he may only
-	// read takes no task from him.
-	if code, body := makeTaskIn(sam, key, "0", payroll); code != http.StatusForbidden || tasksIn(payroll) != 0 ||
-		!strings.Contains(string(body["msg"]), "not found") || strings.Contains(string(body["msg"]), "Payroll") {
-		t.Errorf("Sam, not in Payroll, made a task there: %d %s, %d tasks", code, body["msg"], tasksIn(payroll))
-	}
-	if code, body := makeTaskIn(sam, key, "0", roadmap); code != http.StatusForbidden || tasksIn(roadmap) != 0 ||
-		!strings.Contains(string(body["msg"]), "not add tasks") {
-		t.Errorf("Sam, who may only read Roadmap, made a task there: %d %s, %d tasks", code, body["msg"], tasksIn(roadmap))
-	}
-	code, body = makeTask(sam, "0")
-	var made struct {
-		TaskUUID string `json:"task_uuid"`
-		Made     bool   `json:"made"`
-		Linked   bool   `json:"linked"`
-	}
-	_ = json.Unmarshal(body["data"], &made)
-	if code != http.StatusCreated || !made.Made || !made.Linked || tasks() != 1 {
-		t.Fatalf("Sam makes the task: %d %v, %d tasks", code, body, tasks())
-	}
-	var mine int
-	if err := env.PG.QueryRow(`SELECT count(*) FROM tasks WHERE id = $1 AND created_by = $2`, made.TaskUUID, sam.UserPostgresInfo.Id).Scan(&mine); err != nil || mine != 1 {
-		t.Errorf("the task's row, made as Sam: %d, %v", mine, err)
-	}
-	var linked int
-	if err := env.PG.QueryRow(`SELECT count(*) FROM calendar_event_files WHERE event_id = $1 AND ref_kind = 'task' AND ref_uuid = $2 AND deleted_at IS NULL`,
-		e.ID, made.TaskUUID).Scan(&linked); err != nil || linked != 1 {
-		t.Errorf("the task on the event: %d, %v; want its one link", linked, err)
-	}
-	if _, got := artefacts(maya); len(got) != 1 || got[0].ActionItems[0].Task != made.TaskUUID || got[0].ActionItems[1].Task != "" {
-		t.Errorf("the item's task as the event shows it: %+v", got)
-	}
-	if code, body := makeTask(sam, "0"); code != http.StatusOK || !strings.Contains(string(body["data"]), made.TaskUUID) || tasks() != 1 {
-		t.Errorf("again: %d %v, %d tasks; want the same task and no second", code, body, tasks())
+	// Making an item's task is the AI edition's: business/AI registers the
+	// maker (calendarBusiness.OnMakeActionTask). Without it every item answers
+	// 404 and no task is made; the recap's reads, its deletion and "send the
+	// recap to guests" hold in both editions.
+	ai, want := helpers.FeatureRegistered(helpers.FeatureNameAI), 0
+	if !ai {
+		if code, body := makeTask(sam, "0"); code != http.StatusNotFound || tasks() != 0 {
+			t.Errorf("an edition without AI made an item's task: %d %v, %d tasks", code, body, tasks())
+		}
+	} else {
+		want = 1
+		if code, body := makeTask(maya, "0"); code != http.StatusForbidden || tasks() != 0 || !strings.Contains(string(body["msg"]), "made this event") {
+			t.Errorf("Maya, who may add tasks to the project but only read the event, made a task: %d %s, %d tasks", code, body["msg"], tasks())
+		}
+		if code, _ := makeTask(lee, "0"); code != http.StatusNotFound || tasks() != 0 {
+			t.Errorf("Lee, not on the event, made a task: %d, %d tasks", code, tasks())
+		}
+		if code, _ := makeTask(sam, "7"); code != http.StatusNotFound {
+			t.Errorf("an item the call doesn't have: %d", code)
+		}
+		if code, body := makeTaskOn(sam, otherKey, "0"); code != http.StatusNotFound || tasks() != 0 || strings.Contains(fmt.Sprint(body), "finance") {
+			t.Errorf("Sam read Lee's call's recap through his own event: %d %v, %d tasks", code, body, tasks())
+		}
+		// Sam may change the event, and the project he picks has its say too: one
+		// he isn't in is no project of his (its name untold), and one he may only
+		// read takes no task from him.
+		if code, body := makeTaskIn(sam, key, "0", payroll); code != http.StatusForbidden || tasksIn(payroll) != 0 ||
+			!strings.Contains(string(body["msg"]), "not found") || strings.Contains(string(body["msg"]), "Payroll") {
+			t.Errorf("Sam, not in Payroll, made a task there: %d %s, %d tasks", code, body["msg"], tasksIn(payroll))
+		}
+		if code, body := makeTaskIn(sam, key, "0", roadmap); code != http.StatusForbidden || tasksIn(roadmap) != 0 ||
+			!strings.Contains(string(body["msg"]), "not add tasks") {
+			t.Errorf("Sam, who may only read Roadmap, made a task there: %d %s, %d tasks", code, body["msg"], tasksIn(roadmap))
+		}
+		code, body = makeTask(sam, "0")
+		var made struct {
+			TaskUUID string `json:"task_uuid"`
+			Made     bool   `json:"made"`
+			Linked   bool   `json:"linked"`
+		}
+		_ = json.Unmarshal(body["data"], &made)
+		if code != http.StatusCreated || !made.Made || !made.Linked || tasks() != 1 {
+			t.Fatalf("Sam makes the task: %d %v, %d tasks", code, body, tasks())
+		}
+		var mine int
+		if err := env.PG.QueryRow(`SELECT count(*) FROM tasks WHERE id = $1 AND created_by = $2`, made.TaskUUID, sam.UserPostgresInfo.Id).Scan(&mine); err != nil || mine != 1 {
+			t.Errorf("the task's row, made as Sam: %d, %v", mine, err)
+		}
+		var linked int
+		links, err := entityLinkBusiness.EventLinks(context.Background(), []string{e.ID})
+		for _, l := range links[e.ID] {
+			if l.Kind == "task" && l.ID == made.TaskUUID {
+				linked++
+			}
+		}
+		if err != nil || linked != 1 {
+			t.Errorf("the task on the event: %d, %v; want its one link", linked, err)
+		}
+		if _, got := artefacts(maya); len(got) != 1 || got[0].ActionItems[0].Task != made.TaskUUID || got[0].ActionItems[1].Task != "" {
+			t.Errorf("the item's task as the event shows it: %+v", got)
+		}
+		if code, body := makeTask(sam, "0"); code != http.StatusOK || !strings.Contains(string(body["data"]), made.TaskUUID) || tasks() != 1 {
+			t.Errorf("again: %d %v, %d tasks; want the same task and no second", code, body, tasks())
+		}
 	}
 
 	// Its call deleted (softly), its items are no one's to make tasks of.
@@ -260,7 +278,7 @@ func TestAnEventsCallRecapOnTheEventAndItsTasks(t *testing.T) {
 		map[string]string{"eventId": e.ID, "key": key}); rec.Code != http.StatusOK {
 		t.Fatalf("Sam deletes the call: %d %s", rec.Code, rec.Body.String())
 	}
-	if code, body := makeTask(sam, "1"); code != http.StatusNotFound || tasks() != 1 {
+	if code, body := makeTask(sam, "1"); code != http.StatusNotFound || tasks() != want {
 		t.Errorf("a deleted call's item made a task: %d %v, %d tasks", code, body, tasks())
 	}
 

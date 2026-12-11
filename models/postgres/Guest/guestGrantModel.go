@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"time"
 
+	guestDomain "github.com/akashc777/OneCamp/domain/Guest"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	"github.com/akashc777/OneCamp/models/pgexec"
@@ -70,6 +71,11 @@ type GuestGrant struct {
 	UnlockVersion int        `json:"-"`
 	PublishedAt   *time.Time `json:"published_at,omitempty"`
 	PublishedBy   *uuid.UUID `json:"published_by,omitempty"`
+
+	// InviteeEmail is the address a board invite was made for and mailed to
+	// (migration 630), trimmed and in lower case; nil for a plain link, which
+	// names no one.
+	InviteeEmail *string `json:"invitee_email,omitempty"`
 }
 
 // ErrSlugTaken is an address another live grant has.
@@ -129,7 +135,7 @@ type scanner interface {
 }
 
 const grantColumns = `id, resource_type, resource_id, capability, created_by, expires_at, revoked_at, created_at,
-	slug, indexable, allow_copies, password_hash, unlock_version, published_at, published_by`
+	slug, indexable, allow_copies, password_hash, unlock_version, published_at, published_by, invitee_email`
 
 // grantRow is scanGrant for pgexec's reads.
 func grantRow(r pgexec.Row) (*GuestGrant, error) { return scanGrant(r) }
@@ -137,12 +143,15 @@ func grantRow(r pgexec.Row) (*GuestGrant, error) { return scanGrant(r) }
 func scanGrant(s scanner) (*GuestGrant, error) {
 	var g GuestGrant
 	var revokedAt, expiresAt, publishedAt sql.NullTime
-	var slug, password sql.NullString
+	var slug, password, invitee sql.NullString
 	var publishedBy uuid.NullUUID
 	if err := s.Scan(&g.Id, &g.ResourceType, &g.ResourceID, &g.Capability,
 		&g.CreatedBy, &expiresAt, &revokedAt, &g.CreatedAt,
-		&slug, &g.Indexable, &g.AllowCopies, &password, &g.UnlockVersion, &publishedAt, &publishedBy); err != nil {
+		&slug, &g.Indexable, &g.AllowCopies, &password, &g.UnlockVersion, &publishedAt, &publishedBy, &invitee); err != nil {
 		return nil, err
+	}
+	if invitee.Valid {
+		g.InviteeEmail = &invitee.String
 	}
 	if revokedAt.Valid {
 		g.RevokedAt = &revokedAt.Time
@@ -188,6 +197,24 @@ func CreateLockedGrant(ctx context.Context, tokenHash []byte, resourceType, reso
 		return uuid.Nil, err
 	}
 	return id, nil
+}
+
+// CreateInvite is CreateLockedGrant for a board invite: the grant is written
+// with the address it is for (email, as NormalInviteAddress keeps it), in one
+// statement that writes nothing when the resource already holds a live invite
+// for that address (domain/Guest InsertInvite). made is false then, and no
+// row was written.
+func CreateInvite(ctx context.Context, tokenHash []byte, resourceType, resourceID, capability string, createdBy uuid.UUID, expiresAt *time.Time, passwordHash *string, email string) (id uuid.UUID, made bool, err error) {
+	id = uuid.New()
+	n, err := pgexec.Exec(ctx, guestDomain.InsertInvite(liveSQL(10)), id, tokenHash, resourceType, resourceID, capability, createdBy, expiresAt, passwordHash, email, LinkCapDays(ctx))
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "models/Guest/CreateInvite err: %+v", err)
+		return uuid.Nil, false, err
+	}
+	if n == 0 {
+		return uuid.Nil, false, nil
+	}
+	return id, true, nil
 }
 
 // GetActiveByHash returns the active (non-revoked, non-expired) grant for a
@@ -368,11 +395,16 @@ func WithActiveGrants(ctx context.Context, resourceType string, ids []string) (m
 	return live, rows.Err()
 }
 
-// ListActiveForResource is the live grants to one resource, newest first.
+// ListActiveForResource is the live grants to one resource, newest first:
+// its share links and its guest invites.
 func ListActiveForResource(ctx context.Context, resourceType, resourceID string) ([]*GuestGrant, error) {
-	q := `SELECT ` + grantColumns + ` FROM guest_grants
-		WHERE resource_type = $1 AND resource_id = $2 AND ` + liveSQL(3) + `
-		ORDER BY created_at DESC LIMIT 100`
+	return ListActiveOfKind(ctx, resourceType, resourceID, guestDomain.AllGrants)
+}
+
+// ListActiveOfKind is the live grants of one kind to one resource, newest
+// first (guestDomain.ListForResource).
+func ListActiveOfKind(ctx context.Context, resourceType, resourceID string, kind guestDomain.ListKind) ([]*GuestGrant, error) {
+	q := guestDomain.ListForResource(grantColumns, liveSQL(3), kind)
 	out, err := pgexec.Query(ctx, q, grantRow, resourceType, resourceID, LinkCapDays(ctx))
 	if err != nil {
 		return nil, err

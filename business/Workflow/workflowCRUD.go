@@ -40,6 +40,9 @@ type WorkflowInput struct {
 	// A project rule's project ("" for a workspace workflow); set by the
 	// project's routes, never by the body.
 	ProjectID string
+	// A table rule's table ("" for every other rule); set by the table's
+	// routes, never by the body.
+	TableID string
 	// Conditions are read against the task when a task rule runs; ElseActions
 	// run when they don't hold (task rules only).
 	Conditions  Conditions
@@ -58,6 +61,7 @@ type validatedWorkflow struct {
 	elseActionsJSON   string
 	conditionsJSON    string
 	projectID         *uuid.UUID
+	tableID           *uuid.UUID
 }
 
 // fields is the row a validated input saves.
@@ -65,7 +69,7 @@ func (v *validatedWorkflow) fields(in *WorkflowInput) workflowModel.Fields {
 	return workflowModel.Fields{
 		Name: in.Name, IsActive: in.IsActive, TriggerType: v.triggerType, TriggerConfigJSON: v.triggerConfigJSON,
 		BotName: v.botName, ChannelId: v.channelID, KeywordsJSON: v.keywordsJSON, MatchType: in.MatchType,
-		ActionsJSON: v.actionsJSON, ProjectId: v.projectID, ConditionsJSON: v.conditionsJSON, ElseActionsJSON: v.elseActionsJSON,
+		ActionsJSON: v.actionsJSON, ProjectId: v.projectID, TableId: v.tableID, ConditionsJSON: v.conditionsJSON, ElseActionsJSON: v.elseActionsJSON,
 	}
 }
 
@@ -155,7 +159,18 @@ func validate(in *WorkflowInput) (*validatedWorkflow, error) {
 
 	// Actions.
 	timed := out.triggerType == workflowModel.TriggerSchedule || isDueTrigger(out.triggerType)
-	if strings.TrimSpace(in.ProjectID) != "" {
+	if strings.TrimSpace(in.TableID) != "" {
+		id, perr := uuid.Parse(strings.TrimSpace(in.TableID))
+		if perr != nil || strings.TrimSpace(in.ProjectID) != "" {
+			return nil, fmt.Errorf("invalid table")
+		}
+		out.tableID = &id
+		if !isRowTrigger(out.triggerType) {
+			return nil, fmt.Errorf("a table's rules start from a row being made or changed")
+		}
+	} else if isRowTrigger(out.triggerType) {
+		return nil, fmt.Errorf("rules on rows are a table's rules")
+	} else if strings.TrimSpace(in.ProjectID) != "" {
 		id, perr := uuid.Parse(strings.TrimSpace(in.ProjectID))
 		if perr != nil {
 			return nil, fmt.Errorf("invalid project")
@@ -175,6 +190,14 @@ func validate(in *WorkflowInput) (*validatedWorkflow, error) {
 	}
 
 	mode := modeOf(out.triggerType, in.TriggerConfig)
+	// A row's conditions read its cells, a task's its fields: neither the
+	// other's (after the trim validate gives them below).
+	if err := in.Conditions.validate(); err != nil {
+		return nil, err
+	}
+	if err := in.Conditions.forMode(mode == modeRow); err != nil {
+		return nil, err
+	}
 	if mode == modeEvent && (len(in.Conditions.Items) > 0 || len(in.ElseActions) > 0) {
 		return nil, fmt.Errorf("conditions and an otherwise branch are for rules about tasks")
 	}
@@ -183,9 +206,6 @@ func validate(in *WorkflowInput) (*validatedWorkflow, error) {
 	}
 	if mode == modeEachTask && len(in.ElseActions) > 0 {
 		return nil, fmt.Errorf("a schedule for each task has no otherwise: its conditions choose the tasks")
-	}
-	if err := in.Conditions.validate(); err != nil {
-		return nil, err
 	}
 	// Every door: deciding, and testing the door, are for arriving work only
 	// (after the conditions are trimmed, so a padded field is the field).
@@ -235,6 +255,8 @@ const (
 	// modeEachTask: a schedule that acts for each task its conditions hold
 	// for.
 	modeEachTask
+	// modeRow: the row a table's event is about (rowTrigger.go).
+	modeRow
 )
 
 // modeOf is what a rule's steps act on.
@@ -247,6 +269,8 @@ func modeOf(triggerType string, cfg map[string]interface{}) int {
 		return modeOnce
 	case isTaskTrigger(triggerType):
 		return modeTask
+	case isRowTrigger(triggerType):
+		return modeRow
 	}
 	return modeEvent
 }
@@ -256,6 +280,18 @@ func validateActions(actions []WorkflowAction, triggerType string, mode int) err
 	made := false
 	for i := range actions {
 		act := &actions[i]
+		if isRowAction(act.Type) {
+			if mode != modeRow {
+				return fmt.Errorf("%s works on the row a table's rule is about", act.Type)
+			}
+			if err := validateRowAction(act); err != nil {
+				return err
+			}
+			continue
+		}
+		if mode == modeRow && act.Type != ActionReply && act.Type != ActionCreateTask {
+			return fmt.Errorf("a table's rule changes the row, posts to a channel or makes a task")
+		}
 		if isTaskAction(act.Type) {
 			switch {
 			case mode == modeEvent:
@@ -403,7 +439,7 @@ func UpdateWorkflow(ctx context.Context, id uuid.UUID, in WorkflowInput, actor A
 	if !canManage(actor, existing) {
 		return nil, errForbidden
 	}
-	if existing.ProjectId != nil {
+	if ownedElsewhere(existing) {
 		return nil, errProjectRule
 	}
 	if err := normalizeTaskStatusTrigger(ctx, &in); err != nil {
@@ -436,7 +472,7 @@ func SetActive(ctx context.Context, id uuid.UUID, isActive bool, actor Actor) er
 	if !canManage(actor, existing) {
 		return errForbidden
 	}
-	if existing.ProjectId != nil {
+	if ownedElsewhere(existing) {
 		return errProjectRule
 	}
 	if err := workflowModel.SetWorkflowActive(ctx, id, isActive); err != nil {
@@ -459,7 +495,7 @@ func DeleteWorkflow(ctx context.Context, id uuid.UUID, actor Actor) error {
 	if !canManage(actor, existing) {
 		return errForbidden
 	}
-	if existing.ProjectId != nil {
+	if ownedElsewhere(existing) {
 		return errProjectRule
 	}
 	if err := workflowModel.SoftDeleteWorkflow(ctx, id); err != nil {
@@ -490,10 +526,17 @@ func GetWorkflow(ctx context.Context, id uuid.UUID, actor Actor) (*workflowModel
 	if !canManage(actor, wf) {
 		return nil, errForbidden
 	}
-	if wf.ProjectId != nil {
+	if ownedElsewhere(wf) {
 		return nil, errProjectRule
 	}
 	return wf, nil
+}
+
+// ownedElsewhere is a rule a project or a table keeps, which the workspace's
+// workflow routes neither show nor change: their own routes check standing
+// in the project or the table, which these don't.
+func ownedElsewhere(wf *workflowModel.Workflow) bool {
+	return wf.ProjectId != nil || wf.TableId != nil
 }
 
 // IsForbidden / IsNotFound let the controller map business errors to HTTP codes.

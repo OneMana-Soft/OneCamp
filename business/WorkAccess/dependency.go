@@ -60,16 +60,17 @@ var ErrAcrossProjects error = acrossRefusal{}
 // that isn't archived (an archived project's tasks are read-only). Otherwise
 // a Refusal. Pure.
 func MayUnlink(v Verdict) error {
-	if err := v.Standing.CheckTask(NeedEditTask, v.Facts); err != nil {
+	if err := v.Standing.checkTask(NeedEditTask, v.Facts); err != nil {
 		return err
 	}
 	return notArchived(v.Standing)
 }
 
-// notArchived is a Refusal, in words, for a task of an archived project.
+// notArchived is a Refusal, in words, for a task of an archived project:
+// whoever asks, a link to it is this rule's, not the role rule's, to refuse.
 func notArchived(s Standing) error {
 	if s.Archived {
-		return &Refusal{Need: NeedEditTask, Standing: s}
+		return ArchivedRefusal(NeedEditTask)
 	}
 	return nil
 }

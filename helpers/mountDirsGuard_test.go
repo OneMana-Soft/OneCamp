@@ -97,6 +97,7 @@ func scratchInstall(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(dir, ".env"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	withInvalidIndexCheck(t, dir)
 	return dir
 }
 

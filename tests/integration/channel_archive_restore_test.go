@@ -144,7 +144,7 @@ func TestAnArchivedChannelStaysFoundAndComesBack(t *testing.T) {
 
 	// The archived list says who may restore it.
 	for who, want := range map[string]uint8{"mod": 1, "member": 0} {
-		list, _, err := channelDomain.GetUserArchivedChannelListWithLatestPost(ctx, uids[who], nil, 0, 20)
+		list, _, err := channelDomain.ChannelList(ctx, uids[who], channelDomain.ListOptions{Scope: channelDomain.ListMine, State: channelDomain.ListArchived, Size: 20})
 		if err != nil || len(list) != 1 {
 			t.Fatalf("%s's archived channels: %v (%v)", who, list, err)
 		}

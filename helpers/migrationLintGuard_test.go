@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,7 +51,10 @@ var bigTables = append(append([]string{}, hotTables...),
 
 // migrationLintExcused is "<version>:<rule>" -> why that file may break it.
 var migrationLintExcused = map[string]string{
+	"617:L6": "events.times_set_at is gcal-16's (V-816); 611's events.dav_name is gcal-8 H6's, LIVE in B331 before a release cut raised the floor: two heads, one pair each",
+	"646:L6": "triage_items.message_kind/message_id are forms06's chat door (asana-06); 605's triage_items source check (mail) is triage mail's, LIVE since 0da1510dd before a release cut raised the floor: two heads, one pair each",
 	"606:L5": "users.github_login is written only by CreateExternalGitHubUser, with a login GitHub gave (sync, webhook or import), and GitHub caps one at 39 characters; idx_users_github_login keyed the same text since 39, so the lower() key that replaces it adds no new limit",
+	"619:L5": "same whole-name keys it replaces; no new limit",
 }
 
 // redundantIndexesHeld are the live indexes another index, primary key or
@@ -66,7 +70,7 @@ var redundantIndexesHeld = map[string]string{
 var (
 	mlVersion     = regexp.MustCompile(`^(\d+)_.*\.up\.sql$`)
 	mlCreateTable = regexp.MustCompile(`(?is)CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?"?(\w+)"?\s*\((.*?)\n\)`)
-	mlColumn      = regexp.MustCompile(`(?im)^\s*"?(\w+)"?\s+(text|citext|varchar(?:\s*\(\s*(\d+)\s*\))?|character\s+varying(?:\s*\(\s*(\d+)\s*\))?)\b`)
+	mlColumn      = regexp.MustCompile(`(?im)^\s*"?(\w+)"?\s+(text\b|citext\b|varchar(?:\s*\(\s*(\d+)\s*\)|\b)|character\s+varying(?:\s*\(\s*(\d+)\s*\)|\b))`)
 	mlInlineKey   = regexp.MustCompile(`(?im)^\s*"?(\w+)"?\s+[^,\n]*?\b(PRIMARY\s+KEY|UNIQUE)\b(\s*\()?`)
 	mlTableKey    = regexp.MustCompile(`(?is)(?:CONSTRAINT\s+"?(\w+)"?\s+)?(PRIMARY\s+KEY|UNIQUE)\s*\(([^)]*)\)`)
 	mlAlterTable  = regexp.MustCompile(`(?is)ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:public\.)?"?(\w+)"?\s+(.*?);`)
@@ -352,7 +356,13 @@ func mlLint(files []mlFile, floor int, excused map[string]string) ([]string, map
 	}
 	// L6: one feature = one file pair per head (transactional files only:
 	// CONCURRENTLY files are one statement each by necessity).
+	// A file excused from L6 belongs to a later head than the files it shares
+	// a table with: they landed before the release cut raised the floor.
 	for tb, fs := range touched {
+		fs = slices.DeleteFunc(slices.Clone(fs), func(n string) bool {
+			_, ok := excused[strings.SplitN(n, "_", 2)[0]+":L6"]
+			return ok
+		})
 		if len(fs) > 1 && mlSameFeature(fs) {
 			out = append(out, fmt.Sprintf("L6: %v all ALTER %s: fold them into one file pair before the head lands", fs, tb))
 		}
@@ -384,8 +394,9 @@ func mlSameFeature(fs []string) bool {
 	return true
 }
 
-// L7: the down exists, is not empty, and undoes what the up named: drops
-// each table and index it created, recreates each index it dropped.
+// L7: the down exists, is not empty, never runs CONCURRENTLY, and undoes
+// what the up named: drops each table and index it created, recreates each
+// index it dropped.
 func mlCheckDown(f mlFile, fail func(mlFile, string, string)) {
 	if !f.hasDown {
 		fail(f, "L7", "no down file")
@@ -395,6 +406,10 @@ func mlCheckDown(f mlFile, fail func(mlFile, string, string)) {
 	if strings.TrimSpace(strings.ReplaceAll(down, ";", "")) == "" {
 		fail(f, "L7", "empty down file")
 		return
+	}
+	// f.down has no comments, so a comment that names CONCURRENTLY passes.
+	if mlConcurrent.MatchString(down) {
+		fail(f, "L7", "the down runs CONCURRENTLY, but sqlx-cli 0.8 reverts in a transaction whatever its first line says; a plain DROP INDEX IF EXISTS under a short lock_timeout (migration 358's precedent)")
 	}
 	for _, m := range mlCreateTable.FindAllStringSubmatch(f.sql, -1) {
 		if !regexp.MustCompile(`drop\s+table[^;]*\b` + strings.ToLower(m[1]) + `\b`).MatchString(down) {
@@ -476,6 +491,23 @@ func TestRedundantIndexesOnlyGetFewer(t *testing.T) {
 
 // The lint catches each rule's fixture: replayed with floor 1, so version 1
 // is the shipped schema and the rest are new files.
+// L5 reads a varchar's length: an index keyed on a varchar(32) is bounded,
+// one on a varchar over 676 characters, a bare varchar or a text is not. (A
+// \b after varchar(n)'s closing parenthesis never matched, so every
+// varchar(n) read as unbounded text.)
+func TestMigrationLintReadsAVarcharsLength(t *testing.T) {
+	base := mlFile{version: 1, name: "1_base.up.sql", hasDown: true, down: "DROP TABLE things;",
+		sql: "CREATE TABLE things (\n id uuid PRIMARY KEY,\n \"kind\" varchar(32) NOT NULL,\n ref character varying (128),\n note varchar(2000),\n bare varchar,\n body text\n);"}
+	for col, unbounded := range map[string]bool{"kind": false, "ref": false, "note": true, "bare": true, "body": true} {
+		f := mlFile{version: 2, name: "2_idx.up.sql", hasDown: true, down: "DROP INDEX idx_things_" + col + ";",
+			sql: "CREATE INDEX idx_things_" + col + " ON things (" + col + ");"}
+		found, _ := mlLint([]mlFile{base, f}, 1, nil)
+		if got := strings.Contains(strings.Join(found, "\n"), "L5"); got != unbounded {
+			t.Errorf("an index on things.%s: L5 %v, want %v (%v)", col, got, unbounded, found)
+		}
+	}
+}
+
 func TestMigrationLintCatchesTheFixtures(t *testing.T) {
 	base := mlFile{version: 1, name: "1_base.up.sql", hasDown: true, down: "DROP TABLE tasks; DROP TABLE notes;",
 		sql: "CREATE TABLE tasks (\n id uuid PRIMARY KEY,\n project_id uuid,\n title text\n);\nCREATE TABLE notes (\n id uuid PRIMARY KEY,\n body text\n);\nCREATE INDEX idx_tasks_project ON tasks (project_id);\nCREATE INDEX idx_notes_body_len ON notes (length(body));\n"}
@@ -490,6 +522,7 @@ func TestMigrationLintCatchesTheFixtures(t *testing.T) {
 		{"an index the primary key covers", "L4", mlFile{sql: "CREATE INDEX idx_notes_id ON notes (id);", down: "DROP INDEX idx_notes_id;", hasDown: true}},
 		{"a down that does not restore its index", "L7", mlFile{sql: "DROP INDEX IF EXISTS idx_notes_body_len;", down: "SELECT 1;", hasDown: true}},
 		{"no down file", "L7", mlFile{sql: "CREATE INDEX idx_notes_body_len2 ON notes (length(body));"}},
+		{"a down that drops CONCURRENTLY", "L7", mlFile{raw: []byte("-- no-transaction\n"), sql: "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_tasks_title_len ON tasks (length(title));", down: "DROP INDEX CONCURRENTLY IF EXISTS idx_tasks_title_len;", hasDown: true}},
 	}
 	for _, c := range cases {
 		c.f.version, c.f.name = 2, "2_fixture.up.sql"
@@ -533,6 +566,22 @@ func TestL6CountsFilesNotStatements(t *testing.T) {
 	}
 	if found, _ := mlLint(two, 1, nil); !l6(found) {
 		t.Errorf("two files of one feature that ALTER notes: the lint found %q, want an L6 finding", found)
+	}
+	if found, _ := mlLint(two, 1, map[string]string{"3:L6": "a later head's"}); l6(found) {
+		t.Errorf("the second file excused from L6 (a later head's): the lint found %q, want no L6 finding", found)
+	}
+	// An excusal is for its own file alone: a new head's two files on the
+	// same table still fold into one pair (CR-618 F1).
+	newHead := []mlFile{base, two[2],
+		file(4, "4_notes_pinned_by.up.sql", "ALTER TABLE notes ADD COLUMN pinned_by uuid;", "ALTER TABLE notes DROP COLUMN pinned_by;"),
+		file(5, "5_notes_pinned_note.up.sql", "ALTER TABLE notes ADD COLUMN pinned_note text;", "ALTER TABLE notes DROP COLUMN pinned_note;"),
+	}
+	found, _ := mlLint(newHead, 1, map[string]string{"3:L6": "a later head's"})
+	named := slices.ContainsFunc(found, func(f string) bool {
+		return strings.HasPrefix(f, "L6: [4_notes_pinned_by.up.sql 5_notes_pinned_note.up.sql]")
+	})
+	if !named {
+		t.Errorf("3 excused, a new head's 4 and 5 ALTER notes: the lint found %q, want an L6 finding naming [4 5]", found)
 	}
 	one := []mlFile{base,
 		file(2, "2_notes_body.up.sql", "ALTER TABLE notes DROP CONSTRAINT IF EXISTS notes_body_check;\nALTER TABLE notes ADD CONSTRAINT notes_body_check CHECK (body <> '') NOT VALID;\nALTER TABLE notes VALIDATE CONSTRAINT notes_body_check;",

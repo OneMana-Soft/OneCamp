@@ -10,9 +10,9 @@ import (
 	"time"
 
 	importProvider "github.com/akashc777/OneCamp/business/Import/provider"
+	prefDomain "github.com/akashc777/OneCamp/domain/UserNotificationPreference"
 	"github.com/akashc777/OneCamp/helpers"
 	importModels "github.com/akashc777/OneCamp/models/postgres/Import"
-	prefModels "github.com/akashc777/OneCamp/models/postgres/UserNotificationPreference"
 )
 
 // taskDates are st's start and due as the task keeps them: a time the source
@@ -31,8 +31,8 @@ func dayOr(at *time.Time, day importProvider.Day, loc *time.Location) *time.Time
 }
 
 // dayZone is where an import's days fall: the zone the admin's browser sent
-// with the job (options.time_zone), else the one they set with their quiet
-// hours (the one place a person's zone is kept), else none.
+// with the job (options.time_zone), else the one they keep (their person
+// preference, else their quiet hours': prefDomain.ZonesOf), else none.
 // A name Go can't read, or the server's own zone, is no zone: noon UTC, never
 // a failed import.
 func dayZone(ctx context.Context, job *importModels.Job, opts importProvider.JobOptions) *time.Location {
@@ -44,7 +44,7 @@ func dayZone(ctx context.Context, job *importModels.Job, opts importProvider.Job
 		return nil
 	}
 	id := job.TriggeredBy.String()
-	zones, err := prefModels.ZonesOf(ctx, []string{id})
+	zones, err := prefDomain.ZonesOf(ctx, []string{id})
 	if err != nil {
 		return nil
 	}

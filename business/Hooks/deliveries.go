@@ -46,6 +46,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"sync"
@@ -441,7 +442,7 @@ func send(ctx context.Context, d models.Row, t models.Target) (models.Outcome, s
 	resp, err := client.Do(req)
 	ms := int(now().Sub(start).Milliseconds())
 	if err != nil {
-		return models.Outcome{Error: "Couldn't reach it: " + err.Error(), Ms: ms}, ""
+		return models.Outcome{Error: "Couldn't reach it: " + reachError(err), Ms: ms}, ""
 	}
 	defer resp.Body.Close()
 	answer, _ := io.ReadAll(io.LimitReader(resp.Body, loggedBody))
@@ -451,6 +452,19 @@ func send(ctx context.Context, d models.Row, t models.Target) (models.Outcome, s
 		o.Error = fmt.Sprintf("It answered %d.", status)
 	}
 	return o, string(answer)
+}
+
+// reachError is why a try couldn't reach its webhook, without its address:
+// the client's error names the URL it sent to (url.Error), and a URL can hold
+// a credential (a Slack, Discord or Teams path token, an Azure Function's
+// ?code=), so it is said from the error under it ("dial tcp …: connection
+// refused", "context deadline exceeded") for every reader at once.
+func reachError(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		return ue.Err.Error()
+	}
+	return err.Error()
 }
 
 // tellCreator emails a webhook's creator that it paused itself, once a pause.

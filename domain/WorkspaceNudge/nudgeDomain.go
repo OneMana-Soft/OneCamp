@@ -39,10 +39,17 @@ const UpsertMany = `INSERT INTO workspace_nudges (
 
 // SupersedeStale closes, in one statement, every open nudge of anyone that
 // the pass did not keep: $1 and $2 are the kept pairs (member, dedup key),
-// and a member with no pair keeps nothing. It answers each one it closed and
-// whose it was.
+// and a member with no pair keeps nothing. Only the pass's own source's
+// nudges ($3, source_type): another writer's (an agent's regression nudge)
+// are never its to close. Only for the members from $5 on in uuid order, the
+// first the pass's read took up; and $4, when set, only for those before it,
+// where that read was cut off: the ones between were read whole. It answers
+// each one it closed and whose it was.
 const SupersedeStale = `UPDATE workspace_nudges n SET status = 'superseded', updated_at = NOW()
 	WHERE n.status = 'open'
+	  AND n.source_type = $3
+	  AND n.user_id >= $5::uuid
+	  AND ($4::uuid IS NULL OR n.user_id < $4::uuid)
 	  AND NOT EXISTS (
 		SELECT 1 FROM unnest($1::uuid[], $2::text[]) AS k(user_id, dedup_key)
 		WHERE k.user_id = n.user_id AND k.dedup_key = n.dedup_key)

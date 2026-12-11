@@ -7,9 +7,9 @@ package business_test
 // sort by a stored number, a sort by a formula and a filter along the cell
 // index: no read of the rows or the cell index through, and a bounded number
 // of index entries for the rows it shows. A filter that keeps few rows,
-// sorted by another field, is held to the same budget. A search reads every
-// row's cells (no index answers it yet): its first window is measured and
-// said on its own line. That is what the server's
+// sorted by another field, is held to the same budget, and so is a search
+// (a find), through the rows' trigram index (migrations 639 and 641, airtable-16).
+// That is what the server's
 // count after a fill (CountAfterFill: VACUUM, then ANALYZE) buys: Postgres 12
 // never vacuums a table for rows added, so until a vacuum marks the fill's
 // pages whole, every entry an index walk reads is fetched from the table,
@@ -24,8 +24,10 @@ package business_test
 // Then, over HTTP as the web asks: what a reader waits for at the top, the
 // middle and the end of a sort, two filters and a search (p50 and p95, with
 // the machine's facts, written to $BUDGET_OUT when set: 30 windows a place
-// then, 3 otherwise), held only to work, never to time; and Table Access
-// View on every read, the count that picks a filter's read included.
+// then, 3 otherwise), held only to work, never to time: a window at any
+// place reads at most a rung of rows before it (business/RowQuery ladder.go,
+// airtable-16) and its own; and Table Access View on every read, the count
+// that picks a filter's read included.
 //
 // Run: integ_rel.sh <worktree> <log> '^TestTheFirstWindowsAfterAHundredThousandRowFill$' with PKGS='./business/RowQuery/'
 
@@ -59,14 +61,7 @@ const scaleRows = 100000
 // Postgres has read, from its cache or the disk.
 func heapBlocks(ctx context.Context, t *testing.T) int64 {
 	t.Helper()
-	readsNow(ctx, t) // the collector has every transaction so far
-	var n int64
-	err := postgresInit.DBConn.SqlDB.QueryRowContext(ctx, `SELECT COALESCE(SUM(heap_blks_read + heap_blks_hit), 0)
-		FROM pg_statio_user_tables WHERE relname IN ('data_table_cell_index', 'data_table_rows')`).Scan(&n)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return n
+	return integration.SettledTableStats(ctx, t, "data_table_cell_index", "data_table_rows").HeapBlocks
 }
 
 // sortPlan is the plan of a sort's walk along the cell index, run: its top
@@ -117,8 +112,10 @@ func TestTheFirstWindowsAfterAHundredThousandRowFill(t *testing.T) {
 	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	statementsGetAMinute(t)
+	integration.StatementsGetAMinute(t)
 	integration.SetupDgraph(t)
+	// The views' lists and ladders (lists.go, ladder.go) are in Redis.
+	integration.SetupRedis(t)
 	// Only the server's count, or the test's, counts the tables here.
 	noAutovacuumOn(ctx, t, "data_table_rows", "data_table_cell_index")
 	me := uuid.New()
@@ -270,13 +267,6 @@ func TestTheFirstWindowsAfterAHundredThousandRowFill(t *testing.T) {
 		t.Errorf("after the server's count, a sort's first window fetched %.0f entries from the table one by one", fetched)
 	}
 	for name, c := range counted {
-		// A search reads every row's cells (runner.go searchSQL): no index
-		// answers it yet, so its number is measured and said on its own
-		// line, never held to a sort's budget or left out.
-		if name == "a search" {
-			t.Logf("after the server's count, a search's first window read %d index entries in %v (its own line)", c.entries, c.took.Round(time.Microsecond))
-			continue
-		}
 		if c.seqScans != 0 {
 			t.Errorf("after the server's count, %s: the first window read the rows or the cell index through %d times", name, c.seqScans)
 		}
@@ -324,15 +314,68 @@ func TestTheFirstWindowsAfterAHundredThousandRowFill(t *testing.T) {
 			t.Errorf("its owner, %s, on the private table: %d with %d rows", m.name, code, len(out.Data.Rows))
 		}
 	}
+	if os.Getenv("BUDGET_OUT") != "" {
+		writeCosts(ctx, t, tb.Id, owner, item, ids)
+	}
 }
+
+// writeCosts says what the find's index (migration 641) costs a write at
+// 100,000 rows: a cell edited (PatchRow, 30 times) and 1,000 rows made at
+// once (Batch, an import's unit), with the index as the migration makes it
+// (fastupdate off), with fastupdate on, and with no index. Measured only,
+// with $BUDGET_OUT.
+func writeCosts(ctx context.Context, t *testing.T, table uuid.UUID, owner dataTable.Actor, item *model.Field, ids []uuid.UUID) {
+	t.Helper()
+	for n, way := range []struct{ name, sql string }{
+		{"the find index, fastupdate off (as made)", ""},
+		{"the find index, fastupdate on", `ALTER INDEX idx_table_rows_find SET (fastupdate = on)`},
+		{"no find index", `DROP INDEX idx_table_rows_find`},
+	} {
+		if way.sql != "" {
+			if _, err := postgresInit.DBConn.SqlDB.ExecContext(ctx, way.sql); err != nil {
+				t.Fatalf("%s: %v", way.name, err)
+			}
+		}
+		var took []time.Duration
+		for i := 0; i < 30; i++ {
+			row := ids[(n*30+i)*997%len(ids)]
+			began := time.Now()
+			if _, err := dataTable.PatchRow(ctx, table, row, map[string]interface{}{item.Id.String(): fmt.Sprintf("Line edited %d %d", n, i)}, owner); err != nil {
+				t.Fatalf("%s: edit: %v", way.name, err)
+			}
+			took = append(took, time.Since(began))
+		}
+		slices.Sort(took)
+		create := make([]dataTable.RowInput, 1000)
+		for i := range create {
+			create[i] = dataTable.RowInput{Values: map[string]interface{}{item.Id.String(): fmt.Sprintf("Imported %d %06d", n, i)}}
+		}
+		began := time.Now()
+		if _, err := dataTable.Batch(ctx, table, dataTable.BatchInput{Create: create}, owner); err != nil {
+			t.Fatalf("%s: 1,000 rows: %v", way.name, err)
+		}
+		t.Logf("write cost, %s: a cell edited p50 %v, p95 %v (30 edits); 1,000 rows made at once %v; load %s", way.name,
+			took[14].Round(time.Microsecond), took[28].Round(time.Microsecond), time.Since(began).Round(time.Millisecond), loadNow())
+	}
+}
+
+// rungRows is the most rows a jump reads before its place: the rungs of a
+// view's ladder are this far apart (business/RowQuery ladderEvery).
+const rungRows = 500
+
+// jumpBudget is the most index entries one window may read at any place: a
+// rung's rows and the window's, at a first window's entries a row.
+const jumpBudget = (rungRows + windowSize + 1) * entriesPerRow
 
 // waits asks, over HTTP as the web does, for the windows of each of specs at
 // its top, its middle and its end, as table's owner me, and says what a
 // reader waits for there: p50 and p95, with the index entries one window
-// read. Held only to work: each window holds the rows the spec has from its
-// place on. With $BUDGET_OUT set it asks 30 windows a place and writes the
-// numbers there as JSON beside the machine's facts (CPU, cores, Postgres,
-// load); else 3, to keep the gate short.
+// read. Held to work: each window holds the rows the spec has from its place
+// on, and reads at most jumpBudget entries, once the view's ladder is made
+// (its counted first window makes it; a jump asks again for up to 10 s).
+// With $BUDGET_OUT set it asks 30 windows a place and writes the numbers
+// there as JSON beside the machine's facts (CPU, cores, Postgres, load);
+// else 3, to keep the gate short.
 func waits(ctx context.Context, t *testing.T, table, me uuid.UUID, specs []struct {
 	name string
 	spec query.Spec
@@ -376,6 +419,17 @@ func waits(ctx context.Context, t *testing.T, table, me uuid.UUID, specs []struc
 			t.Errorf("%s over HTTP: %d, %d rows in all", s.name, code, total)
 			continue
 		}
+		// The view's ladder is made in the background after its counted
+		// first window: a jump to its end asks until one reads within the
+		// budget, or 10 s go by and the places below say what it read.
+		for until := time.Now().Add(10 * time.Second); ; {
+			before := readsNow(ctx, t)
+			queryOverHTTP(t, table, me, map[string]any{"spec": s.spec, "n": windowSize, "at": max(0, total-windowSize)})
+			if readsNow(ctx, t).indexTuples-before.indexTuples <= jumpBudget || time.Now().After(until) {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 		for _, p := range []struct {
 			name string
 			at   int
@@ -397,6 +451,9 @@ func waits(ctx context.Context, t *testing.T, table, me uuid.UUID, specs []struc
 				if code != http.StatusOK || len(got.Data.Rows) != want {
 					t.Errorf("%s at its %s (%d): %d with %d rows, want %d", s.name, p.name, p.at, code, len(got.Data.Rows), want)
 					break
+				}
+				if i == 0 && entries > jumpBudget {
+					t.Errorf("%s at its %s (%d of %d): one window read %d index entries, past the budget of %d (a rung of rows and its own)", s.name, p.name, p.at, total, entries, jumpBudget)
 				}
 			}
 			slices.Sort(took)

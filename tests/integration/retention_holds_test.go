@@ -504,4 +504,46 @@ func TestRetentionKeepsWhatAHoldHoldsOverHTTP(t *testing.T) {
 			t.Fatalf("the audit chain doesn't verify: %+v %v", res, err)
 		}
 	})
+
+	// V-1327: a hold's iCalendar export is the compliance record, not a
+	// person's reading: an event whose organiser hides the guest list from
+	// guests still lists every guest in it. The hold is on Jon, a guest, not
+	// Ivy the organiser (who reads every guest anyway), so only the record's
+	// own audience keeps the list.
+	t.Run("a hold's iCalendar export lists every guest of an event that hides them from guests", func(t *testing.T) {
+		ivy, jon := person("ivy@retention.test", "Ivy"), person("jon@retention.test", "Jon")
+		code, out, _ := call(ada, http.MethodPost, "/admin/retention/holds", map[string]any{"name": "Guest list record", "add": []string{jon.String()}})
+		data, _ := out["data"].(map[string]any)
+		held, _ := data["id"].(string)
+		if code != http.StatusCreated || held == "" {
+			t.Fatalf("placing the hold: %d %v", code, out)
+		}
+		at := time.Now().UTC().Add(96 * time.Hour).Truncate(time.Hour)
+		ev := integration.InsertStoreEvent(t, db, integration.StoreEvent{By: ivy, Title: "Ivy board prep v1327", Start: at, End: at.Add(time.Hour)})
+		if _, err := db.Exec(`UPDATE events SET guests_can_see_guests = false WHERE id = $1`, ev); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO event_attendees (event_id, user_id) VALUES ($1, $2)`, ev, jon); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO event_attendees (event_id, email) VALUES ($1, 'dora-v1327@outside.test')`, ev); err != nil {
+			t.Fatal(err)
+		}
+		code, _, rec := call(ada, http.MethodGet, "/admin/retention/holds/"+held+"/export/calendar", nil)
+		ics := strings.ToLower(strings.NewReplacer("\r\n ", "", "\r\n\t", "").Replace(rec.Body.String()))
+		if code != http.StatusOK || !strings.Contains(ics, "organizer") {
+			t.Fatalf("the hold's iCalendar export: %d", code)
+		}
+		var guests []string
+		for _, l := range strings.Split(ics, "\n") {
+			if strings.HasPrefix(l, "attendee") {
+				guests = append(guests, strings.TrimRight(l, "\r"))
+			}
+		}
+		for _, addr := range []string{"jon@retention.test", "dora-v1327@outside.test"} {
+			if !strings.Contains(strings.Join(guests, "\n"), addr) {
+				t.Errorf("the hold's record leaves out %s: guests %q", addr, guests)
+			}
+		}
+	})
 }

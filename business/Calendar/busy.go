@@ -35,6 +35,21 @@ func calendarEventsOf(ctx context.Context, userUUID string, from, to *time.Time)
 	return graphEventsOf(ctx, userUUID, from, to)
 }
 
+// isExcepted is whether e is the meeting being moved (except): the same id,
+// or, when that meeting is named by its series' own id, any occurrence of the
+// series (listed by "<series id>_<rid>", instanceRef), since moving a series
+// moves every occurrence of it. Pure.
+func isExcepted(e, except *dgraphStruct.DgraphEvent) bool {
+	if except == nil {
+		return false
+	}
+	if e.Uuid == except.Uuid {
+		return true
+	}
+	series, rid, err := parseRef(e.Uuid)
+	return err == nil && rid != nil && series.String() == except.Uuid
+}
+
 // Busy is when someone is busy, and whether all of it could be read.
 type Busy struct {
 	// Intervals are merged and sorted (MergeBusy).
@@ -87,7 +102,7 @@ func ReadBusy(ctx context.Context, userUUID string, from, to time.Time, opts Bus
 		if e.DeletedAt != nil && e.DeletedAt.Year() > 1970 {
 			continue
 		}
-		if opts.Except != nil && e.Uuid == opts.Except.Uuid {
+		if isExcepted(e, opts.Except) {
 			continue
 		}
 		busy = append(busy, Interval{Start: *e.StartTime, End: *e.EndTime})

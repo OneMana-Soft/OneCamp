@@ -154,10 +154,6 @@ func FetchPicture(ctx context.Context, rawURL, kind string) (Picture, error) {
 	if kind != KindImage && kind != KindIcon {
 		return Picture{}, ErrBadKind
 	}
-	u, err := Canonical(rawURL)
-	if err != nil {
-		return Picture{}, err
-	}
 	max := int64(iconMaxBytes)
 	if kind == KindImage {
 		max = imageMaxBytes
@@ -165,7 +161,25 @@ func FetchPicture(ctx context.Context, rawURL, kind string) (Picture, error) {
 			max = limit
 		}
 	}
-	res, err := fetch(ctx, u.String(), safefetch.Options{MaxBytes: max, Timeout: imageTimeout, Accept: "image/avif,image/webp,image/png,image/*;q=0.8"})
+	return fetchPicture(ctx, rawURL, kind, max, imageTimeout)
+}
+
+// pictureOptions bound a picture's fetch as fetchOptions bound a page's.
+func pictureOptions(maxBytes int64, timeout time.Duration) safefetch.Options {
+	o := fetchOptions(maxBytes, "image/avif,image/webp,image/png,image/*;q=0.8")
+	o.Timeout = timeout
+	return o
+}
+
+// fetchPicture reads the picture at rawURL, at most maxBytes of it within
+// timeout, and keeps it only if its bytes are a picture a page may show
+// (storableTypes: never SVG, never HTML, whatever the site says it is).
+func fetchPicture(ctx context.Context, rawURL, kind string, maxBytes int64, timeout time.Duration) (Picture, error) {
+	u, err := Canonical(rawURL)
+	if err != nil {
+		return Picture{}, err
+	}
+	res, err := fetch(ctx, u.String(), pictureOptions(maxBytes, timeout))
 	if err != nil {
 		return Picture{}, &NotStoredError{Reason: reasonFor(ctx, err)}
 	}

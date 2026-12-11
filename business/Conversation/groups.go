@@ -27,12 +27,14 @@ import (
 	channelBusiness "github.com/akashc777/OneCamp/business/Channel"
 	lastseenBusiness "github.com/akashc777/OneCamp/business/LastSeenChat"
 	mqttBusiness "github.com/akashc777/OneCamp/business/Mqtt"
+	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	sendBusiness "github.com/akashc777/OneCamp/business/Send"
 	userBusiness "github.com/akashc777/OneCamp/business/User"
 	chatNotificationBusiness "github.com/akashc777/OneCamp/business/UserChatNotification"
 	chatDomain "github.com/akashc777/OneCamp/domain/Chat"
 	conversationDomain "github.com/akashc777/OneCamp/domain/Conversation"
+	userDomain "github.com/akashc777/OneCamp/domain/User"
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	mqttStruct "github.com/akashc777/OneCamp/models/mqtt"
@@ -272,7 +274,11 @@ func AddPeople(ctx context.Context, who *userModels.UserInfo, from Ref, add []st
 }
 
 // peopleToAdd is the people add names who aren't in people yet, each of whom
-// may be one of a group's people (MayBeInGroup).
+// may be one of a group's people (MayBeInGroup) and is a live member of the
+// workspace (principalBusiness.MembersOf: Postgres decides, in one read for
+// the whole batch). The graph row MayBeInGroup reads can lag a deactivation,
+// so anyone the read leaves out is refused in MayBeGiven's words (a 409 for
+// someone deactivated).
 func peopleToAdd(ctx context.Context, people []*dgraphStruct.DgraphUser, add []string) ([]*dgraphStruct.DgraphUser, error) {
 	in := map[string]bool{}
 	for _, p := range people {
@@ -302,6 +308,32 @@ func peopleToAdd(ctx context.Context, people []*dgraphStruct.DgraphUser, add []s
 	}
 	if len(out) == 0 {
 		return nil, refuse(http.StatusBadRequest, "Everyone you chose is here already.")
+	}
+	live, err := principalBusiness.MembersOf(ctx, out)
+	if err != nil {
+		return nil, err
+	}
+	if len(live) == len(out) {
+		return out, nil
+	}
+	kept := make(map[string]bool, len(live))
+	for _, u := range live {
+		kept[strings.ToLower(u.Uuid)] = true
+	}
+	for _, u := range out {
+		if kept[strings.ToLower(u.Uuid)] {
+			continue
+		}
+		// The first person the batch left out is refused, in MayBeGiven's
+		// words; NotGiven reads no store and never says yes.
+		switch err := principalBusiness.NotGiven(u, principalBusiness.Added); {
+		case errors.Is(err, helpers.ErrConflict):
+			return nil, refuse(http.StatusConflict, err.Error())
+		case errors.Is(err, helpers.ErrRefused):
+			return nil, refuse(http.StatusBadRequest, err.Error())
+		default:
+			return nil, err
+		}
 	}
 	return out, nil
 }
@@ -459,6 +491,9 @@ func Leave(ctx context.Context, who *userModels.UserInfo, ref Ref) error {
 	}); err != nil {
 		return err
 	}
+	// Their cached profile still lists the group, and search (the assistant's
+	// memory of what was said there included) covers what it lists.
+	userDomain.InvalidateUserMemberships(ctx, me.Uuid)
 	// Their setting for the group goes with them: who hears of its messages is
 	// read from those settings. One that can't be taken away now is logged:
 	// nobody out of the group is told of it (InConversationNow), and the next
@@ -535,12 +570,9 @@ func MakePrivateChannel(ctx context.Context, who *userModels.UserInfo, from Ref,
 	if err != nil {
 		return Opened{}, err
 	}
-	taken, err := channelBusiness.CheckIfChannelExist(ctx, &name)
-	if err != nil {
+	// A 409 name_taken; an archived channel's name says so (it keeps it).
+	if err := channelBusiness.NameTaken(ctx, name, "There's a channel called that already."); err != nil {
 		return Opened{}, err
-	}
-	if taken {
-		return Opened{}, refuse(http.StatusConflict, "There's a channel called that already.")
 	}
 	people, err := refPeople(ctx, from)
 	if err != nil {

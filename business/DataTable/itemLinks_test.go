@@ -148,6 +148,13 @@ func TestItemLinksAreNamedForTheirReader(t *testing.T) {
 		}
 	})
 
+	t.Run("an agent asked by someone else names only what both can open", func(t *testing.T) {
+		refs, _ := w.read(t, AlsoFor(asViewer(ctx, maya), bo), stored)
+		if refs[0].Hidden != true || refs[0].Label != "" || refs[1].Label != "Handbook" || refs[3].Label != "Maya Iyer" {
+			t.Errorf("Maya's agent asked by Bo reads %+v", refs)
+		}
+	})
+
 	t.Run("items a lookup couldn't name are hidden", func(t *testing.T) {
 		w.failing[fieldTypes.ItemDoc] = true
 		defer delete(w.failing, fieldTypes.ItemDoc)
@@ -166,15 +173,15 @@ func TestItemLinksAreNamedForTheirReader(t *testing.T) {
 		}
 	})
 
-	t.Run("each kind is looked up once a read", func(t *testing.T) {
+	t.Run("each kind is looked up once a read, and people once for everyone", func(t *testing.T) {
 		w.asked = nil
-		w.read(t, asViewer(ctx, maya), stored)
+		w.read(t, AlsoFor(asViewer(ctx, maya), bo), stored)
 		counts := map[string]int{}
 		for _, a := range w.asked {
 			counts[strings.SplitN(a, "/", 2)[0]]++
 		}
-		if counts[fieldTypes.ItemDoc] != 1 || counts[fieldTypes.ItemTask] != 1 || counts[fieldTypes.ItemUser] != 1 {
-			t.Errorf("a read looked up %v", w.asked)
+		if counts[fieldTypes.ItemDoc] != 2 || counts[fieldTypes.ItemTask] != 2 || counts[fieldTypes.ItemUser] != 1 {
+			t.Errorf("an agent's read looked up %v", w.asked)
 		}
 	})
 }

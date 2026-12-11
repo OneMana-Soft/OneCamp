@@ -2699,26 +2699,25 @@ func CreatePullRequestForTask(ctx context.Context, taskUUID uuid.UUID, title, bo
 	Number  int    `json:"number"`
 	HTMLURL string `json:"html_url"`
 }, error) {
-	// 1. Find linked repo via project. What this returns is shown to the
-	// person (the controller puts it in msg), so a read of our own records
-	// that failed is logged here with its detail and answered in their words:
-	// wrapped, it showed the store's own error text.
+	// 1. Find linked repo via project. What the person can act on (no
+	// project, no linked repository, GitHub not connected, GitHub's own no)
+	// is a helpers.Refused in words for them, which the controller answers
+	// 400 as it is; a read of our own records that failed, or GitHub not
+	// answering, is wrapped for the log and answered as one to try again.
 	taskInfo, err := taskDomain.GetTaskProjectID(ctx, taskUUID)
 	if err != nil {
-		helpers.LogErrorWithContext(ctx, "business/GitHub/CreatePullRequestForTask task's project err: %+v", err)
-		return nil, errors.New("couldn't read the task's project, try again")
+		return nil, fmt.Errorf("read the task's project: %w", err)
 	}
 	if taskInfo == uuid.Nil {
-		return nil, fmt.Errorf("task has no project")
+		return nil, helpers.Refused("This task isn't in a project.")
 	}
 
 	links, err := githubLinkModel.GetGitHubLinksByProjectId(ctx, taskInfo)
 	if err != nil {
-		helpers.LogErrorWithContext(ctx, "business/GitHub/CreatePullRequestForTask project's repos err: %+v", err)
-		return nil, errors.New("couldn't read which repository the project is linked to, try again")
+		return nil, fmt.Errorf("read the project's repositories: %w", err)
 	}
 	if len(links) == 0 {
-		return nil, fmt.Errorf("no linked repo for project")
+		return nil, helpers.Refused("No GitHub repository is linked to this task's project.")
 	}
 	// The project's first link (they come newest first): the read had no
 	// order, which in practice was the order they were made.
@@ -2726,8 +2725,11 @@ func CreatePullRequestForTask(ctx context.Context, taskUUID uuid.UUID, title, bo
 
 	// 2. Get GitHub token (auto-refreshed)
 	integration, err := integrationDomain.GetIntegration(ctx, "org", uuid.Nil, "github")
-	if err != nil || integration == nil || integration.AccessToken == nil || *integration.AccessToken == "" {
-		return nil, fmt.Errorf("GitHub not connected")
+	if err != nil {
+		return nil, fmt.Errorf("read the GitHub connection: %w", err)
+	}
+	if integration == nil || integration.AccessToken == nil || *integration.AccessToken == "" {
+		return nil, helpers.Refused("GitHub not connected")
 	}
 	token, tokErr := GitHubAccessToken(ctx)
 	if tokErr != nil {
@@ -2771,9 +2773,12 @@ func CreatePullRequestForTask(ctx context.Context, taskUUID uuid.UUID, title, bo
 		return nil, err
 	}
 
+	if resp.StatusCode >= 500 {
+		return nil, fmt.Errorf("GitHub answered %d", resp.StatusCode)
+	}
 	if resp.StatusCode >= 400 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, fmt.Errorf("GitHub API error %d: %s", resp.StatusCode, string(respBody))
+		return nil, helpers.Refused(fmt.Sprintf("GitHub API error %d: %s", resp.StatusCode, string(respBody)))
 	}
 
 	var result struct {
@@ -2800,8 +2805,17 @@ func getGitHubDefaultBranch(owner, repo, token string) (string, error) {
 	}
 	defer resp.Body.Close()
 
+	// GitHub not answering, or asking us to wait, is to try again; a 4xx
+	// (the repository deleted or renamed, the token revoked) is the asker's
+	// to act on, a helpers.Refused, as the pull request's POST answers it.
+	if err := checkGitHubRateLimit(resp); err != nil {
+		return "", err
+	}
+	if resp.StatusCode >= 500 {
+		return "", fmt.Errorf("GitHub answered %d", resp.StatusCode)
+	}
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("GitHub API error %d", resp.StatusCode)
+		return "", helpers.Refused(fmt.Sprintf("GitHub API error %d", resp.StatusCode))
 	}
 
 	var result struct {

@@ -36,6 +36,7 @@ import (
 	apiTokenBusiness "github.com/akashc777/OneCamp/business/ApiToken"
 	channelBusiness "github.com/akashc777/OneCamp/business/Channel"
 	dataTableBusiness "github.com/akashc777/OneCamp/business/DataTable"
+	v1api "github.com/akashc777/OneCamp/business/PublicAPI"
 	settingsBusiness "github.com/akashc777/OneCamp/business/Settings"
 	userBusiness "github.com/akashc777/OneCamp/business/User"
 	userDomain "github.com/akashc777/OneCamp/domain/User"
@@ -61,7 +62,13 @@ func (liveAccepts) Append(context.Context, string, string, collab.Options) (coll
 	return collab.Result{Blocks: 1}, nil
 }
 
-func TestEveryPublicAPIRouteAnswers(t *testing.T) {
+// publicAPIEnv starts what the /v1 routes stand on: Postgres with every
+// migration, Redis, a stubbed broker, Dgraph and no settings cached from an
+// earlier test. It returns them with a
+// function that makes a member as sign-up does, in both stores, so the token
+// middleware can load them.
+func publicAPIEnv(t *testing.T) (*integration.Env, *integration.DgraphEnv, func(email, name string) userModels.UserInfo) {
+	t.Helper()
 	t.Setenv("JWT_SECRET", "public-api-routes-integration-secret")
 	t.Setenv("ALLOWED_USERS", "")
 	ctx := context.Background()
@@ -72,27 +79,8 @@ func TestEveryPublicAPIRouteAnswers(t *testing.T) {
 	integration.SetupRedis(t)
 	integration.StubMqttClient(t)
 	dg := integration.SetupDgraph(t)
-	// The calendar's routes answer from its one store, moved already: a fresh
-	// database has nothing to move.
-	t.Setenv("CALENDAR_STORE", "postgres")
-	integration.MarkCalendarMoved(t, env.PG)
-	// Search answers with nothing found; writes are accepted.
-	search := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"took":1,"errors":false,"items":[],"timed_out":false,"hits":{"total":{"value":0,"relation":"eq"},"hits":[]},"responses":[]}`)
-	}))
-	t.Cleanup(search.Close)
-	client, err := opensearchapi.NewClient(opensearchapi.Config{Client: opensearch.Config{Addresses: []string{search.URL}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	opensearchInit.OpenSearchClient = client
 	settingsBusiness.ForgetSettingsForTest()
 	t.Cleanup(settingsBusiness.ForgetSettingsForTest)
-	savedLive := collab.Live
-	collab.Live = liveAccepts{}
-	t.Cleanup(func() { collab.Live = savedLive })
-
 	person := func(email, name string) userModels.UserInfo {
 		t.Helper()
 		id, _, err := userBusiness.CreateUserWithMethod(ctx, email, name, nil, userModels.AuthMethodEmail, false)
@@ -109,6 +97,52 @@ func TestEveryPublicAPIRouteAnswers(t *testing.T) {
 		}
 		return userModels.UserInfo{UserPostgresInfo: *pg, UserDgraphInfo: *node}
 	}
+	return env, dg, person
+}
+
+// apiCaller calls routes with token as its bearer, and answers the status
+// and the JSON body.
+func apiCaller(t *testing.T, routes http.Handler, token string) func(method, path string, body any) (int, map[string]any) {
+	return func(method, path string, body any) (int, map[string]any) {
+		t.Helper()
+		var rd io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rd = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, rd)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		routes.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+}
+
+func TestEveryPublicAPIRouteAnswers(t *testing.T) {
+	env, dg, person := publicAPIEnv(t)
+	ctx := context.Background()
+	// The calendar's routes answer from its one store, moved already: a fresh
+	// database has nothing to move.
+	t.Setenv("CALENDAR_STORE", "postgres")
+	integration.MarkCalendarMoved(t, env.PG)
+	// Search answers with nothing found; writes are accepted.
+	search := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"took":1,"errors":false,"items":[],"timed_out":false,"hits":{"total":{"value":0,"relation":"eq"},"hits":[]},"responses":[]}`)
+	}))
+	t.Cleanup(search.Close)
+	client, err := opensearchapi.NewClient(opensearchapi.Config{Client: opensearch.Config{Addresses: []string{search.URL}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opensearchInit.OpenSearchClient = client
+	savedLive := collab.Live
+	collab.Live = liveAccepts{}
+	t.Cleanup(func() { collab.Live = savedLive })
+
 	owner := person("ci@example.test", "CI Owner")
 	if err := userBusiness.CreateAdminUser(ctx, "ci@example.test"); err != nil {
 		t.Fatal(err)
@@ -149,25 +183,14 @@ func TestEveryPublicAPIRouteAnswers(t *testing.T) {
 	}
 
 	routes := router.Routes()
-	call := func(method, path string, body any) (int, map[string]any) {
-		t.Helper()
-		var rd io.Reader
-		if body != nil {
-			b, _ := json.Marshal(body)
-			rd = bytes.NewReader(b)
-		}
-		req := httptest.NewRequest(method, path, rd)
-		req.Header.Set("Authorization", "Bearer "+made.Plaintext)
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		routes.ServeHTTP(rec, req)
-		var out map[string]any
-		_ = json.Unmarshal(rec.Body.Bytes(), &out)
-		return rec.Code, out
-	}
+	call := apiCaller(t, routes, made.Plaintext)
 
 	// One case per route, in an order where each has what it needs.
-	var taskID, docID, rowID, spareID, fieldID, viewID, threadID, commentID, madeID, eventID string
+	var taskID, docID, rowID, spareID, fieldID, viewID, threadID, commentID, madeID, eventID, versionID string
+	// The rows batch's change set, and a time just after it: what a row and
+	// the table are put back to.
+	var batchSet string
+	var batchedAt time.Time
 	var eventSequence any // the made event's sequence, which a change names
 	// A call recording's key there isn't (calls_recording_oracle_test.go's).
 	noRecording := "EG_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12] + "_none"
@@ -201,6 +224,8 @@ func TestEveryPublicAPIRouteAnswers(t *testing.T) {
 				rowID, _ = first["id"].(string)
 				spareID, _ = second["id"].(string)
 			}
+			batchSet, _ = out["change_set"].(string)
+			batchedAt = time.Now()
 			return code, out
 		}},
 		{"POST /v1/tables/{id}/rows/query", func() (int, map[string]any) {
@@ -224,6 +249,29 @@ func TestEveryPublicAPIRouteAnswers(t *testing.T) {
 		{"GET /v1/tables/{id}/trash", func() (int, map[string]any) { return call("GET", "/v1/tables/"+table.Id.String()+"/trash", nil) }},
 		{"POST /v1/tables/{id}/trash/restore", func() (int, map[string]any) {
 			return call("POST", "/v1/tables/"+table.Id.String()+"/trash/restore", map[string]any{"rows": []any{spareID}})
+		}},
+		// The first row put back as the batch made it, then the table as it was
+		// just after that batch: the owner may do both (who else may is
+		// TestPuttingBackARowOrATableAnswersByTheCallersAccess).
+		{"POST /v1/tables/{id}/rows/{row}/restore", func() (int, map[string]any) {
+			return call("POST", "/v1/tables/"+table.Id.String()+"/rows/"+rowID+"/restore", map[string]any{"change_set": batchSet})
+		}},
+		{"POST /v1/tables/{id}/rows/restore-to", func() (int, map[string]any) {
+			return call("POST", "/v1/tables/"+table.Id.String()+"/rows/restore-to", map[string]any{"at": batchedAt.Format(time.RFC3339Nano)})
+		}},
+		// A table's named versions (B1): one named, listed, renamed and
+		// deleted; putting the table back to one is restore-to with its at.
+		{"POST /v1/tables/{id}/versions", func() (int, map[string]any) {
+			code, out := call("POST", "/v1/tables/"+table.Id.String()+"/versions", map[string]any{"name": "Before the import", "at": batchedAt.Format(time.RFC3339Nano)})
+			versionID, _ = out["id"].(string)
+			return code, out
+		}},
+		{"GET /v1/tables/{id}/versions", func() (int, map[string]any) { return call("GET", "/v1/tables/"+table.Id.String()+"/versions", nil) }},
+		{"PATCH /v1/tables/{id}/versions/{version}", func() (int, map[string]any) {
+			return call("PATCH", "/v1/tables/"+table.Id.String()+"/versions/"+versionID, map[string]any{"name": "After the import"})
+		}},
+		{"DELETE /v1/tables/{id}/versions/{version}", func() (int, map[string]any) {
+			return call("DELETE", "/v1/tables/"+table.Id.String()+"/versions/"+versionID, nil)
 		}},
 		// A table's fields and views: one made, renamed and deleted, and a
 		// batch of each that makes one.
@@ -430,13 +478,112 @@ func TestEveryPublicAPIRouteAnswers(t *testing.T) {
 	if docID == "" {
 		t.Error("POST /v1/docs named no uuid")
 	}
-	if rowID == "" || spareID == "" {
-		t.Error("POST /v1/tables/{id}/rows/batch named no rows")
+	if rowID == "" || spareID == "" || batchSet == "" {
+		t.Errorf("POST /v1/tables/{id}/rows/batch named rows %q, %q and change set %q", rowID, spareID, batchSet)
 	}
 	if fieldID == "" || viewID == "" {
 		t.Errorf("POST /v1/tables/{id}/fields and /views named field %q and view %q", fieldID, viewID)
 	}
 	if threadID == "" || commentID == "" || madeID == "" {
 		t.Errorf("the comment named thread %q and comment %q; POST /v1/tables named table %q", threadID, commentID, madeID)
+	}
+}
+
+// TestPuttingBackARowOrATableAnswersByTheCallersAccess: the owner puts a row
+// and a table back in TestEveryPublicAPIRouteAnswers; here the same two routes
+// answer everyone else, each with a real row and change to put back. A row
+// goes back for a member the table lets edit it; a whole table only for one
+// who manages it (its owner or a workspace admin), so a member granted edit is
+// refused that. One who may only view is refused both, and so is a member on a
+// private table they can't open. On /v1 every refusal is the table rows
+// routes' one answer (unseen: 404 "there is no such table, or you can't open
+// it", so a token can't probe what it may not change); its words tell it from
+// a missing row's 404, and a refusal stores no change set.
+func TestPuttingBackARowOrATableAnswersByTheCallersAccess(t *testing.T) {
+	env, _, person := publicAPIEnv(t)
+	ctx := context.Background()
+	// The workspace's admin, as in TestEveryPublicAPIRouteAnswers; a token
+	// acts as the member it is, so the tables being theirs is what counts.
+	owner := person("owner@example.test", "Owner")
+	if err := userBusiness.CreateAdminUser(ctx, "owner@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	editor := person("editor@example.test", "Editor")
+	viewer := person("viewer@example.test", "Viewer")
+	outsider := person("outsider@example.test", "Outsider")
+	w := &tableWorld{t: t, ctx: ctx, env: env, people: map[string]dataTableBusiness.Actor{"owner": {UserID: owner.UserPostgresInfo.Id}}}
+	// thing is a table with one row made and then changed: the row's
+	// first change and the time it was stored are what is put back to.
+	thing := func(tableName string) (tb *dataTableModel.DataTable, row, set uuid.UUID, at time.Time) {
+		tb = w.table("owner", tableName)
+		name := w.field("owner", tb, "Name", "text", nil)
+		ids, made := w.make(t, "owner", tb, map[string]interface{}{name: "A"})
+		w.patch(t, "owner", tb, ids[0], map[string]interface{}{name: "A2"})
+		return tb, ids[0], made, w.setAt(t, made)
+	}
+	deals, dealRow, dealSet, dealAt := thing("Deals")
+	// Members comment on Deals' rows (a table's general level is edit or
+	// comment); only the editor is chosen to edit them.
+	comment := dataTableModel.GeneralComment
+	if _, _, err := dataTableBusiness.SetEditing(ctx, deals.Id, dataTableBusiness.EditingChange{General: &comment, Add: []uuid.UUID{editor.UserPostgresInfo.Id}}, w.people["owner"]); err != nil {
+		t.Fatalf("set Deals to comment, the editor granted edit: %v", err)
+	}
+	private, privateRow, privateSet, privateAt := thing("Private")
+	if _, err := env.PG.Exec(`UPDATE data_tables SET visibility = $2 WHERE id = $1`, private.Id, dataTableModel.VisibilityPrivate); err != nil {
+		t.Fatal(err)
+	}
+
+	routes := router.Routes()
+	as := func(who userModels.UserInfo) func(method, path string, body any) (int, map[string]any) {
+		t.Helper()
+		made, err := apiTokenBusiness.CreateToken(ctx, "put back", apiTokenBusiness.AllScopes, 30, who.UserPostgresInfo.Id, nil, false)
+		if err != nil {
+			t.Fatalf("a token for %s: %v", who.UserPostgresInfo.Id, err)
+		}
+		return apiCaller(t, routes, made.Plaintext)
+	}
+	// check sends one put back as who and wants its answer; a refusal must be
+	// the table's own answer and store nothing.
+	const refused = http.StatusNotFound
+	check := func(who string, call func(method, path string, body any) (int, map[string]any), tb *dataTableModel.DataTable, route, path string, body map[string]any, want int) {
+		t.Helper()
+		before, _ := w.setsOf(t, tb)
+		code, out := call("POST", path, body)
+		if code != want {
+			t.Errorf("%s: %s answered %d %v, want %d", who, route, code, out, want)
+			return
+		}
+		if want != refused {
+			return
+		}
+		if e, _ := out["error"].(map[string]any); e == nil || e["message"] != v1api.Refuse(v1api.Unseen, "").Message {
+			t.Errorf("%s: %s refused with %v, want the one unseen answer %q", who, route, out, v1api.Refuse(v1api.Unseen, "").Message)
+		}
+		if after, _ := w.setsOf(t, tb); after != before {
+			t.Errorf("%s: %s was refused but stored %d change sets", who, route, after-before)
+		}
+	}
+	// In this order: the refusals first, then the writes that go through.
+	cases := []struct {
+		who                string
+		call               func(method, path string, body any) (int, map[string]any)
+		tb                 *dataTableModel.DataTable
+		row, set           uuid.UUID
+		at                 time.Time
+		rowWant, tableWant int
+	}{
+		{"a member who may only view", as(viewer), deals, dealRow, dealSet, dealAt, refused, refused},
+		{"a member on a private table they can't open", as(outsider), private, privateRow, privateSet, privateAt, refused, refused},
+		{"a member granted edit, who doesn't manage the table", as(editor), deals, dealRow, dealSet, dealAt, http.StatusCreated, refused},
+		// The private table's own owner: its row and change are real, so the
+		// outsider's refusal is the table's answer, not a missing fixture's.
+		{"the private table's owner", as(owner), private, privateRow, privateSet, privateAt, http.StatusCreated, http.StatusCreated},
+	}
+	for _, c := range cases {
+		base := "/v1/tables/" + c.tb.Id.String() + "/rows/"
+		check(c.who, c.call, c.tb, "POST /v1/tables/{id}/rows/{row}/restore", base+c.row.String()+"/restore",
+			map[string]any{"change_set": c.set.String()}, c.rowWant)
+		check(c.who, c.call, c.tb, "POST /v1/tables/{id}/rows/restore-to", base+"restore-to",
+			map[string]any{"at": c.at.Format(time.RFC3339Nano)}, c.tableWant)
 	}
 }

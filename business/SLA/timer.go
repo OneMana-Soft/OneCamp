@@ -12,6 +12,7 @@ import (
 
 	weekHours "github.com/akashc777/OneCamp/business/WeekHours"
 	workTaxonomy "github.com/akashc777/OneCamp/business/WorkTaxonomy"
+	triageDomain "github.com/akashc777/OneCamp/domain/Triage"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	model "github.com/akashc777/OneCamp/models/postgres/SLA"
 	"github.com/google/uuid"
@@ -27,8 +28,10 @@ const (
 	StartsArrival = "arrival"
 )
 
-// The places a task arrives from, as a rule names them.
-var Sources = []string{"app", "api", "agent", "form"}
+// The places a task arrives from, as a rule names them: the board ("app",
+// made by the project's people) and every door work arrives in triage by,
+// read from triage's own list (domain/Triage Doors), never a second copy.
+var Sources = append([]string{"app"}, triageDomain.Doors...)
 
 // The defaults' ids: fixed, so the app can name one; a timer under one names
 // no rule (it has no row).

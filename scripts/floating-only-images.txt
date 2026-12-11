@@ -1,0 +1,19 @@
+# Images whose publishers keep only a floating tag, and the tag.
+#
+# Each of these is pinned by digest in the compose files, because no tag names
+# one build. Their publishers prune the manifests a new `latest` replaces, so a
+# pin that pulled yesterday can answer "manifest unknown" today, on every host
+# that has no copy cached (hwdsl2/whisper-server did, twice: V-1382 and 30 Nov).
+#
+# When that happens, and only then, the install uses the tag listed here and
+# says so in one line: scripts/pull-pinned.sh for this repository's Makefile,
+# and the same list written into Makefile-distribute (FLOATING_ONLY_IMAGES) for
+# the one customers run, since scripts/ is not in the release archive. A test
+# keeps the two lists equal (helpers/shippedPullPinned_test.go), and another
+# keeps this list equal to the compose files' digest-only pins
+# (helpers/imagePinGuard_test.go).
+#
+# <repository> <floating tag>
+hwdsl2/whisper-server latest
+cgr.dev/chainguard/minio latest
+vimagick/tinyproxy latest

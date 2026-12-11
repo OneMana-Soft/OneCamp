@@ -27,7 +27,7 @@ func CanJoin(channel *dgraphStruct.DgraphChannel) error {
 	switch {
 	case channel == nil:
 		return ErrJoinMissing
-	case channel.IsPrivate == nil || *channel.IsPrivate:
+	case IsPrivate(channel):
 		// Unknown privacy is refused: a channel's privacy that didn't load
 		// must not read as public.
 		return ErrJoinPrivate

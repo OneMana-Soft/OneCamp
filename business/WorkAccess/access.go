@@ -37,6 +37,7 @@ func (s Standing) Access() *dgraphStruct.ProjectAccess {
 	}
 	return &dgraphStruct.ProjectAccess{
 		Role:         string(s.Role),
+		CustomRole:   s.Custom,
 		View:         s.Can(NeedView),
 		Comment:      s.Can(NeedComment),
 		CreateTasks:  s.Can(NeedCreateTask),
@@ -60,7 +61,35 @@ func (s Standing) TaskAccess(f TaskFacts) *dgraphStruct.TaskAccess {
 		Comment:  s.CanOnTask(NeedComment, f),
 		LogTime:  s.CanOnTask(NeedLogTime, f),
 		Restrict: s.MayRestrict(f),
+		// The parts of it they may change: an assignee who comments has the
+		// first four without Edit, and a project's field rules keep any of
+		// the six from someone with Edit (asana-14).
+		SetStatus:   s.CanOnTask(NeedSetStatus, f),
+		SetDates:    s.CanOnTask(NeedSetDates, f),
+		SetAssignee: s.CanOnTask(NeedSetAssignee, f),
+		SetFields:   s.CanOnTask(NeedSetFields, f),
+		SetPlan:     s.CanOnTask(NeedSetPlan, f),
+		SetContent:  s.CanOnTask(NeedSetContent, f),
+		Why:         s.fieldWhy(f),
 	}
+}
+
+// setNeeds are the needs that change one group of a task's fields.
+var setNeeds = []Need{NeedSetStatus, NeedSetDates, NeedSetAssignee, NeedSetFields, NeedSetPlan, NeedSetContent}
+
+// fieldWhy is the words for each group of a task's fields that its project's
+// rule alone keeps from standing s, by group; nil when none. Pure.
+func (s Standing) fieldWhy(f TaskFacts) map[string]string {
+	var why map[string]string
+	for _, n := range setNeeds {
+		if g := s.closedBy(n, f); g != "" {
+			if why == nil {
+				why = map[string]string{}
+			}
+			why[g] = (&Refusal{Need: n, Standing: s, Group: g}).Words()
+		}
+	}
+	return why
 }
 
 // Decorate sets Access on each project read for the person, with one read of
@@ -108,7 +137,7 @@ func decorate(ctx context.Context, userUUID, userUID string, ts ...*dgraphStruct
 	if err != nil {
 		return nil, err
 	}
-	facts, err := FactsForMany(ctx, userUUID, userUID, ts...)
+	facts, err := pageFacts(ctx, userUUID, userUID, ts...)
 	if err != nil {
 		return nil, err
 	}

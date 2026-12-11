@@ -2,15 +2,18 @@ package business
 
 import (
 	"context"
+	"strings"
 
 	boardBusiness "github.com/akashc777/OneCamp/business/Board"
 	calendarBusiness "github.com/akashc777/OneCamp/business/Calendar"
+	dataTableBusiness "github.com/akashc777/OneCamp/business/DataTable"
 	transcriptSearch "github.com/akashc777/OneCamp/business/TranscriptSearch"
 	docDomain "github.com/akashc777/OneCamp/domain/Doc"
 	"github.com/akashc777/OneCamp/helpers"
 	openSearchStruct "github.com/akashc777/OneCamp/models/openSearch"
 	"github.com/akashc777/OneCamp/models/redis/registry"
 	redisStore "github.com/akashc777/OneCamp/models/redis/store"
+	"github.com/google/uuid"
 )
 
 // A doc's, a board's or an event's index entry carries who may read it,
@@ -27,6 +30,9 @@ const (
 	repairDoc   = "doc"
 	repairBoard = "board"
 	repairEvent = "event"
+	repairTable = "table"
+	// repairRow names a row as "table:row" (rowOfHit).
+	repairRow = "row"
 )
 
 var (
@@ -42,6 +48,17 @@ var (
 			boardBusiness.SyncBoardSearch(context.Background(), id)
 		case repairEvent:
 			calendarBusiness.SearchEntriesChanged(context.Background(), []string{id})
+		case repairTable:
+			if t, err := uuid.Parse(id); err == nil {
+				dataTableBusiness.TableSearchChanged(context.Background(), t)
+			}
+		case repairRow:
+			table, row, _ := strings.Cut(id, ":")
+			t, terr := uuid.Parse(table)
+			r, rerr := uuid.Parse(row)
+			if terr == nil && rerr == nil {
+				dataTableBusiness.RowSearchChanged(context.Background(), t, r)
+			}
 		case repairTranscript:
 			if err := transcriptSearch.SyncRecording(context.Background(), id); err != nil {
 				helpers.LogErrorWithContext(context.Background(), "search: could not mark the transcript of %s again", id)

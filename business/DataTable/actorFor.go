@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 
+	auditBusiness "github.com/akashc777/OneCamp/business/AdminAudit"
 	rowLedger "github.com/akashc777/OneCamp/business/RowLedger"
 	userDomain "github.com/akashc777/OneCamp/domain/User"
 	"github.com/akashc777/OneCamp/helpers"
@@ -17,6 +18,10 @@ import (
 // errNotActive is a person no longer active (removed from the workspace), or
 // never one: no work acts as them.
 var errNotActive = errors.New("that person isn't active in this workspace")
+
+// IsNotActive says whether err is ActorFor's answer for a person no longer
+// active, as against a read that failed just now.
+func IsNotActive(err error) bool { return errors.Is(err, errNotActive) }
 
 // ActorFor is the person userID as a tables actor of kind, for work that
 // runs without their request, such as an import: their admin flag as it
@@ -45,4 +50,23 @@ func ActorFor(ctx context.Context, userID uuid.UUID, kind rowLedger.ActorKind) (
 // actor of the tables it makes: ActorFor, as an import.
 func ImportActor(ctx context.Context, person uuid.UUID) (Actor, error) {
 	return ActorFor(ctx, person, rowLedger.ActorImport)
+}
+
+// AIWriteKind is how a write the AI makes to a table's rows was made, as its
+// change set records it (claude-sheets-02), from the context alone, never
+// from what the call sends: an agent's when an API token asked for it (a call
+// over MCP or the API, or an agent run a token queued), or when it runs in an
+// agent's run (the runner puts what started the run on the context);
+// otherwise OneCamp's AI in the app, for the person who asked it (a table it
+// drafted). The edition built without AI has no model to draft with
+// (business/Base Generate answers that the AI is off), so here it only
+// keeps the shared code whole.
+func AIWriteKind(ctx context.Context) rowLedger.ActorKind {
+	if helpers.ActsThroughToken(ctx) {
+		return rowLedger.ActorAgent
+	}
+	if _, inRun := auditBusiness.InitiatorFromCtx(ctx); inRun {
+		return rowLedger.ActorAgent
+	}
+	return rowLedger.ActorAI
 }

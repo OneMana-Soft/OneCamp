@@ -55,8 +55,8 @@ func tieWorld(t *testing.T, w *world, ties map[string]recordingDomain.NotesDocTi
 		}
 		return out, evp, nil
 	}
-	activeMember = func(_ context.Context, id uuid.UUID) (bool, string, error) {
-		return id == maya || id.String() == admin.UserUUID, "", nil
+	onlyMembers = func(_ context.Context, ids []string) (bool, error) {
+		return len(ids) == 1 && (ids[0] == maya.String() || ids[0] == admin.UserUUID), nil
 	}
 	var to []string
 	prev := recoverOne

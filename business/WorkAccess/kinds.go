@@ -8,8 +8,9 @@ package business
 //   - a project: its standing (OfMany, one read of the person's roles);
 //   - a task: its project's standing and its own facts; a deleted task
 //     answers none, with Was what it was;
-//   - a saved view (today's task_views): its owner's alone, in full; a
-//     deleted view answers none, with Was what it was;
+//   - a saved view (task_views): by its one rule (viewRights.go): its
+//     owner's in full, its project's or the workspace's to read when shared;
+//     a deleted view answers none, with Was what it was;
 //   - a cycle and a form: their project's, read only below its admins, who
 //     change them; a deleted one answers none, with Was what it was.
 //
@@ -192,7 +193,22 @@ func (viewRules) DecideMany(ctx context.Context, who accessBusiness.Subject, ids
 	if err != nil {
 		return nil, err
 	}
-	me, _ := uuid.Parse(who.UserUUID)
+	// One read of the projects the shared views are of, and whether the
+	// reader is outside the workspace only when a workspace view is asked of.
+	var scopes []string
+	workspace := false
+	for _, v := range owners {
+		scopes = append(scopes, v.Scope)
+		workspace = workspace || v.Visibility == taskViewModel.Workspace
+	}
+	standings, err := ViewStandings(ctx, who, scopes)
+	if err != nil {
+		return nil, err
+	}
+	me, err := ViewReaderOf(ctx, who, workspace)
+	if err != nil {
+		return nil, err
+	}
 	out := make(map[string]accessBusiness.Decision, len(ids))
 	for _, id := range ids {
 		parsed, err := uuid.Parse(id)
@@ -200,19 +216,26 @@ func (viewRules) DecideMany(ctx context.Context, who accessBusiness.Subject, ids
 			continue
 		}
 		if v, ok := owners[parsed]; ok {
-			out[id] = viewDecision(me, v)
+			out[id] = viewDecision(me, v, standingFor(standings, v.Scope))
 		}
 	}
 	return out, nil
 }
 
-// viewDecision is the resolver's decision for the person me on a saved view:
-// its owner's alone, in full; none while it is deleted, with Was what it was,
-// as a deleted task's (I9). Pure.
-func viewDecision(me uuid.UUID, v taskViewModel.Owner) accessBusiness.Decision {
+// viewDecision is the resolver's decision for the reader me on a saved view,
+// by the one rule (RightsOnView): full for its owner, edit for a reader who
+// may change it, view for one who may read it; none while it is deleted,
+// with Was what it was, as a deleted task's (I9). Pure.
+func viewDecision(me ViewReader, v taskViewModel.Owner, project *Standing) accessBusiness.Decision {
 	var d accessBusiness.Decision
-	if me != uuid.Nil && v.Person == me {
+	r := RightsOnView(me, v, project)
+	switch {
+	case me.Person != uuid.Nil && v.Person == me.Person && r.Read:
 		d = accessBusiness.Decision{Level: accessBusiness.LevelFull, Owner: true, Reasons: []string{ReasonOwner}}
+	case r.Change:
+		d = accessBusiness.Decision{Level: accessBusiness.LevelEdit, Reasons: []string{ReasonMember}}
+	case r.Read:
+		d = accessBusiness.Decision{Level: accessBusiness.LevelView, Reasons: []string{ReasonViewer}}
 	}
 	return d.Settled(v.Deleted)
 }

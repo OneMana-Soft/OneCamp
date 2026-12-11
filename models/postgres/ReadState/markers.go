@@ -49,6 +49,11 @@ func (t Table) Unread() string {
 			AND m.created_by <> lsc.user_id`
 }
 
+// Keys is conversation keys as one Postgres array parameter, cast by the
+// statement (uuid[] for channels, varchar[] for chats), so domain/ binds a
+// list without importing the driver.
+func Keys(keys []string) any { return pq.Array(keys) }
+
 // LastWrote is when who last wrote in each of conversations, by its key: the
 // time of their latest live row there, in one read. A conversation they
 // haven't written in has no entry.

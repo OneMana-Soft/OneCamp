@@ -30,6 +30,10 @@ package integration
 //     for quietFor, no call is in flight and no handed-off work runs;
 //   - the loops router.Routes starts (startBackgroundLoops) are told apart by
 //     the goroutine that makes the call, and counted apart (Background);
+//   - a goroutine alive before the window opened (an earlier test's
+//     leftover, a loop nothing names), and every goroutine started from one,
+//     is not the call's: its calls are counted apart (Background, as
+//     olderThanTheWindow; ownwork.go's owner);
 //   - workers cmd/server starts (the outbox relay and the like) do not run in
 //     the test process, so what they would do with a request's rows is not
 //     counted.
@@ -172,7 +176,8 @@ func BackgroundLoops() []string {
 // is open.
 type StoreTaps struct {
 	open       atomic.Bool
-	caller     atomic.Uint64 // the goroutine running the measured call, while it runs
+	caller     atomic.Uint64         // the goroutine running the measured call, while it runs
+	owner      atomic.Pointer[owner] // whose calls are the window's, while it is open (ownwork.go)
 	n          [storeCount]atomic.Int64
 	async      [storeCount]atomic.Int64
 	background [storeCount]atomic.Int64
@@ -215,6 +220,9 @@ func (s *StoreTaps) whose() (gid uint64, notRequest string) {
 			return goroutineID(st), name
 		}
 	}
+	if o := s.owner.Load(); o != nil && !o.owns(st) {
+		return goroutineID(st), olderThanTheWindow
+	}
 	return goroutineID(st), ""
 }
 
@@ -254,6 +262,10 @@ func (s *StoreTaps) begin(st Store, what string) (end func()) {
 // AlsoExclude counts apart the calls made on goroutines whose stack names fn
 // (a package path and function, as a stack prints it), as it does the
 // background loops'.
+// olderThanTheWindow names, in BackgroundCalls, the calls of goroutines older
+// than the window.
+const olderThanTheWindow = "a goroutine older than the window"
+
 func (s *StoreTaps) AlsoExclude(fn string) { s.exclude = append(s.exclude, fn) }
 
 func (s *StoreTaps) take() (w Window) {
@@ -305,6 +317,8 @@ func (s *StoreTaps) Measure(do func()) (Window, error) {
 	}
 	s.take()
 	s.takeBackground()
+	s.owner.Store(openOwner())
+	defer s.owner.Store(nil)
 	bp := stacks.Get().(*[]byte)
 	s.caller.Store(goroutineID((*bp)[:runtime.Stack(*bp, false)]))
 	stacks.Put(bp)

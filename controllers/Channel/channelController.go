@@ -16,14 +16,10 @@ import (
 	adapter "github.com/akashc777/OneCamp/adapter/Channel"
 	business "github.com/akashc777/OneCamp/business/Channel"
 	conversationBusiness "github.com/akashc777/OneCamp/business/Conversation"
-	demoGuard "github.com/akashc777/OneCamp/business/DemoGuard"
-	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
-	userBusiness "github.com/akashc777/OneCamp/business/User"
 	userChannelNotificationBusiness "github.com/akashc777/OneCamp/business/UserChannelNotification"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/helpers/dgraphquery"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
-	channelDgraphModels "github.com/akashc777/OneCamp/models/dgraph/Channel"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -71,13 +67,10 @@ func CreateChannel(w http.ResponseWriter, r *http.Request) {
 			err)
 
 		// A duplicate name is the user's business, not the server's, and it is the ONE failure
-		// here they can act on. 409, and a message naming the channel, because the client
-		// renders this text verbatim into a toast.
-		if helpers.IsUniqueViolation(err) {
-			helpers.WriteJSON(w, http.StatusConflict, helpers.Envolope{
-				"msg":    "A channel named \"" + channelInfo.ChannelName + "\" already exists.",
-				"status": "failed",
-			})
+		// here they can act on: a 409 name_taken naming the channel, which says when an
+		// archived channel holds it (business/Channel nameTaken.go). The client renders
+		// msg verbatim into a toast.
+		if helpers.WriteRefusal(w, err) {
 			return
 		}
 
@@ -128,7 +121,7 @@ func GetIfChannelNameIsAvailable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	exists, err := business.CheckIfChannelExist(ctx, &chName[0])
+	held, err := business.NameHolder(ctx, chName[0])
 
 	if err != nil {
 
@@ -144,9 +137,25 @@ func GetIfChannelNameIsAvailable(w http.ResponseWriter, r *http.Request) {
 
 	}
 
-	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{
-		"exists": exists,
-	})
+	answer := helpers.Envolope{"exists": held.Taken}
+	// An archived channel keeps its name: the form says so, and offers a
+	// Restore to whoever POST /ch/restore lets restore it (its id only to them).
+	if held.Archived {
+		answer["archived"] = true
+		answer["may_restore"] = false
+		userInfo, ok := httpx.MustUser(w, r)
+		if !ok {
+			return
+		}
+		ch, cerr := business.GetBasicDgraphChannelInfoByUUID(ctx, held.ID, userInfo.UserDgraphInfo.Uid)
+		if cerr != nil {
+			helpers.LogErrorWithContext(ctx, "controllers/GetIfChannelNameIsAvailable couldn't read archived channel %s: %+v", held.ID, cerr)
+		} else if ch != nil && ch.Uuid != "" && business.MayRestore(ch, userInfo.UserPostgresInfo.IsAdmin) {
+			answer["may_restore"] = true
+			answer["channel_uuid"] = held.ID.String()
+		}
+	}
+	helpers.WriteJSON(w, http.StatusOK, answer)
 
 }
 
@@ -288,7 +297,7 @@ func RestoreChannel(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteReadFailure(w, r, err, "channel", "controllers/RestoreChannel")
 		return
 	}
-	if channelInfo.IsAdmin == 0 && !userInfo.UserPostgresInfo.IsAdmin {
+	if !business.MayRestore(channelInfo, userInfo.UserPostgresInfo.IsAdmin) {
 		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": "Only the channel's admins and workspace admins can restore it."})
 		return
 	}
@@ -297,17 +306,22 @@ func RestoreChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A restore keeps the channel's privacy as it reads: one with no flag is
+	// private, and is written so.
 	err = business.UpdateChannelInfo(ctx, &adapter.UpdateChannelInfo{
 		ChannelUuid:    channelUUID.String(),
 		ChannelName:    channelInfo.Name,
-		ChannelPrivate: channelInfo.IsPrivate != nil && *channelInfo.IsPrivate,
+		ChannelPrivate: business.IsPrivate(channelInfo),
 	}, channelUUID)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "controllers/RestoreChannel Failed to restore the channel err: %+v", err)
+		if helpers.WriteRefusal(w, err) {
+			return
+		}
 		helpers.WriteRetryLater(w, "Couldn't restore the channel.")
 		return
 	}
-	business.EmitChannelChanges(ctx, userInfo.UserDgraphInfo.Uuid, channelInfo, &adapter.UpdateChannelInfo{ChannelName: channelInfo.Name}, business.PrivacyChangeOf(channelInfo, channelInfo.IsPrivate != nil && *channelInfo.IsPrivate))
+	business.EmitChannelChanges(ctx, userInfo.UserDgraphInfo.Uuid, channelInfo, &adapter.UpdateChannelInfo{ChannelName: channelInfo.Name}, business.PrivacyUnchanged)
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Restored #" + channelInfo.Name + "."})
 }
 
@@ -496,8 +510,9 @@ func GetChannelInfoByUUIDWithMemberAdminFlag(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// A channel there isn't is answered as one closed to the asker (V-1163).
-	if err != nil || (channelInfo.IsMember == 0 && *channelInfo.IsPrivate) {
+	// A channel there isn't is answered as one closed to the asker (V-1163),
+	// and one whose privacy didn't load as a private one.
+	if err != nil || (channelInfo.IsMember == 0 && business.IsPrivate(channelInfo)) {
 		helpers.LogErrorWithContext(ctx,
 			"controllers/GetChannelInfoByUUIDWithMemberAdminFlag Unauthorised user trying to access channelInfo")
 
@@ -543,7 +558,7 @@ func GetChannelBasicInfoByUUID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// A channel whose privacy didn't load is private.
-	if channelInfo.IsMember == 0 && (channelInfo.IsPrivate == nil || *channelInfo.IsPrivate) {
+	if channelInfo.IsMember == 0 && business.IsPrivate(channelInfo) {
 		helpers.LogErrorWithContext(ctx,
 			"controllers/GetChannelBasicInfoByUUID Unauthorised user trying to access channelInfo")
 
@@ -563,12 +578,7 @@ func GetChannelBasicInfoByUUID(w http.ResponseWriter, r *http.Request) {
 		}
 		channelInfo.NotificationType = notificationType
 
-		channelInfo.CallActive, err = business.GetChannelCallActiveStatus(ctx, channelUUID.String())
-
-		if err != nil {
-			helpers.WriteReadFailure(w, r, err, "channel", where)
-			return
-		}
+		channelInfo.CallActive = liveKitBusiness.IsCallActive(ctx, channelUUID.String())
 	}
 	// The header's marker that people outside the workspace can read it.
 	business.MarkGuestAccess(ctx, channelInfo)
@@ -610,8 +620,9 @@ func MarkChannelSeen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A channel there isn't is answered as one closed to the asker (V-1163).
-	if err != nil || (channelInfo.IsMember == 0 && channelInfo.IsPrivate != nil && *channelInfo.IsPrivate) {
+	// A channel there isn't is answered as one closed to the asker (V-1163),
+	// and one with no privacy flag as a private one.
+	if err != nil || (channelInfo.IsMember == 0 && business.IsPrivate(channelInfo)) {
 		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{
 			"msg": "Not authorized",
 		})
@@ -774,59 +785,35 @@ func UpdateChannelInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	channelInfo, err := business.GetBasicDgraphChannelInfoByUUID(ctx, channelUUID, userInfo.UserDgraphInfo.Uid)
-
-	if helpers.WriteFailedRead(w, r, err, "channel", "controllers/UpdateChannelInfo") {
-		return
-	}
-
+	// One path with /topic, /rename and /archive (business/Channel
+	// buttons.go): the channel's managers change it; archiving is never a
+	// demo visitor's on the demo's own channels; opening a private channel to
+	// the workspace is a workspace admin's (privacy.go).
+	_, _, err = business.Change(ctx, &userInfo, channelUUID, func(*dgraphStruct.DgraphChannel) adapter.UpdateChannelInfo {
+		return updateChannelNameInfo
+	})
+	switch {
+	case errors.Is(err, business.ErrChannelRead) && helpers.WriteFailedRead(w, r, business.CauseOf(err), "channel", "controllers/UpdateChannelInfo"):
 	// A channel there isn't is answered as one closed to the asker (V-1163).
-	if err != nil || channelInfo.IsAdmin == 0 {
+	case errors.Is(err, business.ErrChannelRead), errors.Is(err, business.ErrNotManager):
 		helpers.LogErrorWithContext(ctx,
 			"controllers/UpdateChannelInfo Failed to update channel name since user is not a channel moderator")
-
 		// Refused for want of a role: 403, as every manager-only change here.
 		helpers.WriteForbidden(w, "Only the channel's managers can change it.")
-		return
-	}
-
-	// The demo's own channels stay for every visitor (business/DemoGuard).
-	if updateChannelNameInfo.ChannelArchived && demoGuard.KeepsFromVisitor(userInfo.UserPostgresInfo.EmailID, channelInfo.CreatedAt) {
+	case errors.Is(err, business.ErrDemoSeeded):
 		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"code": "demo", "msg": helpers.DemoSeededMsg})
-		return
-	}
-
-	// Opening a private channel to the whole workspace, its history and
-	// files with it, is a workspace admin's decision; closing one is any
-	// moderator's (business/Channel privacy.go).
-	privacy := business.PrivacyChangeOf(channelInfo, updateChannelNameInfo.ChannelPrivate)
-	if !business.MayChangePrivacy(privacy, userInfo.UserPostgresInfo.IsAdmin) {
-		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": "Only a workspace admin can make a private channel public."})
-		return
-	}
-
-	err = business.UpdateChannelInfo(ctx, &updateChannelNameInfo, channelUUID)
-
-	if err != nil {
-
+	case errors.Is(err, business.ErrPrivacyAdminOnly):
+		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": err.Error()})
+	case err != nil:
 		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateChannelInfo Failed to create channel err: %+v",
+			"controllers/UpdateChannelInfo Failed to update channel err: %+v",
 			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to parse the body of the req",
-			"err": err,
-		})
-		return
-
+		if !helpers.WriteRefusal(w, err) {
+			helpers.WriteRetryLater(w, "Couldn't update the channel.")
+		}
+	default:
+		helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Updated channel successfully!"})
 	}
-
-	// What changed is a line in the channel's history (a privacy change says
-	// what it means), the audit log's and webhooks' (business/Channel
-	// channelEvents.go).
-	business.EmitChannelChanges(ctx, userInfo.UserDgraphInfo.Uuid, channelInfo, &updateChannelNameInfo, privacy)
-
-	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Updated channel successfully!"})
 }
 
 // SetChannelPostPolicy handles updating a channel's posting policy
@@ -997,12 +984,18 @@ func keepsAnAdmin(w http.ResponseWriter, r *http.Request, channelUUID uuid.UUID,
 		return false
 	}
 	if !keeps {
-		helpers.WriteJSON(w, http.StatusConflict, helpers.Envolope{
-			"msg":  "Make someone else an admin first, so the channel keeps one.",
-			"code": "last_admin",
-		})
+		writeLastAdmin(w)
 	}
 	return keeps
+}
+
+// writeLastAdmin answers a change that would leave the channel with no
+// admin: 409 "last_admin".
+func writeLastAdmin(w http.ResponseWriter) {
+	helpers.WriteJSON(w, http.StatusConflict, helpers.Envolope{
+		"msg":  business.ErrLastAdmin.Error(),
+		"code": "last_admin",
+	})
 }
 
 func RemoveChannelMember(w http.ResponseWriter, r *http.Request) {
@@ -1032,84 +1025,35 @@ func RemoveChannelMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	channelInfo, err := business.GetDgraphChannelInfoByUUIDAndMemberInfo(ctx, channelUUID, userInfo.UserDgraphInfo.Uid, removeMemberInfo.UserUuid)
-	if err != nil {
-		helpers.WriteReadFailure(w, r, err, "channel", "controllers/RemoveChannelMember")
-		return
-	}
-
-	// Nobody else removes the channel's creator. They may leave it, as anyone
-	// may, once someone else is an admin (below): the creator was held in for
-	// good (QA F-46).
-	if channelInfo.CreatedBy.Uuid == removeMemberInfo.UserUuid && userInfo.UserDgraphInfo.Uuid != removeMemberInfo.UserUuid {
-		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": "The channel's creator can't be removed."})
-		return
-	}
-
-	if channelInfo.IsAdmin == 0 && userInfo.UserDgraphInfo.Uuid != removeMemberInfo.UserUuid {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/RemoveChannelMembers Failed to remove channel member since user is not channel moderator")
-
-		helpers.WriteForbidden(w, "Only the channel's managers can take someone out.")
-		return
-	}
-
-	// check if given member is actually member of the channel
-	isMemberChannelMember := false
-	memberDgraphUID := ""
-
-	for _, member := range channelInfo.Members {
-		if member.Uuid == removeMemberInfo.UserUuid {
-			isMemberChannelMember = true
-			memberDgraphUID = member.Uid
-		}
-	}
-
-	if !isMemberChannelMember {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/RemoveChannelMembers Failed to remove channel member since given user is not channel member")
-
+	// One path with /leave (business/Channel buttons.go): anyone leaves, a
+	// manager takes someone out; the creator stays, as does the last admin.
+	_, err = business.RemoveMember(ctx, &userInfo, channelUUID, removeMemberInfo.UserUuid,
+		func(action, category, summary string, metadata map[string]interface{}, change func() error) error {
+			return auditBusiness.Recorded(r, action, category, summary, metadata, change)
+		})
+	switch {
+	case errors.Is(err, business.ErrChannelRead):
+		helpers.WriteReadFailure(w, r, business.CauseOf(err), "channel", "controllers/RemoveChannelMember")
+	case errors.Is(err, business.ErrCreatorStays):
+		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": err.Error()})
+	case errors.Is(err, business.ErrMayNotRemove):
+		helpers.WriteForbidden(w, err.Error())
+	case errors.Is(err, business.ErrNotInChannel):
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to remove channel member since given user is not channel member",
-			"err": err,
+			"msg": err.Error(),
+			"err": nil,
 		})
-		return
-	}
-
-	// Leaving takes an admin's role with them, so the channel keeps one.
-	if !keepsAnAdmin(w, r, channelUUID, removeMemberInfo.UserUuid, "controllers/RemoveChannelMember") {
-		return
-	}
-
-	// Membership leaves no edge behind, and a rejoin clears the index's
-	// left_at: this row is what keeps who took them out, or that they left,
-	// and when. It's written first: no record, no action.
-	action, summary := "channel.member.remove", "Took someone out of a channel"
-	if userInfo.UserDgraphInfo.Uuid == removeMemberInfo.UserUuid {
-		action, summary = "channel.member.leave", "Left a channel"
-	}
-	err = auditBusiness.Recorded(r, action, auditBusiness.CategorySecurity, summary,
-		auditBusiness.MembershipMeta("channel", channelInfo.Uuid, channelInfo.Name, removeMemberInfo.UserUuid), func() error {
-			return business.DeleteChannelMemberEdge(ctx, channelInfo.Uid, memberDgraphUID, removeMemberInfo.UserUuid, channelInfo.Uuid)
-		})
-	if auditBusiness.RefusedUnrecorded(w, r, err, "controllers/RemoveChannelMember") {
-		return
-	}
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/RemoveChannelModerators Failed to remove member err: %+v",
-			err)
-
+	case errors.Is(err, business.ErrLastAdmin):
+		writeLastAdmin(w)
+	case auditBusiness.RefusedUnrecorded(w, r, err, "controllers/RemoveChannelMember"):
+	case err != nil:
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
 			"msg": "Failed to delete member",
 			"err": err,
 		})
-		return
+	default:
+		helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Removed member successfully!"})
 	}
-
-	business.EmitMembership(ctx, false, channelInfo.Uuid, userInfo.UserDgraphInfo.Uuid, removeMemberInfo.UserUuid)
-	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Removed member successfully!"})
 }
 
 // Add channel moderators
@@ -1134,16 +1078,14 @@ func AddChannelModerators(w http.ResponseWriter, r *http.Request) {
 
 	}
 
+	// A channel id that's missing or isn't one names no channel: a bad
+	// request, with nothing read or written.
 	channelUUID, err := uuid.Parse(AddModeratorInfo.ChannelUuid)
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/AddChannelModerators Failed to parse channelUUID string to uuid err: %+v",
-			err)
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "That isn't a channel."})
 		return
 	}
-
 	channelInfo, err := business.GetDgraphChannelInfoByUUIDAndMemberInfo(ctx, channelUUID, userInfo.UserDgraphInfo.Uid, AddModeratorInfo.UserUuid)
-
 	if helpers.WriteFailedRead(w, r, err, "channel", "controllers/AddChannelModerators") {
 		return
 	}
@@ -1168,19 +1110,14 @@ func AddChannelModerators(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	newModeratorDgraphUID := channelInfo.Members[0].Uid
-
-	err = business.AddChannelModeratorEdge(ctx, AddModeratorInfo.ChannelUuid, newModeratorDgraphUID)
-
+	// Written to the channel the checked read found, by its own stored id:
+	// the body's spelling of it (upper case, braces) matches no node, and the
+	// write would make a new one. The business asks the one member check of
+	// the person first (a manager is a live member of the workspace).
+	err = business.AddChannelModeratorEdge(ctx, channelInfo.Uuid, channelInfo.Members[0])
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/AddChannelModerators Failed to get add moderator err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to add moderator",
-			"err": err,
-		})
+		writeRefusal(w, r, err, "Only a member of the workspace can manage a channel, never someone from outside it or a bot.",
+			"Couldn't make them a manager.", "controllers/AddChannelModerators")
 		return
 	}
 
@@ -1240,49 +1177,42 @@ func JoinChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	channelInfo, err := business.GetBasicDgraphChannelInfoByUUID(ctx, channelUUID, userInfo.UserDgraphInfo.Uid)
-	if err != nil {
+	// One path with /join (business/Channel buttons.go): only a live public
+	// channel can be joined by oneself; a private one takes someone in it
+	// adding you.
+	_, err = business.Join(ctx, &userInfo, channelUUID, func(name string, join func() error) error {
+		return joinRecorded(r, channelUUID.String(), name, join)
+	})
+	switch {
+	case errors.Is(err, business.ErrChannelRead):
 		helpers.LogErrorWithContext(ctx,
 			"controllers/JoinChannel Failed to get the channel err: %+v",
-			err)
+			business.CauseOf(err))
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
 			"msg": "Failed to add member",
-			"err": err,
+			"err": business.CauseOf(err),
 		})
 		return
-	}
-
-	// Only a live public channel can be joined by oneself; a private one
-	// takes someone in it adding you.
-	if refusal := business.CanJoin(channelInfo); refusal != nil {
-		status := http.StatusForbidden
-		if refusal == business.ErrJoinMissing {
-			status = http.StatusNotFound
-		}
-		helpers.WriteJSON(w, status, helpers.Envolope{"msg": refusal.Error()})
+	case errors.Is(err, business.ErrJoinMissing):
+		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": err.Error()})
 		return
-	}
-
-	err = joinRecorded(r, channelUUID.String(), channelInfo.Name, func() error {
-		return business.AddChannelMemberEdge(ctx, channelUUID, &userInfo.UserDgraphInfo, userInfo.UserPostgresInfo.Id)
-	})
-	if auditBusiness.RefusedUnrecorded(w, r, err, "controllers/JoinChannel") {
+	case errors.Is(err, business.ErrJoinPrivate), errors.Is(err, business.ErrJoinArchived):
+		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": err.Error()})
 		return
-	}
-	if err != nil {
-
+	case errors.Is(err, business.ErrAlreadyIn):
+		// Already in it: answered as joined, with nothing written twice.
+	case auditBusiness.RefusedUnrecorded(w, r, err, "controllers/JoinChannel"):
+		return
+	case err != nil:
 		helpers.LogErrorWithContext(ctx,
 			"controllers/JoinChannel Failed to add channel member err: %+v",
 			err)
-
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
 			"msg": "Failed to join channel",
 			"err": err,
 		})
 		return
 	}
-
-	business.EmitMembership(ctx, true, channelUUID.String(), userInfo.UserDgraphInfo.Uuid, userInfo.UserDgraphInfo.Uuid)
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Joined channel successfully!"})
 
 }
@@ -1321,85 +1251,39 @@ func AddChannelMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	channelInfo, err := business.GetBasicDgraphChannelInfoByUUID(ctx, channelUUID, userInfo.UserDgraphInfo.Uid)
-	// The answer was read before the error: a channel that isn't there was a
-	// panic (F-15). A channel whose privacy didn't load is private.
-	if err == nil && channelInfo == nil {
-		err = channelDgraphModels.ErrNotFound
-	}
-	if err != nil {
-		helpers.WriteReadFailure(w, r, err, "channel", "controllers/AddChannelMember")
-		return
-	}
-	private := channelInfo.IsPrivate == nil || *channelInfo.IsPrivate
-	if (channelInfo.IsMember == 0 && !private) || (channelInfo.IsAdmin == 0 && private) {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/AddChannelMember user trying to add is not member or is not mederator if channel is private  err: %+v",
-			err)
-
+	// One path with /invite (business/Channel buttons.go): a member of a
+	// public channel, or a manager of a private one, adds a person.
+	_, err = business.AddMember(ctx, &userInfo, channelUUID, AddMemberInfo.UserUuid)
+	switch {
+	case errors.Is(err, business.ErrChannelRead):
+		helpers.WriteReadFailure(w, r, business.CauseOf(err), "channel", "controllers/AddChannelMember")
+	case errors.Is(err, business.ErrMayNotAdd):
 		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{
 			"msg": "Not Authorised",
-			"err": err,
+			"err": nil,
 		})
-		return
-	}
-
-	newMemberUUID, err := uuid.Parse(AddMemberInfo.UserUuid)
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/AddChannelMember Failed to parse new member stringUUID to uuid err: %+v",
-			err)
+	case errors.Is(err, business.ErrNoSuchPerson):
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
 			"msg": "Failed to add member",
-			"err": err,
+			"err": business.CauseOf(err),
 		})
-		return
-	}
-
-	// check if user is valid
-	newMemberUserInfo, err := userBusiness.GetDgraphUserInfoByUUID(ctx, AddMemberInfo.UserUuid)
-
-	if newMemberUserInfo == nil || err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/AddChannelMember Failed to get new member userInfo err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to add member",
-			"err": err,
-		})
-		return
-	}
-
-	if newMemberUserInfo.IsExternal {
+	case errors.Is(err, business.ErrExternalMember):
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
 			"msg": "Cannot add external users to channels",
 		})
-		return
-	}
-	if err = principalBusiness.Unassignable(newMemberUserInfo, principalBusiness.Added); err != nil {
-		helpers.WriteWriteFailure(w, r, err, "Couldn't add them to the channel.", "controllers/AddChannelMember")
-		return
-	}
-
-	err = business.AddChannelMemberEdge(ctx, channelUUID, newMemberUserInfo, newMemberUUID)
-
-	if err != nil {
-
+	case errors.Is(err, business.ErrUnassigned):
+		helpers.WriteWriteFailure(w, r, business.CauseOf(err), "Couldn't add them to the channel.", "controllers/AddChannelMember")
+	case err != nil:
 		helpers.LogErrorWithContext(ctx,
 			"controllers/AddChannelMember Failed to add channel member err: %+v",
-			err)
-
+			business.CauseOf(err))
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
 			"msg": "Failed to add channel member",
-			"err": err,
+			"err": business.CauseOf(err),
 		})
-		return
+	default:
+		helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Added member successfully!"})
 	}
-
-	business.EmitMembership(ctx, true, channelUUID.String(), userInfo.UserDgraphInfo.Uuid, newMemberUUID.String())
-	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Added member successfully!"})
 
 }
 
@@ -1805,4 +1689,17 @@ func sanitizeSearchOrFail(ctx interface{}, w http.ResponseWriter, raw string) (s
 		"msg": "search text is too long or invalid",
 	})
 	return "", err
+}
+
+// writeRefusal answers a change the one member check refused
+// (principalBusiness.MayBeGiven, through the channel's business): someone
+// from outside the workspace or a bot with a 400 in the surface's own words
+// (outside), someone deactivated with its 409, and anything else as a write
+// that failed (helpers.WriteWriteFailure).
+func writeRefusal(w http.ResponseWriter, r *http.Request, err error, outside, couldnt, where string) {
+	if errors.Is(err, business.ErrExternalMember) {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": outside})
+		return
+	}
+	helpers.WriteWriteFailure(w, r, err, couldnt, where)
 }

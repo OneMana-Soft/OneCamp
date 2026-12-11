@@ -19,12 +19,17 @@ package business
 // notification the user would otherwise see; we only re-order/triage).
 
 import (
+	"context"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
+	taskDomain "github.com/akashc777/OneCamp/domain/Task"
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	dgraphModels "github.com/akashc777/OneCamp/models/dgraph/Activity"
+	"github.com/google/uuid"
 )
 
 // Priority levels (mirrored as strings on UnifiedActivityItem.Priority and
@@ -133,6 +138,11 @@ func isActionable(text string) bool {
 	return false
 }
 
+// MissedCallNotice is the kind of a missed call's notice (business/Huddle,
+// M9): its resource is the channel ("channel") or the DM or group
+// ("conversation") the call rang in.
+const MissedCallNotice = "call.missed"
+
 // activityScope returns the (kind, id) the item lives in: ("channel", chUUID)
 // or ("chat", groupingID). Empty when the scope isn't resolvable from the
 // loaded item (task/doc mentions carry no last-seen scope here).
@@ -160,6 +170,18 @@ func activityScope(item *dgraphModels.UnifiedActivityItem) (kind, id string) {
 		}
 		if item.Comment.ChatGroupingId != "" {
 			return "chat", item.Comment.ChatGroupingId
+		}
+	case "NOTICE":
+		// A missed call is in its conversation (business/Huddle, M9):
+		// reading it there after the call reads the call. No other notice
+		// about a channel or a conversation is.
+		if n := item.Notice; n != nil && n.Kind == MissedCallNotice && n.ResourceUUID != "" {
+			switch n.ResourceKind {
+			case "channel":
+				return "channel", n.ResourceUUID
+			case "conversation":
+				return "chat", n.ResourceUUID
+			}
 		}
 	}
 	return "", ""
@@ -254,4 +276,118 @@ func activityThread(item *dgraphModels.UnifiedActivityItem) (kind, id string) {
 		return "chat", c.Chat.Uuid
 	}
 	return "", ""
+}
+
+// Why a notice about one of the person's open tasks is Priority now
+// (UnifiedActivityItem.PriorityWhy).
+const (
+	WhyDue     = "due"
+	WhyBlocks  = "blocks"
+	WhyBlocked = "blocked"
+)
+
+// readStandings is how the page's tasks stand for the person (domain/Task
+// TaskStandings, read as them). A seam for tests.
+var readStandings = taskDomain.TaskStandings
+
+// standingsOf is how the tasks the page's notices are about stand for the
+// person: one read, and only when the page holds a notice they may open about
+// a task. Best-effort: a read that fails raises nothing.
+func standingsOf(ctx context.Context, user uuid.UUID, items []dgraphModels.UnifiedActivityItem) []taskDomain.TaskStanding {
+	ids := standingTaskIDs(items)
+	if len(ids) == 0 {
+		return nil
+	}
+	s, err := readStandings(ctx, user.String(), ids)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "business/GetUnifiedActivity: how the page's tasks stand couldn't be read, so none is raised: %+v", err)
+		return nil
+	}
+	return s
+}
+
+// taskOf is the task a notice the person may open is about, lower-cased; ""
+// for any other item.
+func taskOf(item *dgraphModels.UnifiedActivityItem) string {
+	n := item.Notice
+	if item.ActivityType != "NOTICE" || n == nil || n.ResourceKind != "task" || !n.CanOpen {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(n.ResourceUUID))
+}
+
+// newestTaskNotices is, by task, the page's newest notice the person may open
+// about it, by its index.
+func newestTaskNotices(items []dgraphModels.UnifiedActivityItem) map[string]int {
+	out := map[string]int{}
+	newest := map[string]time.Time{}
+	for i := range items {
+		id := taskOf(&items[i])
+		if id == "" {
+			continue
+		}
+		at := parseActivityTime(items[i].Time)
+		if _, ok := out[id]; ok && !at.After(newest[id]) {
+			continue
+		}
+		out[id], newest[id] = i, at
+	}
+	return out
+}
+
+// standingTaskIDs is the tasks the page's notices the person may open are
+// about, once each, sorted.
+func standingTaskIDs(items []dgraphModels.UnifiedActivityItem) []string {
+	newest := newestTaskNotices(items)
+	ids := make([]string, 0, len(newest))
+	for id := range newest {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// raiseStanding makes the page's newest notice about each of the viewer's
+// open tasks Priority while the task stands so, with why (standingWhy). It is
+// pure on the read: a task the read left out (done, cancelled, deleted, or
+// one the viewer may not see) raises nothing, so a notice leaves Priority
+// once its task no longer stands so. What is high already stays as it is.
+func raiseStanding(items []dgraphModels.UnifiedActivityItem, standings []taskDomain.TaskStanding, viewer string, now time.Time, loc *time.Location) {
+	if len(standings) == 0 {
+		return
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	y, m, d := now.In(loc).Date()
+	endOfToday := time.Date(y, m, d+1, 0, 0, 0, 0, loc)
+	viewer = strings.ToLower(viewer)
+	newest := newestTaskNotices(items)
+	for _, s := range standings {
+		i, ok := newest[strings.ToLower(s.UUID)]
+		if !ok || items[i].Priority == PriorityHigh {
+			continue
+		}
+		if why := standingWhy(s, viewer, endOfToday); why != "" {
+			items[i].Priority, items[i].PriorityWhy = PriorityHigh, why
+		}
+	}
+}
+
+// standingWhy is why the viewer's task needs them now: it is due by the end
+// of their today (or overdue), someone else's open task waits on it, or an
+// open task holds it up, in that order; "" when none, or it isn't theirs.
+func standingWhy(s taskDomain.TaskStanding, viewer string, endOfToday time.Time) string {
+	if !slices.Contains(s.Assignees, viewer) {
+		return ""
+	}
+	switch {
+	case !s.Due.IsZero() && s.Due.Before(endOfToday):
+		return WhyDue
+	case slices.ContainsFunc(s.WaitingAssignees, func(a string) bool { return a != viewer }):
+		return WhyBlocks
+	case s.Blocked:
+		return WhyBlocked
+	}
+	return ""
 }

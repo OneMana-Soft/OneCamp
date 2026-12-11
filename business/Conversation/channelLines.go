@@ -102,6 +102,11 @@ func channelLine(e resourceEventBusiness.Event, people map[string]*dgraphStruct.
 		}
 	case resourceEventBusiness.ChannelArchived:
 		l.Kind, text = LineChannelArchived, who+" archived the channel."
+		// The server's own, for being quiet: it says why and who can bring
+		// it back, naming nobody (business/Channel idleArchive.go).
+		if days := e.Data[resourceEventBusiness.IdleDaysKey]; days != "" && e.Actor.System {
+			text = "Archived automatically: no messages for " + days + " days. Its admins or a workspace admin can restore it."
+		}
 	case resourceEventBusiness.ChannelRestored:
 		l.Kind, text = LineChannelRestored, who+" restored the channel."
 	default:

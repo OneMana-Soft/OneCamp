@@ -23,6 +23,7 @@ import (
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/firebaseInit"
 	auditModel "github.com/akashc777/OneCamp/models/postgres/AdminAudit"
+	emailService "github.com/akashc777/OneCamp/services/Email"
 )
 
 // GetSettings handles GET /admin/settings.
@@ -120,10 +121,18 @@ func GetClientConfig(w http.ResponseWriter, r *http.Request) {
 			// the map simply has no "ai" key. Any future optional subsystem appears here
 			// by registering, with no change to this handler.
 			"features": helpers.FeatureStatus(),
-			// False on every freshly provisioned workspace, until an admin adds a
-			// sending key. The client uses it to warn, because nothing else will:
-			// password reset and invitations both fail silently by design.
-			"email_enabled": business.EmailEnabled(),
+			// Whether an invitation or a password reset can arrive: the one
+			// send rule (EssentialEmailEnabled), a boolean, never the key. False
+			// on every freshly provisioned workspace until an admin adds a
+			// sending key, and always on the public demo, which sends no email
+			// (V-1261). The client uses it to warn, because nothing else will:
+			// /auth/forgot-password answers "check your email" either way (so
+			// nobody learns which addresses have accounts) and an invitation
+			// that never arrives looks like a slow mail server. Signed-in
+			// members only (VerifyAuth): each finds out the moment they invite
+			// somebody, while the public learning that reset is dead would
+			// learn that nobody is alerted by their attempts.
+			"email_enabled": emailService.EssentialEmailEnabled(),
 			// Where the workspace runs (self, cloud or demo), so a screen
 			// claims self-hosting, Cloud or the shared demo only when true.
 			// The same answer /auth/providers gives the sign-in page.

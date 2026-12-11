@@ -23,9 +23,11 @@ const MaxPeople = 20
 
 // RuleInput is a status's rule as it is set.
 type RuleInput struct {
-	Status          string   `json:"status"`
-	Who             string   `json:"who"`
-	People          []string `json:"people"`
+	Status string   `json:"status"`
+	Who    string   `json:"who"`
+	People []string `json:"people"`
+	// Roles: with Who "roles", the roles that may (jira-14).
+	Roles           []string `json:"roles"`
 	Required        []string `json:"required"`
 	Approvers       []string `json:"approvers"`
 	ApprovalsNeeded int      `json:"approvals_needed"`
@@ -85,11 +87,17 @@ func SaveRule(ctx context.Context, by uuid.UUID, projectID uuid.UUID, in RuleInp
 		return nil, err
 	}
 	rule := &model.StatusRule{ProjectID: projectID, Status: r.Value(), Who: in.Who, UpdatedBy: by, ApprovalsNeeded: in.ApprovalsNeeded, Client: in.Client}
+	rule.Roles = []string{}
 	switch rule.Who {
 	case "", "anyone":
 		rule.Who, rule.People = "anyone", []string{}
 	case "admins":
 		rule.People = []string{}
+	case "roles":
+		rule.People = []string{}
+		if rule.Roles, err = cleanRoles(ctx, in.Roles); err != nil {
+			return nil, err
+		}
 	case "people":
 		if rule.People, err = people(ctx, projectID, in.People, "people"); err != nil {
 			return nil, err
@@ -98,7 +106,7 @@ func SaveRule(ctx context.Context, by uuid.UUID, projectID uuid.UUID, in RuleInp
 			return nil, fmt.Errorf("pick who may move tasks there")
 		}
 	default:
-		return nil, fmt.Errorf("say anyone, the project's admins, or the people you pick")
+		return nil, fmt.Errorf("say anyone, the project's admins, the roles you pick, or the people you pick")
 	}
 	rule.Required = []string{}
 	for _, f := range in.Required {

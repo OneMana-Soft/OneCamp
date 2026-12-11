@@ -44,6 +44,17 @@ import (
 type ImportBase struct {
 	Private bool
 	Tables  []ImportTable
+	// Name is what the source calls itself (an Airtable base, a spreadsheet,
+	// a template): one that makes two tables or more is made in a base of its
+	// own of that name (business/Base ImportAsBase).
+	Name string
+	// Base is the base its tables are made in, by BaseToAdd's rule (one the
+	// person may add to); uuid.Nil is the "Tables" base.
+	Base uuid.UUID
+	// KeysAreIDs is a source whose keys are the ids it had (a copy of
+	// OneCamp's own tables, Duplicate): a string in a rollup's, a formula's or
+	// a view's config naming one of its fields names the field made for it.
+	KeysAreIDs bool
 	// Notes are what the source already knows it brings as less than it was
 	// (a kind OneCamp doesn't have yet); the import's own follow them.
 	Notes []ImportNote
@@ -80,6 +91,9 @@ type ImportTable struct {
 	// earlier one made. A row naming none is made, and a row without a value
 	// there too. "" makes every row.
 	MatchBy string
+	// Private makes this table private to the person importing, whatever
+	// the base's Private (a copy keeps each table's own audience).
+	Private bool
 }
 
 // ImportField is one field: of a OneCamp kind (model.Field*), with that
@@ -140,6 +154,8 @@ type ImportNote struct {
 // (a field's and a row's as "<table key>/<key>"), how many rows it made and
 // changed (in a table it came into), and notes.
 type ImportedBase struct {
+	// Base is the base its tables were made in.
+	Base        uuid.UUID
 	Tables      map[string]uuid.UUID
 	Fields      map[string]uuid.UUID
 	Rows        map[string]uuid.UUID
@@ -179,7 +195,7 @@ type importer struct {
 // never meets a map the import itself would have made.
 func newImporter(ctx context.Context, actor Actor, base ImportBase) *importer {
 	im := &importer{ctx: ctx, actor: actor, base: base,
-		out:    &ImportedBase{Tables: map[string]uuid.UUID{}, Fields: map[string]uuid.UUID{}, Rows: map[string]uuid.UUID{}, Notes: append([]ImportNote(nil), base.Notes...)},
+		out:    &ImportedBase{Base: base.Base, Tables: map[string]uuid.UUID{}, Fields: map[string]uuid.UUID{}, Rows: map[string]uuid.UUID{}, Notes: append([]ImportNote(nil), base.Notes...)},
 		tables: map[string]*ImportTable{}, links: map[string][]ImportRow{}, stored: map[string]bool{},
 		op: uuid.New(), wrote: map[string]uuid.UUID{}, gave: map[string]map[uuid.UUID][]string{}, filled: map[string]int{}}
 	for i := range base.Tables {
@@ -370,7 +386,7 @@ func importName(s, none string) string {
 
 func (im *importer) makeTable(t *ImportTable) error {
 	visibility := model.VisibilityWorkspace
-	if im.base.Private {
+	if im.base.Private || t.Private {
 		visibility = model.VisibilityPrivate
 	}
 	icon := t.Icon
@@ -387,7 +403,7 @@ func (im *importer) makeTable(t *ImportTable) error {
 		t.Fields[i].Name = name
 		fields = append(fields, FieldInput{Name: name, Type: f.Type, Config: f.Config, Description: f.Description, Position: float64(i)})
 	}
-	table, err := CreateTableFromTemplate(im.ctx, TableInput{Name: importName(t.Name, "Untitled table"), Description: t.Description, Icon: icon, Visibility: visibility}, fields, nil, im.actor)
+	table, err := CreateTableFromTemplate(im.ctx, TableInput{Name: importName(t.Name, "Untitled table"), Description: t.Description, Icon: icon, Visibility: visibility, BaseID: im.base.Base}, fields, nil, im.actor)
 	if err != nil {
 		return fmt.Errorf("make %q: %w", t.Name, err)
 	}
@@ -488,7 +504,7 @@ func (im *importer) makeComputed(t *ImportTable) {
 		if of != uuid.Nil {
 			cfg["field"] = of.String()
 		}
-		for k, v := range f.Config {
+		for k, v := range im.ownIDs(f.Config) {
 			if _, set := cfg[k]; !set {
 				cfg[k] = v
 			}
@@ -512,7 +528,7 @@ func (im *importer) makeComputed(t *ImportTable) {
 		var still []ImportField
 		var lastErr = map[string]error{}
 		for _, f := range left {
-			made, err := CreateField(im.ctx, table, FieldInput{Name: f.Name, Type: model.FieldFormula, Config: formulaConfig(f), Description: f.Description}, im.actor)
+			made, err := CreateField(im.ctx, table, FieldInput{Name: f.Name, Type: model.FieldFormula, Config: im.ownIDs(formulaConfig(f)), Description: f.Description}, im.actor)
 			if err != nil {
 				still, lastErr[f.Key] = append(still, f), err
 				continue
@@ -1098,7 +1114,7 @@ func (im *importer) makeViews(t *ImportTable) {
 	table := im.out.Tables[t.Key]
 	for i, v := range t.Views {
 		cfg := map[string]any{}
-		for k, val := range v.Config {
+		for k, val := range im.ownIDs(v.Config) {
 			cfg[k] = val
 		}
 		if id, ok := im.field(t.Key, v.GroupBy); ok && v.GroupBy != "" {
@@ -1125,4 +1141,51 @@ func formulaConfig(f ImportField) map[string]any {
 		}
 	}
 	return cfg
+}
+
+// ownIDs is cfg as the import makes it: for a source whose keys are the ids
+// it had (KeysAreIDs), every string in it, as a key or a value at any depth,
+// naming one of its fields names the field made for it, so a copy's view
+// sorts, filters and groups by its own fields and a rollup reads its own.
+// Ids are unique, so a field of any table names one. cfg itself is never
+// written to.
+func (im *importer) ownIDs(cfg map[string]any) map[string]any {
+	if !im.base.KeysAreIDs || len(cfg) == 0 {
+		return cfg
+	}
+	made := map[string]string{}
+	for k, id := range im.out.Fields {
+		if _, key, ok := strings.Cut(k, "/"); ok {
+			made[key] = id.String()
+		}
+	}
+	out, _ := renamed(cfg, made).(map[string]any)
+	return out
+}
+
+// renamed is v with each string m names, as a key or a value, as m names it.
+func renamed(v any, m map[string]string) any {
+	switch x := v.(type) {
+	case string:
+		if to, ok := m[x]; ok {
+			return to
+		}
+		return x
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			if to, ok := m[k]; ok {
+				k = to
+			}
+			out[k] = renamed(val, m)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = renamed(val, m)
+		}
+		return out
+	}
+	return v
 }

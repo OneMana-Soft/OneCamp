@@ -82,21 +82,31 @@ func (s *service) CallArtefactKeysToChange(ctx context.Context, who *model.UserI
 
 // callArtefactKeys is both: the calendar's read rule, and with change its
 // change rule on the event that holds the call (an instance's is its
-// series').
+// series'), asked of changeable for this one id, so the rule a page of
+// events is asked by (EventsTheyMayChange) is this one.
 func (s *service) callArtefactKeys(ctx context.Context, who *model.UserInfo, id string, change bool) (CallKeys, error) {
 	if err := s.ready(ctx); err != nil {
 		return CallKeys{}, err
 	}
-	inst, guests, err := s.resolve(ctx, who, id)
-	if err != nil {
-		return CallKeys{}, err
-	}
-	owner := inst.owner()
+	var inst instance
 	if change {
-		if err := mayChange(roleOf(owner, guests, personOf(who)), owner); err != nil {
+		verdicts, err := s.changeable(ctx, who, []string{id})
+		if err != nil {
+			return CallKeys{}, err
+		}
+		v := verdicts[id]
+		if v.err != nil {
+			return CallKeys{}, v.err
+		}
+		inst = v.inst
+	} else {
+		var err error
+		if inst, _, err = s.resolve(ctx, who, id); err != nil {
 			return CallKeys{}, err
 		}
 	}
+	owner := inst.owner()
+	var err error
 	keys := CallKeys{Events: []uuid.UUID{inst.ID}, Room: owner.CallRoom}
 	if owner.ID != inst.ID {
 		keys.Events = append(keys.Events, owner.ID)

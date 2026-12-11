@@ -13,10 +13,12 @@ import (
 	globalSearch "github.com/akashc777/OneCamp/business/GlobalSearch"
 	querySpec "github.com/akashc777/OneCamp/business/QuerySpec"
 	business "github.com/akashc777/OneCamp/business/SearchQuery"
+	taskViewBusiness "github.com/akashc777/OneCamp/business/TaskView"
 	"github.com/akashc777/OneCamp/helpers"
 	openSearchStruct "github.com/akashc777/OneCamp/models/openSearch"
 	"github.com/akashc777/OneCamp/models/redis/registry"
 	redisStore "github.com/akashc777/OneCamp/models/redis/store"
+	"github.com/google/uuid"
 )
 
 // searchesPerMinute is how many searches one person's field may run a
@@ -32,9 +34,15 @@ var allowSearch = func(ctx context.Context, userUUID string) (bool, int) {
 // runSearch is the engine, a seam for tests.
 var runSearch = globalSearch.Search
 
+// savedSearch is what a saved search keeps, for its reader, a seam for tests.
+var savedSearch = taskViewBusiness.SearchSpec
+
 type searchRequest struct {
 	// Q is the text, in the one grammar.
 	Q string `json:"q"`
+	// View is a saved search's id: what it keeps runs as the asker, and Q
+	// isn't read. The answer's query is its text as the asker reads it.
+	View string `json:"view,omitempty"`
 	// Kinds are the kinds this page lists (a kind's chip); the counts still
 	// count every kind.
 	Kinds []string `json:"kinds,omitempty"`
@@ -116,12 +124,41 @@ func SearchQuery(w http.ResponseWriter, r *http.Request) {
 	}
 
 	who := business.Asker{Subject: subject, Email: user.UserPostgresInfo.EmailID}
-	spec, issues := business.Build(r.Context(), who, req.Q, querySpec.Scope{Kind: querySpec.ScopeSearch}, business.ModeSearch)
+	var spec querySpec.Spec
+	var issues []business.Issue
+	text := req.Q
+	if req.View != "" {
+		// A saved search: its tree, never its saver's text. One they may not
+		// read is the same 404 as none.
+		err := taskViewBusiness.ErrNotFound
+		if id, perr := uuid.Parse(strings.TrimSpace(req.View)); perr == nil {
+			spec, err = savedSearch(r.Context(), subject, id)
+		}
+		if errors.Is(err, taskViewBusiness.ErrNotFound) {
+			helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "That saved search can't be found."})
+			return
+		}
+		if err != nil {
+			helpers.LogErrorWithContext(r.Context(), "controllers/SearchQuery: the saved search couldn't be read: %+v", err)
+			helpers.WriteRetryLater(w, "Search couldn't be reached.")
+			return
+		}
+	} else {
+		spec, issues = business.Build(r.Context(), who, req.Q, querySpec.Scope{Kind: querySpec.ScopeSearch}, business.ModeSearch)
+	}
+	// The query goes back only in this reader's terms (ForReader): the tree
+	// with what they may not see as "(hidden)" and no id, and the text written
+	// from that same tree; a saved search's kept labels and ids never do. The
+	// search below still runs spec as it is, inside their reach.
+	shown, shownText := business.ForReader(r.Context(), who, spec)
+	if req.View != "" {
+		text = shownText
+	}
 	answer := searchAnswer{
 		Result: globalSearch.Result{Totals: map[string]int{}},
 		Query: parseAnswer{
-			Spec: spec, Runs: business.Runs(issues), Issues: issues,
-			Tokens: business.Parse(req.Q).Tokens, Text: business.Format(r.Context(), who, spec),
+			Spec: shown, Runs: business.Runs(issues), Issues: issues,
+			Tokens: business.Parse(text).Tokens, Text: shownText,
 		},
 	}
 	if answer.Query.Issues == nil {
@@ -130,7 +167,7 @@ func SearchQuery(w http.ResponseWriter, r *http.Request) {
 	if answer.Query.Tokens == nil {
 		answer.Query.Tokens = []business.Token{}
 	}
-	if answer.Query.Runs && strings.TrimSpace(req.Q) != "" {
+	if answer.Query.Runs && strings.TrimSpace(text) != "" {
 		reach := globalSearch.ReachOf(subject, user.UserPostgresInfo.EmailID,
 			user.UserDgraphInfo.Channels, user.UserDgraphInfo.Projects, user.UserDgraphInfo.Teams)
 		narrowed := spec

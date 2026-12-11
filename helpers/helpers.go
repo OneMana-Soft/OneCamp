@@ -447,7 +447,10 @@ func WriteJSON(w http.ResponseWriter, status int, data interface{}, headers ...h
 	data = EmptyListsInResponse(data)
 	status = edgeSafeStatus(status)
 
-	out, err := json.MarshalIndent(data, "", "\t")
+	// Plain, not indented: indenting cost a large answer 3-4x the time and 4-5x
+	// the bytes (the 3,000-row table bundle: 63.8 ms and 24 MB against 19.9 ms
+	// and 5.4 MB), and nothing reads the whitespace.
+	out, err := json.Marshal(data)
 	if err != nil {
 		MessageLogs.ErrorLog.Printf(
 			"helpers/WriteJSON Failed to unmarshal data err: %+v",

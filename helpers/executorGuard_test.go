@@ -15,15 +15,44 @@ import (
 // models/ still run SQL or DQL themselves rather than through models/pgexec
 // or models/dgexec (1,219 when this landed; the audit, counting differently,
 // said about 1,090; 1,170 on beta 23c884e2, and 1,168 once the projects chain
-// landed on it, the two its branch had moved onto the generics). It only goes
-// down: move a function onto the generics, then lower this to the count the
-// test reports. The release lines leave out the demo's own code, so theirs is
-// one lower (1,166 on v2.75.0's main). without-ai leaves out the AI edition's
-// packages too, so its own count is 984 (v1.60.0; 981 once
-// UpdateAttachmentDeletedTimeByUUID went; 914 by v1.65.0; 980 once the guard
-// counted dgraphInit's DoCommitNow and ReadInto as running DQL by hand, REPORT
-// C-4, which raised main's by the same 66).
-const handExecutorBaseline = 980
+// landed on it, the two its branch had moved onto the generics; 1,150 with
+// the calls stack, whose C10 fix writes MarkRemoved through pgexec; 1,143
+// once UpdateAttachmentDeletedTimeByUUID went; 1,141 once UpsertWorkspaceMapping
+// went; 1,134 once the tables' vacuums ran through pgexec.ExecAlone; 1,130
+// once V-184 head 2 counted and inserted fields and statuses through pgexec
+// under their create lock; 1,128 once head 3b took and gave admin roles
+// through pgexec; 1,127 once head 4a cleared a project's billing through
+// pgexec; 1,124 once head 4b took AI providers, authorized models and Slack
+// links away through pgexec; 1,121 once V-237 counted seats and reactivated
+// people through pgexec under the seat lock; 1,116 once head 5a read and
+// kept saved task views through pgexec; 1,115 once head 5b took a thread
+// back through pgexec; 1,114 once V-281 wrote a thread through pgexec;
+// 1,105 once tables H2c made a table's create, change, delete and restore
+// and a comment's edit, removal and thread status join the caller's
+// transaction through pgexec; 1,093 once V-986 put a pull request's reviews
+// on one write; 1,092 once V-1060 read a task's reviews through pgexec on the
+// caller's ctx; 1,090 once H4 put a task list's reads on one pgexec.Batch;
+// 1,087 once the mail door's PutAll, its text in domain/, took the place of
+// triage's Put and its INSERT written in models; 1,171 once V-1312 wrote a
+// deactivation through pgexec on the caller's ctx; 1,152 once V-1518's edit
+// rules read the far tables (TablesByIDs) through pgexec, in the write's
+// transaction (1,159 on its own head, before beta B331 came in)); 1,142 once
+// asana-14's field rights read a person's project roles (RolesIn) through
+// pgexec, with beta B334 merged in; 1,141 once B337b (asana-14) and zoom-17,
+// each one fewer on its own base, met in B338; 1,139 once C5a (K5 counted a
+// guest's bookings through pgexec inside Reserve's transaction) and
+// store-audit D1, each one fewer on its own base, met in B340; 1,133 once
+// store-audit D3 (one fewer: the event-files move) and F3 (five fewer:
+// models/postgres/ClientReview deleted), each on its own base, met in B341.
+// It only goes down: move a function onto the generics, then lower this to the
+// count the test reports (1,132 on main). The release lines leave out the
+// demo's own code, so theirs is one lower (1,166 on v2.75.0's main).
+// without-ai leaves out the AI edition's packages too, so its own count is 984
+// (v1.60.0; 981 once UpdateAttachmentDeletedTimeByUUID went; 914 by v1.65.0;
+// 980 once the guard counted dgraphInit's DoCommitNow and ReadInto as running
+// DQL by hand, REPORT C-4, which raised main's by the same 66; 953 with
+// v1.67.0's port of main's moves onto the generics).
+const handExecutorBaseline = 953
 
 // backgroundTimeoutBaseline is how many times models/ starts a statement's
 // timeout from context.Background() instead of the caller's ctx (206 at the
@@ -32,7 +61,7 @@ const handExecutorBaseline = 980
 // reactivation onto pgexec; 142 once V-986 wrote a pull request's reviews on
 // the caller's ctx; 141 once gcal-18 read a config key on the caller's ctx,
 // configByKey; 140 once V-1060 read them on it). It only goes down.
-const backgroundTimeoutBaseline = 131
+const backgroundTimeoutBaseline = 121 // 127 until BH1-C2 dropped CheckIfChannelExist; 122 until store audit F3 deleted models/postgres/ClientReview
 
 // executorCalls are the calls that run a statement or a query on a store
 // client, or open a graph transaction to run one in (an HTTP client's Do is

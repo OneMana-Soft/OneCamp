@@ -129,11 +129,6 @@ func GetLastSeenChat(ctx context.Context, userID uuid.UUID, grpID string) (time.
 	return models.GetLastSeenChat(ctx, userID, grpID)
 }
 
-// GetAllLastSeenChatsForUser returns grp_id → last-seen for the user.
-func GetAllLastSeenChatsForUser(ctx context.Context, userID uuid.UUID) (map[string]time.Time, error) {
-	return models.GetAllLastSeenChatsForUser(ctx, userID)
-}
-
 // GetLastSeenForGrouping returns user id → last-seen for everyone with a row
 // in one DM or group chat: read receipts.
 func GetLastSeenForGrouping(ctx context.Context, grpID string) (map[string]time.Time, error) {

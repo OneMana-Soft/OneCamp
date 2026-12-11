@@ -18,10 +18,12 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/akashc777/OneCamp/helpers"
 	redisInit "github.com/akashc777/OneCamp/initializers/redis"
+	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	"github.com/akashc777/OneCamp/models/redis/registry"
 	"github.com/redis/go-redis/v9"
 )
@@ -99,6 +101,24 @@ func Once[R any](ctx context.Context, userUUID, where, clientID string, send fun
 		return send()
 	}
 	return once(ctx, store, registry.SendOnce.Build(userUUID, where, clientID), send)
+}
+
+// ForwardOnce is a forward's place among its sender's sends, for Once: the
+// message it carries (a post's id, or a direct or group message's), since one
+// forward goes to many places at once. Send again after a forward's answer was
+// lost forwarded it twice (CODE-REVIEWER-886 N4). The message is the one the
+// route checked and forwards, never an id the request merely carried: a post's
+// id sent with no channel is never read, and as the key it made a forward of
+// one direct message answer another's (CODE-REVIEWER-897).
+func ForwardOnce(post *dgraphStruct.DgraphPost, chat *dgraphStruct.DgraphChat) string {
+	var carried []string
+	if post != nil {
+		carried = append(carried, post.Uuid)
+	}
+	if chat != nil {
+		carried = append(carried, chat.Uuid)
+	}
+	return "fwd:" + strings.Join(carried, "+")
 }
 
 func once[R any](ctx context.Context, store onceStore, key string, send func() (R, error)) (R, error) {

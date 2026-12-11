@@ -27,10 +27,12 @@ import (
 	mqttBusiness "github.com/akashc777/OneCamp/business/Mqtt"
 	rowLedger "github.com/akashc777/OneCamp/business/RowLedger"
 	rowQuery "github.com/akashc777/OneCamp/business/RowQuery"
+	tableAccess "github.com/akashc777/OneCamp/business/TableAccess"
 	webhookBusiness "github.com/akashc777/OneCamp/business/Webhook"
 	tableDomain "github.com/akashc777/OneCamp/domain/DataTable"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/models/pgexec"
+	baseModel "github.com/akashc777/OneCamp/models/postgres/Base"
 	model "github.com/akashc777/OneCamp/models/postgres/DataTable"
 	"github.com/google/uuid"
 )
@@ -55,7 +57,7 @@ type Actor struct {
 	UserID  uuid.UUID
 	IsAdmin bool
 	// Kind is how they act: themselves in the app (the zero value), or
-	// through the API, an AI tool, an import, a form. It decides whether a
+	// through the API, OneCamp's AI or an agent, an import, a form. It decides whether a
 	// new row must give every required field (completeWrite).
 	Kind rowLedger.ActorKind
 }
@@ -65,7 +67,7 @@ type Actor struct {
 // new row or an import of what another tool held.
 func completeWrite(a Actor) bool {
 	switch a.Kind {
-	case rowLedger.ActorAPI, rowLedger.ActorAgent, rowLedger.ActorForm:
+	case rowLedger.ActorAPI, rowLedger.ActorAI, rowLedger.ActorAgent, rowLedger.ActorForm:
 		return true
 	}
 	return false
@@ -110,14 +112,29 @@ func IsViewNotFound(err error) bool { return err == errViewNotFound }
 // IsViewsUnavailable is errViewsUnavailable, a 503 to try again.
 func IsViewsUnavailable(err error) bool { return err == errViewsUnavailable }
 
+// canView is the table's base opening to a (baseOpens), and the table's own
+// rule: shown to the workspace, or a's own, or a is an admin.
 func canView(t *model.DataTable, a Actor) bool {
-	return t.Visibility == model.VisibilityWorkspace || helpers.OwnerOrAdmin(&t.CreatedBy, a.UserID, a.IsAdmin)
+	return baseOpens(t, a) && (t.Visibility == model.VisibilityWorkspace || helpers.OwnerOrAdmin(&t.CreatedBy, a.UserID, a.IsAdmin))
 }
 
-// canManage is helpers.OwnerOrAdmin: a table with no recorded creator is the
-// admins' alone, and nobody signed in is never its creator.
+// canManage is helpers.OwnerOrAdmin, in a base that opens to a: a table with
+// no recorded creator is the admins' alone, and nobody signed in is never its
+// creator. A base's owner manages only the tables they made (no back door).
 func canManage(t *model.DataTable, a Actor) bool {
-	return helpers.OwnerOrAdmin(&t.CreatedBy, a.UserID, a.IsAdmin)
+	return baseOpens(t, a) && helpers.OwnerOrAdmin(&t.CreatedBy, a.UserID, a.IsAdmin)
+}
+
+// baseOpens is whether t's base opens to a (business/TableAccess base.go):
+// the first half of every decision on t. The "Tables" base opens to everyone
+// who reached a table before bases.
+func baseOpens(t *model.DataTable, a Actor) bool {
+	return tableAccess.BaseOpens(BaseAudienceOf(t), tableAccess.Who{User: a.UserID, Admin: a.IsAdmin})
+}
+
+// BaseAudienceOf is t's base's audience, as it was read with t.
+func BaseAudienceOf(t *model.DataTable) tableAccess.BaseAudience {
+	return tableAccess.BaseAudience{Closed: t.BaseClosed, Owner: t.BaseOwner}
 }
 
 // Inputs from the controller.
@@ -126,6 +143,9 @@ type TableInput struct {
 	Description string `json:"description"`
 	Icon        string `json:"icon"`
 	Visibility  string `json:"visibility"`
+	// BaseID is the base the table is made in (BaseToAdd's rule); none is
+	// the "Tables" base.
+	BaseID uuid.UUID `json:"base_id,omitzero"`
 }
 
 type FieldInput struct {
@@ -269,8 +289,12 @@ type TableBundle struct {
 	// chosen. A reader who can't sees it View only.
 	CanEdit bool `json:"can_edit"`
 	// Editing is who edits the table's rows, for its managers only.
-	Editing   *model.EditAccess `json:"editing,omitempty"`
-	MqttTopic string            `json:"mqtt_topic"`
+	Editing *model.EditAccess `json:"editing,omitempty"`
+	// EditRules is the table's edit rules (editRules.go), for every member
+	// who opens it: which columns are locked to whom, and whether a row is
+	// its adder's and its assignees' alone. Left out when it has none.
+	EditRules *model.EditRules `json:"edit_rules,omitempty"`
+	MqttTopic string           `json:"mqtt_topic"`
 	// PresenceTopic is who is on the table and where (tables A7), for a member's page.
 	PresenceTopic string `json:"presence_topic,omitempty"`
 	// RowsTruncated is true when the table has more rows than the bundle's
@@ -447,18 +471,39 @@ func createTableRow(ctx context.Context, in TableInput, actor Actor) (uuid.UUID,
 	if !model.ValidVisibility(visibility) {
 		return uuid.Nil, tableRefused("invalid visibility")
 	}
+	base, err := BaseToAdd(ctx, in.BaseID, actor)
+	if err != nil {
+		return uuid.Nil, err
+	}
 	t := &model.DataTable{
 		Name:        name,
 		Description: optStr(in.Description),
 		Icon:        optStr(in.Icon),
 		Visibility:  visibility,
 		CreatedBy:   actor.UserID,
+		BaseID:      base,
 	}
-	id, err := model.CreateTable(ctx, t)
+	// The base is held while the table is made: a delete of it waits, then
+	// counts the table; one that went first leaves nothing to make it in.
+	var id uuid.UUID
+	err = pgexec.InTx(ctx, func(ctx context.Context) error {
+		live, err := baseModel.Hold(ctx, base)
+		if err == nil && !live {
+			return errBaseGone
+		}
+		if err == nil {
+			id, err = model.CreateTable(ctx, t)
+		}
+		return err
+	})
+	if IsBaseNotFound(err) {
+		return uuid.Nil, err
+	}
 	if err != nil {
 		return uuid.Nil, storeFailed("failed to create table")
 	}
 	indexSoon(ctx, id, 0)
+	TableSearchChanged(ctx, id)
 	return id, nil
 }
 
@@ -699,6 +744,8 @@ func UpdateTable(ctx context.Context, id uuid.UUID, in TablePatch, actor Actor) 
 	// sooner would read the header as it was.
 	pgexec.AfterCommit(ctx, func(ctx context.Context) {
 		mqttBusiness.PublishTableRow(id.String(), map[string]interface{}{"action": "table"})
+		// Its entry in search, and who finds its rows there (searchEntries.go).
+		TableSearchChanged(ctx, id)
 		if change.Visibility != nil && *change.Visibility != was {
 			// Who may open its rows' pages changed with it (rowPages.go).
 			tablePagesChanged(ctx, id)
@@ -788,12 +835,19 @@ func DeleteTables(ctx context.Context, ids []uuid.UUID, actor Actor) error {
 	// commits: a page's socket closed sooner reconnects to a table not yet
 	// deleted.
 	pgexec.AfterCommit(ctx, func(ctx context.Context) { tablePagesChanged(ctx, want...) })
+	// Their entries and their rows' are marked deleted in search.
+	TableSearchChanged(ctx, want...)
 	return nil
 }
 
-// ListTables returns the tables the actor may see.
+// ListTables returns the tables the actor may see, each marked whether they
+// manage it.
 func ListTables(ctx context.Context, actor Actor) ([]*model.DataTable, error) {
-	return model.ListTablesVisibleTo(ctx, actor.UserID, actor.IsAdmin)
+	tables, err := model.ListTablesVisibleTo(ctx, actor.UserID, actor.IsAdmin)
+	for _, t := range tables {
+		t.CanManage = manages(ctx, t, actor)
+	}
+	return tables, err
 }
 
 // GetBundle returns the full open-payload for a table the actor may view.
@@ -980,7 +1034,7 @@ func CreateField(ctx context.Context, tableId uuid.UUID, in FieldInput, actor Ac
 	// The column made is a change set of its own (the row ledger), stored
 	// with it, so an undo pressed next takes it back (V-455).
 	cs := newChangeSet(ctx, tableId, actor, rowLedger.ChangeField)
-	err = columnWrite(ctx, []uuid.UUID{f.Id}, cs, "failed to create field", func(ctx context.Context) error {
+	err = columnWrite(ctx, t, actor, []uuid.UUID{f.Id}, cs, "failed to create field", func(ctx context.Context) error {
 		if other != nil {
 			made, err := createLinkPair(ctx, f, t, other)
 			f = made
@@ -1013,9 +1067,9 @@ func CreateField(ctx context.Context, tableId uuid.UUID, in FieldInput, actor Ac
 // columnWrite is model.WriteColumns for a write of table columns ids, with
 // the ledger's observers: write's own refusal as it gave it, a failure of the
 // store as failed.
-func columnWrite(ctx context.Context, ids []uuid.UUID, cs *model.ChangeSet, failed string, write func(ctx context.Context) error) error {
+func columnWrite(ctx context.Context, t *model.DataTable, actor Actor, ids []uuid.UUID, cs *model.ChangeSet, failed string, write func(ctx context.Context) error) error {
 	var refused error
-	err := model.WriteColumns(ctx, ids, cs, observe, func(ctx context.Context) error {
+	err := model.WriteColumns(ctx, ids, cs, ruled(t, actor), func(ctx context.Context) error {
 		refused = write(ctx)
 		return refused
 	})
@@ -1100,7 +1154,7 @@ func updateFieldStored(ctx context.Context, tableId, fieldId uuid.UUID, p FieldP
 		// meets it (and is refused: it links two tables) rather than taking
 		// the change before it.
 		cs = newChangeSet(ctx, tableId, actor, rowLedger.ChangeField)
-		err = columnWrite(ctx, []uuid.UUID{fieldId}, cs, "failed to update field", func(ctx context.Context) error {
+		err = columnWrite(ctx, t, actor, []uuid.UUID{fieldId}, cs, "failed to update field", func(ctx context.Context) error {
 			return showLinksIn(ctx, f, t, other)
 		})
 	} else {
@@ -1128,7 +1182,7 @@ func updateFieldStored(ctx context.Context, tableId, fieldId uuid.UUID, p FieldP
 				}
 			}
 			return f, convert, model.Relabel(relabel), nil
-		}, cs, observe)
+		}, cs, ruled(t, actor))
 		switch {
 		case planErr != nil:
 			err = planErr
@@ -1161,6 +1215,8 @@ func updateFieldStored(ctx context.Context, tableId, fieldId uuid.UUID, p FieldP
 			return fieldWritten{}, storeFailed("failed to make it the primary field")
 		}
 		now.Primary = true
+		// Every row's name is now the new primary's (searchEntries.go).
+		TableSearchChanged(ctx, tableId)
 	}
 	after = &now
 	pgexec.AfterCommit(ctx, func(ctx context.Context) {
@@ -1238,7 +1294,7 @@ func deleteFieldStored(ctx context.Context, tableId, fieldId uuid.UUID, actor Ac
 	// A relation linking to a table goes with the field showing its links
 	// there. The column's delete is a change set of its own (V-455).
 	cs := newChangeSet(ctx, tableId, actor, rowLedger.ChangeField)
-	if err := columnWrite(ctx, []uuid.UUID{field.Id}, cs, "failed to delete field", func(ctx context.Context) error {
+	if err := columnWrite(ctx, t, actor, []uuid.UUID{field.Id}, cs, "failed to delete field", func(ctx context.Context) error {
 		switch err := unlinkPair(ctx, field, actor.UserID); {
 		case errors.Is(err, sql.ErrNoRows):
 			return errFieldNotFound
@@ -1382,8 +1438,8 @@ func storedSet(cs *model.ChangeSet) *uuid.UUID {
 }
 
 // fieldsForWrite reads table tableId's live fields once for a write to a
-// row, for the write and for its cell index (rowQuery.WithFieldsRead), which
-// the ctx it gives carries. That ctx goes to the row's ledger write alone,
+// row, for the write, its cell index and its edit rules (ruled), through
+// rowQuery.WithFieldsRead, which the ctx it gives carries. That ctx goes to the row's ledger write alone,
 // within the request: whatever runs on after it (an autofill writing when the
 // model answers, a webhook, a recount) takes the ctx from before, so a later
 // write's index reads the fields as they are then (CR-426 F2).
@@ -1405,6 +1461,13 @@ func CreateRow(ctx context.Context, tableId uuid.UUID, in RowInput, actor Actor)
 	if err != nil {
 		return nil, err
 	}
+	return createRow(ctx, t, in, actor)
+}
+
+// createRow is CreateRow in table t, which actor edits (loadEditable), its
+// ctx asViewer's.
+func createRow(ctx context.Context, t *model.DataTable, in RowInput, actor Actor) (*Written, error) {
+	tableId := t.Id
 	wctx, fields, err := fieldsForWrite(ctx, tableId)
 	if err != nil {
 		return nil, err
@@ -1425,24 +1488,24 @@ func CreateRow(ctx context.Context, tableId uuid.UUID, in RowInput, actor Actor)
 	cs := newChangeSet(ctx, tableId, actor, rowLedger.ChangeCreate)
 	done, cerr := model.ApplyBatch(wctx, tableId, actor.UserID, model.Batch{
 		Create: []model.NewRow{{ID: id, Values: valuesJSON}}, At: model.Place{Number: in.Position}, Links: links,
-	}, nil, maxValuesBytes, maxLinks, keys, cs, observe)
+	}, nil, maxValuesBytes, maxLinks, keys, cs, ruled(t, actor))
 	if errors.Is(cerr, model.ErrTooManyLinks) {
 		return nil, errTooManyLinks
 	}
 	if cerr != nil {
-		return nil, storeFailed("failed to create row")
+		return nil, singleRowErr(cerr, "failed to create row")
 	}
 	created := done.Created[0]
 	written := changedCells("{}", created.Values)
 	stored := *created // as written: what its AI columns read
 	withComputed(ctx, fields, []*model.Row{created})
-	broadcastRow(t.Id.String(), "created", created, nil)
+	broadcastRow(t.Id.String(), "created", created, cs)
 	tellTables(ctx, linkedTables...)
 	announce(ctx, t, cs, hooksOnly)
 	// Continuous AI autofill: fill the new row's auto AI columns it wasn't
 	// given, as the creator, off the request path. Loop-safe (writes via the
 	// model layer, not CreateRow/UpdateRow).
-	helpers.GoSafeNamed("AutofillRowOnWrite", func() { AutofillRowOnWrite(context.WithoutCancel(ctx), t, fields, &stored, written, actor) })
+	helpers.GoSafeNamed("AutofillRowOnWrite", func() { AutofillRowOnWrite(context.WithoutCancel(ctx), t, fields, &stored, written, cs, actor) })
 	// Reactive triggers: let agents react to new table rows (Notion-DB-style
 	// automation). Loop-safe — DispatchEvent skips in-process listeners for
 	// automation-generated writes, so an agent's own row write can't re-trigger.
@@ -1491,15 +1554,9 @@ func UpdateRow(ctx context.Context, tableId, rowId uuid.UUID, in RowInput, actor
 		return nil, verr
 	}
 	cs := newChangeSet(ctx, tableId, actor, rowLedger.ChangeEdit)
-	r, uerr := model.WriteRow(wctx, tableId, rowId, actor.UserID, valuesJSON, in.Position, aiColumns(fields), maxValuesBytes, keys, cs, observe)
-	if errors.Is(uerr, model.ErrRowTooLarge) {
-		return nil, fmt.Errorf("row is too large")
-	}
-	if errors.Is(uerr, sql.ErrNoRows) {
-		return nil, errRowNotFound
-	}
+	r, uerr := model.WriteRow(wctx, tableId, rowId, actor.UserID, valuesJSON, in.Position, aiColumns(fields), maxValuesBytes, keys, cs, ruled(t, actor))
 	if uerr != nil {
-		return nil, storeFailed("failed to update row")
+		return nil, singleRowErr(uerr, "failed to update row")
 	}
 	return rowWritten(rowUpdated(ctx, t, fields, r, cs, actor), cs), nil
 }
@@ -1534,7 +1591,7 @@ func PatchRow(ctx context.Context, tableId, rowId uuid.UUID, values map[string]i
 	}
 	cs := newChangeSet(ctx, tableId, actor, rowLedger.ChangeEdit)
 	done, uerr := model.ApplyBatch(wctx, tableId, actor.UserID, model.Batch{Patch: []model.CellsPatch{{Row: rowId, Cells: patchJSON}}},
-		aiColumns(fields), maxValuesBytes, maxLinks, keys, cs, observe)
+		aiColumns(fields), maxValuesBytes, maxLinks, keys, cs, ruled(t, actor))
 	if uerr != nil {
 		return nil, singleRowErr(uerr, "failed to update row")
 	}
@@ -1543,8 +1600,12 @@ func PatchRow(ctx context.Context, tableId, rowId uuid.UUID, values map[string]i
 
 // singleRowErr is what a write of one row says when it's refused: the row is
 // gone or too large, or else the store didn't take it (storeFailed, the
-// server's to try again: a write Postgres refused for space, V-583).
+// server's to try again: a write Postgres refused for space, V-583). An edit
+// rule's refusal is said as it is (editRules.go).
 func singleRowErr(err error, otherwise string) error {
+	if isLocked(err) {
+		return err
+	}
 	var re model.RowErrors
 	if errors.As(err, &re) && len(re) == 1 {
 		err = re[0].Err
@@ -1572,7 +1633,7 @@ func rowUpdated(ctx context.Context, t *model.DataTable, fields []*model.Field, 
 	broadcastRow(t.Id.String(), "updated", r, cs)
 	// Continuous AI autofill: refill the auto AI columns that read a changed
 	// cell. Loop-safe (model-layer write, no event).
-	helpers.GoSafeNamed("AutofillRowOnWrite", func() { AutofillRowOnWrite(context.WithoutCancel(ctx), t, fields, &stored, changed, actor) })
+	helpers.GoSafeNamed("AutofillRowOnWrite", func() { AutofillRowOnWrite(context.WithoutCancel(ctx), t, fields, &stored, changed, cs, actor) })
 	helpers.GoSafeNamed("webhookBusiness.DispatchEvent", func() {
 		webhookBusiness.DispatchEvent(context.WithoutCancel(ctx), "table.row.updated", map[string]interface{}{
 			"table_id":   t.Id.String(),
@@ -1594,11 +1655,11 @@ func DeleteRow(ctx context.Context, tableId, rowId uuid.UUID, actor Actor) (*uui
 		return nil, err
 	}
 	cs := newChangeSet(ctx, tableId, actor, rowLedger.ChangeDelete)
-	done, err := model.ApplyBatch(ctx, tableId, actor.UserID, model.Batch{Delete: []uuid.UUID{rowId}}, nil, maxValuesBytes, maxLinks, keys, cs, observe)
+	done, err := model.ApplyBatch(ctx, tableId, actor.UserID, model.Batch{Delete: []uuid.UUID{rowId}}, nil, maxValuesBytes, maxLinks, keys, cs, ruled(t, actor))
 	if err != nil {
 		return nil, singleRowErr(err, "failed to delete row")
 	}
-	mqttBusiness.PublishTableRow(t.Id.String(), map[string]interface{}{"action": "deleted", "row_id": rowId.String()})
+	publishRow(t.Id.String(), deletedMessage(rowId, cs))
 	announce(ctx, t, cs, hooksOnly)
 	if done.Linked {
 		helpers.GoSafeNamed("tellLinkedTables", func() { tellLinkedTables(context.WithoutCancel(ctx), tableId, rowId, true) })
@@ -1684,11 +1745,26 @@ var publishRow = mqttBusiness.PublishTableRow
 
 // rowMessage is broadcastRow's message for r, written in cs: an update
 // names the cells cs changed in it (cellsChanged), so an open view reads
-// those cells alone (tables L1). Ids only, never values. Pure.
+// those cells alone (tables L1), and the change set cs stored, so the page
+// that made the write, which put its answer (Written) already, doesn't read
+// it back (notion-db-16: no echo). Ids only, never values. Pure.
 func rowMessage(action string, r *model.Row, cs *model.ChangeSet) map[string]interface{} {
 	msg := map[string]interface{}{"action": action, "row_id": r.Id.String()}
+	if set := storedSet(cs); set != nil {
+		msg["change_set"] = set.String()
+	}
 	if f := cellsChanged(cs, r.Id); action == "updated" && len(f) > 0 {
 		msg["fields"] = f
+	}
+	return msg
+}
+
+// deletedMessage is DeleteRow's live message for row, deleted in cs: its id
+// and the change set's, as rowMessage. Ids only, never values. Pure.
+func deletedMessage(row uuid.UUID, cs *model.ChangeSet) map[string]interface{} {
+	msg := map[string]interface{}{"action": "deleted", "row_id": row.String()}
+	if set := storedSet(cs); set != nil {
+		msg["change_set"] = set.String()
 	}
 	return msg
 }
@@ -1845,8 +1921,17 @@ func buildView(tableId uuid.UUID, in ViewInput) (*model.View, error) {
 }
 
 // AutofillRowOnWrite is a no-op on the AI-free edition. AI columns do not exist here.
-func AutofillRowOnWrite(ctx context.Context, t *model.DataTable, fields []*model.Field, row *model.Row, changed map[string]bool, actor Actor) {
+func AutofillRowOnWrite(ctx context.Context, t *model.DataTable, fields []*model.Field, row *model.Row, changed map[string]bool, write *model.ChangeSet, actor Actor) {
 }
+
+// autofillRows is a batch's autofill (AutofillRowOnWrite for many rows): a
+// no-op here too.
+func autofillRows(ctx context.Context, t *model.DataTable, fields []*model.Field, rows []rowWrite, write *model.ChangeSet, actor Actor) {
+}
+
+// errAIOff is the answer of what would ask a model (DraftBase): this edition
+// has none.
+var errAIOff = fmt.Errorf("AI features are not supported on this build")
 
 // aiColumns is the ids of a table's AI columns, whose cells a person's write
 // marks as theirs: this edition has none.

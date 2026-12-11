@@ -9,6 +9,14 @@ package business
 // presenter's "Guests can draw" (BoardAccess). The token is never a share
 // link's: neither path opens the other's. A board whose label keeps guest
 // links off it is never theirs to open (BoardMeetsGuests).
+//
+// The call's recorder opens the same board the same way, with a board token
+// of its own (business/LiveKit's recorder board token, minted only for the
+// recorder entering the recording stage): read-only, whatever the call lets
+// guests do, and only the board on the stage of the call it names while that
+// call, a recording of it and the recorder are there, and never a board whose
+// label keeps it out of recordings (recorderCallBoard). It is no guest's:
+// neither path opens the other's.
 
 import (
 	"context"
@@ -20,6 +28,7 @@ import (
 	boardBusiness "github.com/akashc777/OneCamp/business/Board"
 	callStateBusiness "github.com/akashc777/OneCamp/business/CallState"
 	labelBusiness "github.com/akashc777/OneCamp/business/Label"
+	liveKitBusiness "github.com/akashc777/OneCamp/business/LiveKit"
 	"github.com/akashc777/OneCamp/helpers"
 	guestModel "github.com/akashc777/OneCamp/models/postgres/Guest"
 	"github.com/golang-jwt/jwt/v5"
@@ -74,8 +83,19 @@ func IssueCallBoardToken(ctx context.Context, identity, name, sessionID, board s
 
 // AuthorizeGuestCallBoard answers whether a call's guest draws on board, or
 // ErrInvalidGrant when the call doesn't let them open it now, ErrNotFound for
-// a deleted board, and ErrNotCallToken for a token that isn't a call's.
+// a deleted board, and ErrNotCallToken for a token that isn't a call's. The
+// call's recorder reads the board on its call's stage and never draws.
 func AuthorizeGuestCallBoard(ctx context.Context, bearerToken, board string) (bool, error) {
+	if liveKitBusiness.IsRecorderBoardToken(bearerToken) {
+		on, err := recorderCallBoard(ctx, bearerToken)
+		if err != nil {
+			return false, err
+		}
+		if on != strings.TrimSpace(board) {
+			return false, ErrInvalidGrant
+		}
+		return false, nil
+	}
 	c, edit, err := openCallBoard(ctx, bearerToken)
 	if err != nil {
 		return false, err
@@ -87,13 +107,59 @@ func AuthorizeGuestCallBoard(ctx context.Context, bearerToken, board string) (bo
 }
 
 // GuestCallBoardOf answers the board a call's board token opens now (for its
-// pictures), with AuthorizeGuestCallBoard's refusals.
+// pictures), with AuthorizeGuestCallBoard's refusals: a guest's, or the
+// call's recorder's.
 func GuestCallBoardOf(ctx context.Context, token string) (string, error) {
+	if liveKitBusiness.IsRecorderBoardToken(token) {
+		return recorderCallBoard(ctx, token)
+	}
 	c, _, err := openCallBoard(ctx, token)
 	if err != nil {
 		return "", err
 	}
 	return c.Board, nil
+}
+
+// Seams for tests: the board a recorder's board token opens now, whether a
+// board is still there, and whether a recording may draw it (its label).
+var (
+	recorderBoard    = liveKitBusiness.RecorderBoard
+	boardLive        = boardBusiness.Live
+	recordingMayDraw = liveKitBusiness.RecordingMayDraw
+)
+
+// recorderCallBoard answers the board the call's recorder holding token reads
+// now (liveKitBusiness.RecorderBoard: the board on its call's stage while the
+// call goes on, a recording of it runs and the recorder is in its room), with
+// this file's refusals: ErrInvalidGrant for a token that opens nothing now,
+// or for a board whose label keeps it out of recordings
+// (liveKitBusiness.RecordingMayDraw, asked on every use: the token outlives
+// the board that was up when it was minted, and a label may go on while a
+// board is up), ErrNotFound for a deleted board. A label that can't be read
+// is its error (asked again), never an open.
+func recorderCallBoard(ctx context.Context, token string) (string, error) {
+	board, err := recorderBoard(ctx, token)
+	if errors.Is(err, liveKitBusiness.ErrRecorderBoard) {
+		return "", ErrInvalidGrant
+	}
+	if err != nil {
+		return "", err
+	}
+	live, err := boardLive(ctx, board)
+	if err != nil {
+		return "", err
+	}
+	if !live {
+		return "", ErrNotFound
+	}
+	if err := recordingMayDraw(ctx, board); err != nil {
+		var refused *helpers.Refusal
+		if errors.As(err, &refused) {
+			return "", ErrInvalidGrant
+		}
+		return "", err
+	}
+	return board, nil
 }
 
 // BoardMeetsGuests is whether the guests a meeting lets in may see board on

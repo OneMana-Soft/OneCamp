@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -447,9 +448,12 @@ func TestAReplaySendsTheSameDeliveryAgainNow(t *testing.T) {
 	var asked []int64
 	savedReplay := replayRow
 	t.Cleanup(func() { replayRow = savedReplay })
-	replayRow = func(_ context.Context, webhook uuid.UUID, id int64) (bool, error) {
+	replayRow = func(_ context.Context, webhook uuid.UUID, id int64) (string, bool, error) {
 		asked = append(asked, id)
-		return webhook == f.hook && id == 7, nil
+		if webhook != f.hook || id != 7 {
+			return "", false, nil
+		}
+		return models.StateDead, true, nil
 	}
 	if err := Replay(context.Background(), f.hook, 7); err != nil {
 		t.Fatal(err)
@@ -459,6 +463,93 @@ func TestAReplaySendsTheSameDeliveryAgainNow(t *testing.T) {
 	}
 	if err := Replay(context.Background(), uuid.New(), 7); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("another webhook's delivery: %v", err)
+	}
+}
+
+// Send again goes once: a delivery the store didn't send again (it is on its
+// way already, still being tried, or it arrived) is refused as not failed,
+// and nothing starts.
+func TestASecondSendAgainOfOneDeliveryIsRefusedAndSendsNothing(t *testing.T) {
+	f := setup(t)
+	savedReplay := replayRow
+	t.Cleanup(func() { replayRow = savedReplay })
+	for _, state := range []string{models.StatePending, models.StateDone, models.StateCancelled, models.StateDead} {
+		replayRow = func(context.Context, uuid.UUID, int64) (string, bool, error) { return state, false, nil }
+		if err := Replay(context.Background(), f.hook, 7); !errors.Is(err, ErrNotFailed) {
+			t.Fatalf("a %s delivery the store didn't send again: %v", state, err)
+		}
+	}
+	if len(f.started) != 0 {
+		t.Fatalf("started %v", f.started)
+	}
+}
+
+// A delivery's last error comes with what looks like a credential hidden,
+// the webhook's own signing secret too; an ordinary error stays as it is.
+func TestTheDeliveriesListHidesCredentialsInEachLastError(t *testing.T) {
+	f := setup(t)
+	const secret = "whsec_TESTSIGNsecret123"
+	f.mem.webhooks[f.hook].Secret = secret
+	saved := listRows
+	t.Cleanup(func() { listRows = saved })
+	// Its address holds a credential in its path's query: an error written
+	// before reachError said the address.
+	f.mem.webhooks[f.hook].URL = "https://f.test/api/h?code=TESTCODEqq7"
+	savedBuild := buildKnown
+	builds := 0
+	buildKnown = func(s []string) (*regexp.Regexp, []variant) { builds++; return savedBuild(s) }
+	t.Cleanup(func() { buildKnown = savedBuild })
+	unreachable := `Couldn't reach it: Post "https://x.test/h?sig=` + secret + `&api_key=TESTSECRETzz9": dial tcp: no such host`
+	old := `Couldn't reach it: Post "https://f.test/api/h?code=TESTCODEqq7": i/o timeout`
+	plain := "It answered 500."
+	listRows = func(context.Context, uuid.UUID, string, int64, int) ([]models.Row, error) {
+		u, o, p := unreachable, old, plain
+		return []models.Row{{ID: 4, LastError: &u}, {ID: 3, LastError: &o}, {ID: 2, LastError: &p}, {ID: 1}}, nil
+	}
+	p, err := Deliveries(context.Background(), f.hook, "dead", "", 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := *p.Items[0].LastError
+	if strings.Contains(got, secret) || strings.Contains(got, "TESTSECRETzz9") || !strings.Contains(got, "no such host") || !strings.Contains(got, Mask) {
+		t.Fatalf("shown %q", got)
+	}
+	if got := *p.Items[1].LastError; strings.Contains(got, "TESTCODEqq7") || !strings.Contains(got, "i/o timeout") {
+		t.Fatalf("its address's ?code= shows: %q", got)
+	}
+	if *p.Items[2].LastError != plain || p.Items[3].LastError != nil {
+		t.Fatalf("an ordinary error changed: %q %v", *p.Items[2].LastError, p.Items[3].LastError)
+	}
+	if builds != 1 {
+		t.Fatalf("a page of 3 errors built its known secrets %d times", builds)
+	}
+}
+
+// An address that couldn't be reached is said by why, never by the address:
+// a Slack, Discord or Teams address holds its token in its path, an Azure
+// Function's in its ?code=, and what is written down is read by every reader.
+func TestAnAddressThatCantBeReachedIsSaidWithoutTheAddress(t *testing.T) {
+	f := setup(t)
+	f.mem.webhooks[f.hook].URL = "http://127.0.0.1:1/services/T0/B0/TESTSECRETzz9?code=TESTSECRETzz8"
+	var said []models.Outcome
+	logTry = func(_ context.Context, _ models.Row, o models.Outcome, _ string) { said = append(said, o) }
+	d := f.queue(t, `{"n":1}`)
+	f.tryNow(t, d.ID)
+	if len(said) != 1 {
+		t.Fatalf("logged %d tries", len(said))
+	}
+	e := said[0].Error
+	if !strings.HasPrefix(e, "Couldn't reach it: ") || !strings.Contains(e, "connection refused") {
+		t.Fatalf("said %q", e)
+	}
+	if strings.Contains(e, "TESTSECRETzz") || strings.Contains(e, "/services/") || strings.Contains(e, "Post ") {
+		t.Fatalf("said the address: %q", e)
+	}
+	f.mem.mu.Lock()
+	kept := f.mem.rows[d.ID].LastError
+	f.mem.mu.Unlock()
+	if kept == nil || *kept != e {
+		t.Fatalf("the delivery keeps %v, not what was logged", kept)
 	}
 }
 

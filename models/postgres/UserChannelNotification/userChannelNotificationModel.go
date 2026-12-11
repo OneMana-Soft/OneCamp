@@ -53,23 +53,26 @@ func UpdateChannelNotificationType(query string, userID string, channelId string
 	return
 }
 
-func DeleteNotificationTypeWhenUserIsRemovedFormChannel(query string, userID string, channelId string) (err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), postgresInit.DBConn.DBTimeout)
-	defer cancel()
-	_, err = postgresInit.DBConn.SqlDB.ExecContext(
-		ctx,
-		query,
-		userID,
-		channelId,
-	)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"models/DeleteNotificationTypeWhenUserIsRemovedFormChannel Failed to delete user's channel notification err: %+v",
-			err)
-		return
-	}
+// Level is one person's notification level row in a channel.
+type Level struct {
+	UserID, ChannelID, Type string
+	UpdatedAt               time.Time
+}
 
-	return
+// DeleteNotificationTypeWhenUserIsRemovedFormChannel runs query, which takes
+// a user id and a channel id, deletes that row and returns its
+// (notification_type, updated_at): the row as it was, or nil when there was
+// none.
+func DeleteNotificationTypeWhenUserIsRemovedFormChannel(ctx context.Context, query string, userID string, channelID string) (*Level, error) {
+	was, found, err := pgexec.QueryOne(ctx, query, func(r pgexec.Row) (l Level, err error) {
+		err = r.Scan(&l.Type, &l.UpdatedAt)
+		return
+	}, userID, channelID)
+	if err != nil || !found {
+		return nil, err
+	}
+	was.UserID, was.ChannelID = userID, channelID
+	return &was, nil
 }
 
 func GetNotificationTypeByUserIdAndChannelId(query string, userId string, channelId string) (notificationType string, err error) {

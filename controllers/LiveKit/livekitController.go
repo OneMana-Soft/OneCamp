@@ -160,7 +160,7 @@ func callFinished(ctx context.Context, room *livekit.Room) {
 	if room.CreationTime > 0 {
 		call.Began = time.Unix(room.CreationTime, 0)
 	}
-	business.EndCallSession(ctx, call.SessionKey, call.Began)
+	business.EndCallSession(ctx, call.SessionKey, call.Began, call.Ended)
 	business.ForgetCall(ctx, call.Room)
 	// A breakout room's end is no meeting's end: its call's recap and
 	// workflows come when the call itself ends.

@@ -211,7 +211,7 @@ func (todaysPages) Page(ctx context.Context, who *userModels.UserInfo, ref Ref, 
 		default:
 			var id uuid.UUID
 			if id, err = uuid.Parse(me); err == nil {
-				c, err = chatBusiness.OpenDM(ctx, id, them)
+				c, err = chatBusiness.OpenDM(ctx, id, them, false)
 			}
 		}
 		return Page{Chats: c.Chats, HasMore: c.HasMore}, refused(err)
@@ -222,7 +222,7 @@ func (todaysPages) Page(ctx context.Context, who *userModels.UserInfo, ref Ref, 
 		} else {
 			var id uuid.UUID
 			if id, err = uuid.Parse(me); err == nil {
-				c, err = chatBusiness.OpenGroup(ctx, id, who.UserDgraphInfo.Uid, ref.ID)
+				c, err = chatBusiness.OpenGroup(ctx, id, who.UserDgraphInfo.Uid, ref.ID, false)
 			}
 		}
 		return Page{Chats: c.Chats, HasMore: c.HasMore}, refused(err)

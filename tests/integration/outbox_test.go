@@ -16,6 +16,7 @@ package integration_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -455,6 +457,30 @@ func TestFirstTimeRemembersADeliveryPastTheRetryHorizon(t *testing.T) {
 	}
 }
 
+// A notice whose send failed is given back in Redis, so the outbox's retry
+// claims it as the first time again, and only that one (slack-23 H2).
+func TestAGivenBackNoticeIsSentOnTheRetry(t *testing.T) {
+	outboxWorld(t)
+	ctx := context.Background()
+	ev := outboxBusiness.Event{EventID: uuid.NewString()}
+	people := []string{"u-sam", "u-jonas"}
+	run := outboxBusiness.NoticesOf(ctx, ev, "post.notify", outboxBusiness.FirstTime, outboxBusiness.GiveBack)
+	if got := run.Only("activity", people); len(got) != 2 {
+		t.Fatalf("the first run tells %v, not both", got)
+	}
+	run.Failed("activity", "u-jonas", errors.New("the broker didn't answer"))
+	if run.Err() == nil {
+		t.Error("a run whose send failed returned no error, so the outbox won't retry it")
+	}
+	retry := outboxBusiness.NoticesOf(ctx, ev, "post.notify", outboxBusiness.FirstTime, outboxBusiness.GiveBack)
+	if got := strings.Join(retry.Only("activity", people), ","); got != "u-jonas" {
+		t.Errorf("the retry tells %q: only u-jonas, whose send failed, and nobody twice", got)
+	}
+	if retry.Err() != nil {
+		t.Errorf("a retry whose sends went failed: %v", retry.Err())
+	}
+}
+
 func TestTheOutboxPurgeKeepsDeadEventsLongerThanDoneOnes(t *testing.T) {
 	env := outboxWorld(t)
 	ctx := context.Background()
@@ -490,4 +516,51 @@ func addOneEvent(ctx context.Context, ex outboxModels.Execer, e outboxBusiness.E
 		return 0, err
 	}
 	return ids[0], nil
+}
+
+// ClaimMany on Redis (slack-23 1a): of many runs racing for one claim exactly
+// one gets it; a held claim whose run died lapses after its hold; one said
+// Done lasts past the retry horizon; one given back is claimable again; and
+// a FirstTime claim is the same claim.
+func TestClaimManyHoldsLapsesAndLasts(t *testing.T) {
+	outboxWorld(t)
+	ctx := context.Background()
+	ev := outboxBusiness.Event{EventID: uuid.NewString()}
+
+	var mine atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if outboxBusiness.ClaimMany(ctx, ev, "listeners", []string{"race"}, time.Minute)[0] == outboxBusiness.Mine {
+				mine.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := mine.Load(); n != 1 {
+		t.Errorf("%d of 20 racing runs got the claim, want exactly one", n)
+	}
+
+	got := outboxBusiness.ClaimMany(ctx, ev, "listeners", []string{"race", "a", "b"}, time.Second)
+	if got[0] != outboxBusiness.Held || got[1] != outboxBusiness.Mine || got[2] != outboxBusiness.Mine {
+		t.Fatalf("claims %v, want [Held Mine Mine]", got)
+	}
+	outboxBusiness.Settle(ctx, ev, "listeners", []string{"a"}, []string{"race"})
+	time.Sleep(1500 * time.Millisecond) // b's run died: its one-second hold lapses
+	got = outboxBusiness.ClaimMany(ctx, ev, "listeners", []string{"race", "a", "b"}, time.Second)
+	if got[0] != outboxBusiness.Mine || got[1] != outboxBusiness.Had || got[2] != outboxBusiness.Mine {
+		t.Errorf("after a give-back, a done and a lapse: %v, want [Mine Had Mine]", got)
+	}
+	ttl, err := redisInit.RedisClient.TTL(ctx, registry.OutboxOnce.Build(ev.EventID, "listeners", "a")).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ttl <= outboxBusiness.RetryHorizon() {
+		t.Errorf("a done claim lasts %s, no longer than the retry horizon %s", ttl, outboxBusiness.RetryHorizon())
+	}
+	if outboxBusiness.FirstTime(ctx, ev, "listeners", "a") {
+		t.Error("FirstTime said yes to a claim ClaimMany holds")
+	}
 }

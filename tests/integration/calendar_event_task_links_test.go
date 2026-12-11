@@ -46,6 +46,7 @@ import (
 
 	apiTokenBusiness "github.com/akashc777/OneCamp/business/ApiToken"
 	calendarBusiness "github.com/akashc777/OneCamp/business/Calendar"
+	entityLinkBusiness "github.com/akashc777/OneCamp/business/EntityLink"
 	settingsBusiness "github.com/akashc777/OneCamp/business/Settings"
 	eventController "github.com/akashc777/OneCamp/controllers/Calendar"
 	entityLinkController "github.com/akashc777/OneCamp/controllers/EntityLink"
@@ -109,21 +110,15 @@ func TestAnEventsLinkedTasksOnEverySurface(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
 		return rec.Code, out
 	}
-	// row is the task's one row on the event: its id, and whether it is live.
-	row := func(id string) (n int, rowID string, isLive bool) {
+	// linked is whether the event's node links the task (store audit D3: an
+	// event's files are EntityLink edges).
+	linked := func(id string) bool {
 		t.Helper()
-		rs, err := env.PG.Query(`SELECT id::text, deleted_at IS NULL FROM calendar_event_files WHERE event_id = $1 AND ref_kind = 'task' AND ref_uuid = $2`, e.ID, id)
+		got, err := entityLinkBusiness.EventLinks(ctx, []string{e.ID})
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer rs.Close()
-		for rs.Next() {
-			n++
-			if err := rs.Scan(&rowID, &isLive); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return n, rowID, isLive
+		return slices.ContainsFunc(got[e.ID], func(l entityLinkBusiness.Link) bool { return l.Kind == "task" && l.ID == id })
 	}
 	// sees is whether out carries the linked task, as want says, and never a
 	// task's title nor the task nobody linked.
@@ -150,8 +145,8 @@ func TestAnEventsLinkedTasksOnEverySurface(t *testing.T) {
 		if code, body := add(bea, "task", payroll); code != http.StatusNotFound {
 			t.Errorf("Bea, not on it: %d %v", code, body)
 		}
-		if n, _, _ := row(payroll); n != 0 {
-			t.Error("a refused link has a row")
+		if linked(payroll) {
+			t.Error("a refused link is there")
 		}
 	})
 
@@ -235,13 +230,12 @@ func TestAnEventsLinkedTasksOnEverySurface(t *testing.T) {
 		sees(t, "Sam's export", ics.String(), false)
 	})
 
-	t.Run("unlinked, the row stays marked; linked again, the same row is back", func(t *testing.T) {
-		_, first, _ := row(launch)
+	t.Run("unlinked, the link goes; linked again, it is back", func(t *testing.T) {
 		if code, body := remove(sam, "task", launch); code != http.StatusOK || fileList(filesIn(t, body)) != "" {
 			t.Fatalf("unlinked: %d %v", code, body)
 		}
-		if n, id, isLive := row(launch); n != 1 || id != first || isLive {
-			t.Errorf("unlinked: %d rows, %s (was %s), live %v", n, id, first, isLive)
+		if linked(launch) {
+			t.Error("unlinked, the task is still linked")
 		}
 		code, body := v2(t, eventController.GetCalendarEvent, http.MethodGet, "/calendar/events/"+e.ID, maya, "", e.ID)
 		if code != http.StatusOK || fileList(filesIn(t, body)) != "" {
@@ -250,8 +244,8 @@ func TestAnEventsLinkedTasksOnEverySurface(t *testing.T) {
 		if code, body := add(sam, "task", launch); code != http.StatusOK || fileList(filesIn(t, body)) != "task:"+launch {
 			t.Fatalf("linked again: %d %v", code, body)
 		}
-		if n, id, isLive := row(launch); n != 1 || id != first || !isLive {
-			t.Errorf("linked again: %d rows, %s (was %s), live %v", n, id, first, isLive)
+		if !linked(launch) {
+			t.Error("linked again, the task isn't linked")
 		}
 	})
 }
@@ -376,13 +370,20 @@ func TestAPrivateBoardOnAnEventOnEverySurface(t *testing.T) {
 		raw, _ := json.Marshal(body)
 		return code, string(raw)
 	}
+	// rows is how many links the event's node has to the board (store audit
+	// D3: an event's files are EntityLink edges), live all.
 	rows := func(id string) (n, live int) {
 		t.Helper()
-		if err := env.PG.QueryRow(`SELECT count(*), count(*) FILTER (WHERE deleted_at IS NULL) FROM calendar_event_files
-			WHERE event_id = $1 AND ref_kind = 'board' AND ref_uuid = $2`, e.ID, id).Scan(&n, &live); err != nil {
+		got, err := entityLinkBusiness.EventLinks(context.Background(), []string{e.ID})
+		if err != nil {
 			t.Fatal(err)
 		}
-		return n, live
+		for _, l := range got[e.ID] {
+			if l.Kind == "board" && l.ID == id {
+				n++
+			}
+		}
+		return n, n
 	}
 	mcp := mcpOn(t)
 	api := publicAPI(t, sam, ann, ed, cy, ken)

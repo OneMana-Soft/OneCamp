@@ -89,6 +89,7 @@ func GetBasicDgraphBoardByUUID(ctx context.Context, boardUUID string, userUID st
 					board_editors_share
 					board_private
 					board_title
+					board_created_at
 					board_deleted_at
 					board_scratch
 					board_created_by {

@@ -142,7 +142,31 @@ func RunArchiveJob(ctx context.Context, entityType string, triggeredBy *uuid.UUI
 		return "", fmt.Errorf("invalid entity type: %s", entityType)
 	}
 
-	// DB-level guard: prevent overlapping archive runs across instances.
+	// One run of a kind at a time, on any server: the kind's run lock is
+	// taken before the check that none is running and held until the run
+	// ends, so two runs asked for at once can't each find none and both
+	// start. It is let go on every way out: a refusal or error here (the
+	// deferred release), and the run's end, error or panic (its goroutine's).
+	release, held, err := archiveModels.ClaimRun(ctx, entityType)
+	if err != nil {
+		return "", fmt.Errorf("failed to check running jobs: %w", err)
+	}
+	if !held {
+		return "", &ArchiveAlreadyRunningError{EntityType: entityType}
+	}
+	letGo := func() {
+		if err := release(); err != nil {
+			helpers.LogErrorWithContext(ctx, "business/RunArchiveJob could not let the %s run's lock go: %+v", entityType, err)
+		}
+	}
+	started := false
+	defer func() {
+		if !started {
+			letGo()
+		}
+	}()
+
+	// DB-level guard: a run of a server that takes no run lock yet.
 	if err := checkRunningArchiveJob(ctx, entityType); err != nil {
 		return "", err
 	}
@@ -166,8 +190,10 @@ func RunArchiveJob(ctx context.Context, entityType string, triggeredBy *uuid.UUI
 		Status:     "running",
 	})
 
-	// Run the archive process asynchronously.
+	// Run the archive process asynchronously, holding the run lock to its end.
+	started = true
 	helpers.GoSafeNamed("business/Archive/archiveBusiness:RunArchiveJob", func() {
+		defer letGo()
 		executeArchiveJob(jobId, entityType, policy)
 	})
 
@@ -353,9 +379,8 @@ var entityRegistry = map[string]entityOps{
 		// A recording's id is its key, an egress id or, for a call's
 		// transcript, its session key; it has no uuid.
 		ParseID: parseRecordingKey,
-		Lookup: func(ctx context.Context, keys []string) ([]string, error) {
-			return recordingKeysHere(ctx, keys)
-		},
+		// Only those the asking admin may bring back (recordingReach.go).
+		Lookup: recordingsTheyMayRestore,
 	},
 	// Docs live in the graph, so archiveDocs writes them there itself and
 	// answers which it archived (there are no Postgres rows to sync). Search
@@ -680,7 +705,15 @@ func GetArchiveStats(ctx context.Context) (*ArchiveStats, error) {
 	// Dgraph counts for docs and recordings (soft-deleted = gt(deleted_at, sentinel)).
 	cutoff := time.Now().AddDate(0, 0, -30).Format(time.RFC3339)
 	stats.TotalArchivedDocs, _ = docDomain.CountRecentlyArchivedDocs(ctx, cutoff)
-	stats.TotalArchivedRecordings, _ = recordingDomain.CountRecentlyArchivedRecordings(ctx, cutoff)
+	// Recordings: only those the asker's own restore would bring back, as
+	// their list holds them (archiveReachOf), so no number tells an admin of
+	// recordings they may not restore (MAIN, 9 Dec 2026). The calendar's
+	// rule for the events among them is asked once for them all.
+	if reach, err := archiveReachOf(ctx, cutoff); err != nil {
+		helpers.LogErrorWithContext(ctx, "business/GetArchiveStats could not read which recordings the asker reaches, so none are counted: %v", err)
+	} else {
+		stats.TotalArchivedRecordings, _ = recordingDomain.CountRecentlyArchivedRecordings(ctx, cutoff, reach)
+	}
 
 	return stats, nil
 }
@@ -691,9 +724,9 @@ var (
 	runningArchiveJob     = archiveModels.RunningJobExists
 	archivedRows          = archiveModels.RecentlyArchived
 	restoreRows           = archiveModels.Restore
+	restoreRunRows        = archiveModels.RestoreDeletedBetween
 	liveRows              = archiveModels.Live
 	knownRows             = archiveModels.Known
-	recordingKeysHere     = recordingDomain.RecordingKeysHere
 	restoreRecordingNodes = recordingDomain.BulkRestoreRecordings
 )
 
@@ -810,11 +843,10 @@ func firstNotIn(ids, known []string) string {
 	return ""
 }
 
-// restoreKind brings back these ids of a kind: read and looked up already
-// (RestoreItems), or an archive run's own (UndoArchiveJob, which an item gone
-// since must not hold up). Docs and recordings come back in the graph by
-// their own paths, the rest by their rows and then in the graph, search and
-// memory. An id that names nothing is passed over.
+// restoreKind brings back these ids of a kind, read and looked up already
+// (RestoreItems). Docs and recordings come back in the graph by their own
+// paths, the rest by their rows and then in the graph, search and memory
+// (followRows). An id that names nothing is passed over.
 //
 // The implementation routes through entityRegistry so adding a new
 // entity type is one registry entry instead of touching this function.
@@ -827,7 +859,7 @@ func restoreKind(ctx context.Context, entityType string, ids []string) (int, err
 	case "docs":
 		// Any deleted doc, archived or deleted by its owner: there is no
 		// Trash in the app yet, so this list is how a deleted doc comes back.
-		return restoreDocs(ctx, ids, false)
+		return restoreDocs(ctx, ids, nil)
 	case "recordings":
 		return restoreRecordings(ctx, ids)
 	}
@@ -841,6 +873,13 @@ func restoreKind(ctx context.Context, entityType string, ids []string) (int, err
 		helpers.LogErrorWithContext(ctx, "business/RestoreItems Failed to bulk restore %s err: %+v", entityType, err)
 		return 0, err
 	}
+	return followRows(ctx, entityType, ops, ids)
+}
+
+// followRows brings back in the graph, search and memory the rows of these
+// ids that are live, once a restore has brought them back in Postgres, and
+// answers how many: what RestoreItems and an undo do after their rows.
+func followRows(ctx context.Context, entityType string, ops entityOps, ids []string) (int, error) {
 	// Every one of them that is live in Postgres, by this call or by an
 	// earlier one that stopped part way, comes back in the graph, search and
 	// memory too, so a retry heals what an ended request left: rows live in
@@ -882,13 +921,76 @@ func restoreKind(ctx context.Context, entityType string, ids []string) (int, err
 	return len(live), graphErr
 }
 
+// undoRows brings back the rows of these ids, an archive run's own, that
+// the run holds deleted still: their deletion time falls in the run's window
+// (restoreRunRows). left is how many others of them are deleted, again since,
+// which stay deleted. An item of the run purged since is passed over, never a
+// reason to leave the rest of the run archived.
+func undoRows(ctx context.Context, entityType string, ids []string, run archiveWindow) (restored int, left int, err error) {
+	ops, registered := entityRegistry[entityType]
+	if !registered || !archiveModels.Archivable(entityType) {
+		return 0, 0, fmt.Errorf("%w: %q", ErrUnknownArchiveKind, entityType)
+	}
+	n, err := restoreRunRows(ctx, entityType, ids, run.From, run.To)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "business/UndoArchiveJob Failed to restore the %s its run holds deleted err: %+v", entityType, err)
+		return 0, 0, err
+	}
+	restored, err = followRows(ctx, entityType, ops, ids)
+	return restored, int(n), err
+}
+
+// undoDocs brings back the docs of these ids, an archive run's own, that the
+// run holds deleted still (docDomain restoreFilter); left is how many others
+// of them are deleted, by their owners or a later run since, which stay
+// deleted. They are counted as they are before the restore, which takes none
+// of them.
+func undoDocs(ctx context.Context, ids []string, run archiveWindow) (restored int, left int, err error) {
+	docs, err := docsDeletion(ctx, ids)
+	if err != nil {
+		return 0, 0, err
+	}
+	left = deletedSinceRun(docs, run)
+	restored, err = restoreDocs(ctx, ids, &run)
+	return restored, left, err
+}
+
+// deletedSinceRun is how many of these docs are deleted and not by the run:
+// not archived, or at a time outside its window. Pure.
+func deletedSinceRun(docs []*dgraphStruct.DgraphDoc, run archiveWindow) int {
+	n := 0
+	for _, d := range docs {
+		if d == nil || !helpers.IsSoftDeleted(d.DeletedAt) {
+			continue
+		}
+		if !helpers.IsSoftDeleted(d.ArchivedAt) || d.DeletedAt.Before(run.From) || d.DeletedAt.After(run.To) {
+			n++
+		}
+	}
+	return n
+}
+
+// archiveWindow is an archive run's window, from its start to its end, both
+// included (docDomain.ArchivedBetween; archiveModels.UndoRun).
+type archiveWindow = docDomain.ArchivedBetween
+
+// ErrNoRunWindow refuses an undo of a run with no record of when it ran: what
+// is still its own can't be told from what was deleted again since. Every run
+// records both ends (archiveModels.UndoRun), so this is a hand-edited row.
+var ErrNoRunWindow = errors.New("this run has no record of when it ran, so nothing of it was restored")
+
 // ErrUndoUnderWay refuses an undo of a run whose undo is at work now, begun
 // by another request: a second one did the whole run's work again.
 var ErrUndoUnderWay = errors.New("this run is being restored already")
 
 // UndoArchiveJob reverses an archive run by restoring the exact items it
-// archived: archive_job_items, or the legacy metadata.archived_ids blob for
-// runs before migration 68.
+// archived (archive_job_items, or the legacy metadata.archived_ids blob for
+// runs before migration 68) that it holds deleted still, and answers how many
+// it restored and how many it left. An item's current deletion is the run's
+// own when its deletion time falls in the run's window, from its start to
+// its end; one restored and deleted again since, by a later run or by hand,
+// has a later time and stays deleted, counted in left (MAIN's ruling, 9 Dec
+// 2026: undoing an old run took back a later run's work).
 //
 // Once begun, it goes on to the end on a context of its own, bounded by
 // archiveModels.UndoDeadline. It ran inside the admin's request, and the web
@@ -899,27 +1001,32 @@ var ErrUndoUnderWay = errors.New("this run is being restored already")
 // until it is undone ("cancelled"); one that fails stays "partial", with why,
 // and Undo finishes it. While an undo is at work, another waits for it
 // (ErrUndoUnderWay).
-func UndoArchiveJob(ctx context.Context, jobId uuid.UUID) (int, error) {
-	entityType, status, metadata, found, err := archiveModels.UndoJob(ctx, jobId)
+func UndoArchiveJob(ctx context.Context, jobId uuid.UUID) (restored int, left int, err error) {
+	job, found, err := archiveModels.UndoJob(ctx, jobId)
 	if err == nil && !found {
 		err = sql.ErrNoRows
 	}
 	if err != nil {
-		return 0, fmt.Errorf("archive job not found: %w", err)
+		return 0, 0, fmt.Errorf("archive job not found: %w", err)
 	}
-	if status != "completed" && status != "partial" {
-		return 0, fmt.Errorf("archive job is not in completed state")
+	entityType := job.EntityType
+	if job.Status != "completed" && job.Status != "partial" {
+		return 0, 0, fmt.Errorf("archive job is not in completed state")
 	}
 	if !entitySupportsUndo[entityType] {
-		return 0, fmt.Errorf("undo not supported for entity type: %s", entityType)
+		return 0, 0, fmt.Errorf("undo not supported for entity type: %s", entityType)
 	}
+	if job.StartedAt == nil || job.CompletedAt == nil {
+		return 0, 0, ErrNoRunWindow
+	}
+	run := archiveWindow{From: *job.StartedAt, To: *job.CompletedAt}
 
-	idStrs, err := loadArchiveJobItems(ctx, jobId, metadata)
+	idStrs, err := loadArchiveJobItems(ctx, jobId, job.Metadata)
 	if err != nil {
-		return 0, fmt.Errorf("failed to load archive job items: %w", err)
+		return 0, 0, fmt.Errorf("failed to load archive job items: %w", err)
 	}
 	if len(idStrs) == 0 {
-		return 0, fmt.Errorf("no archived item ids found for job (was this job archived before exact-id tracking was enabled?)")
+		return 0, 0, fmt.Errorf("no archived item ids found for job (was this job archived before exact-id tracking was enabled?)")
 	}
 	// The run's own ids, as its kind reads them: one that doesn't read (a
 	// hand-edited row) is passed over rather than holding up the rest.
@@ -930,10 +1037,10 @@ func UndoArchiveJob(ctx context.Context, jobId uuid.UUID) (int, error) {
 		}
 	}
 	if len(ids) == 0 {
-		return 0, fmt.Errorf("no valid archived item ids found")
+		return 0, 0, fmt.Errorf("no valid archived item ids found")
 	}
 	if err := checkRunningArchiveJob(ctx, entityType); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	work, cancel := context.WithTimeout(context.WithoutCancel(ctx), archiveModels.UndoDeadline)
@@ -941,33 +1048,28 @@ func UndoArchiveJob(ctx context.Context, jobId uuid.UUID) (int, error) {
 	claimed, err := archiveModels.ClaimUndo(work, jobId)
 	if err != nil {
 		helpers.LogErrorWithContext(work, "business/UndoArchiveJob failed to begin undoing run %s: %v", jobId, err)
-		return 0, err
+		return 0, 0, err
 	}
 	if !claimed {
 		underWay, err := archiveModels.UndoUnderWay(work, jobId)
 		if err != nil {
-			return 0, fmt.Errorf("failed to read whether run %s is being undone: %w", jobId, err)
+			return 0, 0, fmt.Errorf("failed to read whether run %s is being undone: %w", jobId, err)
 		}
 		if underWay {
-			return 0, ErrUndoUnderWay
+			return 0, 0, ErrUndoUnderWay
 		}
-		return 0, fmt.Errorf("archive job is not in completed state")
+		return 0, 0, fmt.Errorf("archive job is not in completed state")
 	}
 	// The admins' other screens read the runs again and show it restoring.
 	publishUndoStatus(jobId, entityType, "partial", nil)
 
-	var count int
 	if entityType == "docs" {
-		// Only the docs this run archived that are archived still: a doc its
-		// owner deleted since stays deleted.
-		count, err = restoreDocs(work, ids, true)
+		restored, left, err = undoDocs(work, ids, run)
 	} else {
-		// Not RestoreItems: an item of the run purged since is passed over,
-		// never a reason to leave the rest of the run archived.
-		count, err = restoreKind(work, entityType, ids)
+		restored, left, err = undoRows(work, entityType, ids, run)
 	}
-	finishUndo(work, jobId, entityType, count, err)
-	return count, err
+	finishUndo(work, jobId, entityType, restored, err)
+	return restored, left, err
 }
 
 // finishUndo records how an undo ended, and tells the admins' screens as
@@ -1133,9 +1235,15 @@ func docRestoreName(d *dgraphStruct.DgraphDoc, readable bool) string {
 // production wiring, which tests replace.
 var recentlyArchivedRecordings = recordingDomain.GetRecentlyArchivedRecordings
 
+// getRecentlyArchivedRecordings lists the recordings deleted in the last 30
+// days that the admin asking may bring back (archiveReachOf), and how many.
 func getRecentlyArchivedRecordings(ctx context.Context, limit, offset int, label string) ([]*ArchivedItem, int64, error) {
 	cutoff := time.Now().AddDate(0, 0, -30).Format(time.RFC3339)
-	recs, total, err := recentlyArchivedRecordings(ctx, cutoff, limit, offset)
+	reach, err := archiveReachOf(ctx, cutoff)
+	if err != nil {
+		return nil, 0, err
+	}
+	recs, total, err := recentlyArchivedRecordings(ctx, cutoff, reach, limit, offset)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1191,21 +1299,22 @@ var (
 )
 
 // restoreDocs brings deleted docs back, in the graph and then in search, and
-// answers how many it restored (a live doc, or with archivedOnly one its owner
-// deleted, is left as it is and not counted).
+// answers how many it restored (a live doc, or with run one the run doesn't
+// hold deleted still, is left as it is and not counted).
 //
 // A doc its owner deleted comes back with its guest links off: the owner took
 // it away from everyone, and its links, dead while it was deleted, opened it
 // again to people outside the workspace without the owner's say. They are
 // turned off before the restore, so a doc whose links can't be turned off
 // stays deleted (and the error is answered), and the owner is told. A doc the
-// retention archived keeps its links, whether a run is undone (archivedOnly)
-// or an admin restores it from the list.
-func restoreDocs(ctx context.Context, docUuids []string, archivedOnly bool) (int, error) {
+// retention archived keeps its links, whether a run is undone (run: only the
+// docs that run holds deleted still, undoDocs) or an admin restores it from
+// the list (run nil).
+func restoreDocs(ctx context.Context, docUuids []string, run *archiveWindow) (int, error) {
 	ownerDeleted := map[string]*dgraphStruct.DgraphDoc{}
 	linksOff := map[string]int64{}
 	var linksErr error
-	if !archivedOnly {
+	if run == nil {
 		docs, err := docsDeletion(ctx, docUuids)
 		if err != nil {
 			return 0, err
@@ -1235,7 +1344,7 @@ func restoreDocs(ctx context.Context, docUuids []string, archivedOnly bool) (int
 			docUuids = kept
 		}
 	}
-	restored, err := restoreDocNodes(ctx, docUuids, archivedOnly)
+	restored, err := restoreDocNodes(ctx, docUuids, run)
 	if len(restored) > 0 {
 		docSearchRestore(restored)
 		byID, byName := askingUser(ctx)

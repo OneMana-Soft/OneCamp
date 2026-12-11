@@ -69,6 +69,18 @@ func TestARecordingIsReadForItsRestoreOnlyOnceDeleted(t *testing.T) {
 			t.Errorf("%s doesn't read it under its home with the asker's standing:\n%s", c.name, asked)
 		case vars["$id"] != "EG_1" || vars["$userUid"] != "0x9" || strings.Contains(asked, "EG_1"):
 			t.Errorf("%s: the ids aren't query variables: %v", c.name, vars)
+		case c.home == "recording_dm" && (!strings.Contains(asked, "recording_started_by { uid }") || !strings.Contains(asked, "dm_grouping_id")):
+			// UXA4-1: a direct conversation's rule needs who started it and whether the conversation is a direct one.
+			t.Errorf("%s doesn't read who started it and the conversation's grouping id:\n%s", c.name, asked)
 		}
+	}
+}
+
+// UXA4-1: a transcript correction applies the delete's rule (a line someone
+// else said is corrected only by who may delete the recording), so it reads
+// who started the recording as the delete does.
+func TestACorrectionReadsTheRecordingsStarterAsItsDeleteDoes(t *testing.T) {
+	if q := readerHome(); !strings.Contains(q, "recording_started_by { uid }") || !strings.Contains(q, dmHome.standing) {
+		t.Errorf("a correction's home doesn't read the starter beside the conversation's standing:\n%s", q)
 	}
 }

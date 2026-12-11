@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -17,7 +16,6 @@ import (
 	taskBusiness "github.com/akashc777/OneCamp/business/Task"
 	workAccess "github.com/akashc777/OneCamp/business/WorkAccess"
 	"github.com/akashc777/OneCamp/helpers"
-	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	redisInit "github.com/akashc777/OneCamp/initializers/redis"
 	"github.com/akashc777/OneCamp/middleware"
 	"github.com/akashc777/OneCamp/models/pgexec"
@@ -27,53 +25,8 @@ import (
 	taskReadGeneration "github.com/akashc777/OneCamp/models/taskread/generation"
 	"github.com/akashc777/OneCamp/tests/integration"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/redis/go-redis/v9"
 )
-
-// pgStatements is a pgx tracer that keeps the text of every statement.
-type pgStatements struct {
-	mu   sync.Mutex
-	sqls []string
-}
-
-func (p *pgStatements) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
-	p.mu.Lock()
-	p.sqls = append(p.sqls, d.SQL)
-	p.mu.Unlock()
-	return ctx
-}
-
-func (p *pgStatements) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
-
-func (p *pgStatements) take() []string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	out := p.sqls
-	p.sqls = nil
-	return out
-}
-
-// countPostgres makes every pgexec statement go through a connection that
-// counts it, for the rest of the test.
-func countPostgres(t *testing.T, dsn string) *pgStatements {
-	t.Helper()
-	cfg, err := pgx.ParseConfig(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	counter := &pgStatements{}
-	cfg.Tracer = counter
-	db := stdlib.OpenDB(*cfg)
-	was := postgresInit.DBConn.SqlDB
-	postgresInit.DBConn.SqlDB = db
-	t.Cleanup(func() {
-		postgresInit.DBConn.SqlDB = was
-		_ = db.Close()
-	})
-	return counter
-}
 
 // decisionReads is how many of the statements are the task-read decision's
 // own reads: what waits in triage, and the restrictions.
@@ -88,7 +41,7 @@ func decisionReads(sqls []string) (n int) {
 
 type decisionWorld struct {
 	*workWorld
-	pg   *pgStatements
+	pg   *integration.OwnStatements
 	call func(who string) (taskread.Filter, int)
 }
 
@@ -103,7 +56,7 @@ func newDecisionWorld(t *testing.T) *decisionWorld {
 	// Entries never age out here: a re-read is the generation's doing, never
 	// MaxAge's, however long a loaded machine takes between requests.
 	t.Cleanup(taskReadGeneration.HoldClockForTest())
-	d := &decisionWorld{workWorld: w, pg: countPostgres(t, w.env.DSN)}
+	d := &decisionWorld{workWorld: w, pg: integration.CountOwnStatements(t, w.env.DSN)}
 	var got taskread.Filter
 	// Through the first middleware, as the router has it: it gives the request
 	// its place for the decision and says whether a kept one may serve it.
@@ -126,12 +79,12 @@ func newDecisionWorld(t *testing.T) *decisionWorld {
 		req.AddCookie(&http.Cookie{Name: "Authorization", Value: session})
 		req.AddCookie(&http.Cookie{Name: "DeviceId", Value: "device-1"})
 		rec := httptest.NewRecorder()
-		d.pg.take()
+		d.pg.Take()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("request as %s: %d", who, rec.Code)
 		}
-		return got, decisionReads(d.pg.take())
+		return got, decisionReads(d.pg.Take())
 	}
 	return d
 }

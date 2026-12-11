@@ -63,19 +63,11 @@ func RequireAdmin(w http.ResponseWriter, r *http.Request) (userModel.UserInfo, b
 // request ends. The form's other fields are r.FormValue's after it. ok is
 // false when it answered; the caller closes the file.
 func ReadUpload(w http.ResponseWriter, r *http.Request, limitMB int64) (multipart.File, *multipart.FileHeader, bool) {
-	const inMemory = 8 << 20
-	r.Body = http.MaxBytesReader(w, r.Body, limitMB<<20)
-	if err := r.ParseMultipartForm(inMemory); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			helpers.WriteJSON(w, http.StatusRequestEntityTooLarge, helpers.Envolope{
-				"msg":             fmt.Sprintf("File exceeds the %d MB upload limit", limitMB),
-				"error":           "file_too_large",
-				"upload_limit_mb": limitMB,
-			})
-			return nil, nil, false
-		}
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "That isn't a file upload."})
+	if !ParseUpload(w, r, limitMB<<20, helpers.Envolope{
+		"msg":             fmt.Sprintf("File exceeds the %d MB upload limit", limitMB),
+		"error":           "file_too_large",
+		"upload_limit_mb": limitMB,
+	}) {
 		return nil, nil, false
 	}
 	file, header, err := r.FormFile("file")
@@ -84,6 +76,26 @@ func ReadUpload(w http.ResponseWriter, r *http.Request, limitMB int64) (multipar
 		return nil, nil, false
 	}
 	return file, header, true
+}
+
+// ParseUpload parses r's multipart body, reading at most limit bytes of it:
+// the body is cut off past it before anything is parsed (MaxBytesReader).
+// Only a body past the limit is answered 413, with tooLarge; any other form
+// that can't be read is a 400 that says so, never "too large". Up to 8 MiB
+// is held in memory and the rest spills to disk, which the server removes
+// when the request ends. ok is false when it answered.
+func ParseUpload(w http.ResponseWriter, r *http.Request, limit int64, tooLarge helpers.Envolope) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	if err := r.ParseMultipartForm(min(limit, 8<<20)); err != nil {
+		var past *http.MaxBytesError
+		if errors.As(err, &past) {
+			helpers.WriteJSON(w, http.StatusRequestEntityTooLarge, tooLarge)
+			return false
+		}
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "That isn't a file upload."})
+		return false
+	}
+	return true
 }
 
 // ReadJSON decodes r's JSON body into v, reading at most limit bytes of it:

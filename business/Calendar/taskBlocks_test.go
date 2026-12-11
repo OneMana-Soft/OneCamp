@@ -202,7 +202,7 @@ func TestBlocksReadTheirTasksInOneReadAndKeepTheirTaskWhenItIsHidden(t *testing.
 	_ = setWhen(hidden, start, end)
 	id := uuid.MustParse(hiddenTask)
 	hidden.Kind, hidden.Title, hidden.TaskUUID, hidden.CreatedBy = string(EventTaskBlock), "Old work", &id, personOf(sam)
-	if _, _, err := h.s.create(context.Background(), sam, hidden, nil, nil, false); err != nil {
+	if _, _, err := h.s.create(context.Background(), sam, personOf(sam), hidden, nil, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	reads.calls = nil

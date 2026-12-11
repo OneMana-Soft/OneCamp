@@ -13,7 +13,7 @@ import (
 
 // rank is the causes, strongest first (threads-notifications.md, Plan step
 // 3): each person hears of an event once, by the strongest.
-var rank = []Cause{CauseDM, CauseMention, CauseReplyToYou, CauseThreadReply, CauseTeam, CauseKeyword, CauseBroadcast, CauseAllPosts, CauseCall, CauseReaction}
+var rank = []Cause{CauseDM, CauseMention, CauseReplyToYou, CauseThreadReply, CauseTeam, CauseKeyword, CauseBroadcast, CauseAllPosts, CauseCall, CauseCallMissed, CauseReaction}
 
 // strongest is the strongest of causes by rank. Pure.
 func strongest(causes []Cause) Cause {
@@ -28,14 +28,18 @@ func strongest(causes []Cause) Cause {
 
 // deliveriesOf is how a cause tells someone before their hold: a reaction
 // moves the inbox alone (never a push or the badge), a message where they
-// hear everything rings without an inbox item, and what names them (a DM, a
-// mention, an answer to their message) is emailed too. Pure.
+// hear everything rings without an inbox item, a missed call is an inbox
+// item, the badge, a push and a desktop notice (never a sound: nothing is
+// ringing now), and what names them (a DM, a mention, an answer to their
+// message) is emailed too. Pure.
 func deliveriesOf(c Cause) []Delivery {
 	switch c {
 	case CauseReaction:
 		return []Delivery{ToInbox}
 	case CauseAllPosts, CauseCall:
 		return []Delivery{ToPush, ToDesktop, ToSound}
+	case CauseCallMissed:
+		return []Delivery{ToInbox, ToBadge, ToPush, ToDesktop}
 	case CauseDM, CauseMention, CauseReplyToYou:
 		return []Delivery{ToInbox, ToBadge, ToPush, ToDesktop, ToSound, ToEmail}
 	}
@@ -65,12 +69,21 @@ func holdable(d Delivery) bool {
 
 // heardOf is what a cause is to the person it would tell, for the one level
 // rule (business/NotifyLevel Lets): a DM's or a channel's plain message and
-// a call are for everyone there; a mention and a reply to their message are
+// a call, rung or missed, are for everyone there; a mention and a reply to their message are
 // for them; the rest (a thread they are in, a broadcast, a team, a keyword,
 // a reaction) is something they are in. Pure.
-func heardOf(c Cause) notifylevel.Heard {
+//
+// A call in a channel (kind, the place's) is the exception: rung or
+// missed, it is heard as a mention is: it rang only those it
+// named (V-1419), and its missed card goes only to those it rang (Within).
+func heardOf(c Cause, kind string) notifylevel.Heard {
 	switch c {
-	case CauseAllPosts, CauseDM, CauseCall:
+	case CauseCall, CauseCallMissed:
+		if kind == PlaceChannel {
+			return notifylevel.Named
+		}
+		return notifylevel.Plain
+	case CauseAllPosts, CauseDM:
 		return notifylevel.Plain
 	case CauseMention, CauseReplyToYou:
 		return notifylevel.Named
@@ -182,12 +195,38 @@ func (r router) plan(ctx context.Context, ev Event, only string) ([]Decision, Tr
 		add(ev.Mentions, CauseMention)
 	case ev.Cause == CauseCall:
 		// A call rings the people where it started who hear everything
-		// there (the preference step's Lets).
+		// there (the preference step's Lets). In a channel it rings only
+		// those it names (Mentions) who are in it now, as Slack's channel
+		// huddle does: the rest see it live in the channel and join from
+		// there. Naming nobody rings nobody, with no read of who is there.
+		// Only people named one by one ring: a group's mention (Broadcast:
+		// @channel, @here, @everyone; Teams: a user group) names nobody and
+		// rings nobody, as Slack rings only whom a huddle invites; a door never
+		// expands one into Mentions.
+		if p.Kind == PlaceChannel && len(ev.Mentions) == 0 {
+			break
+		}
 		ids, err := members()
 		if err != nil {
 			return nil, tr, err
 		}
+		if p.Kind == PlaceChannel {
+			ids = withinOf(ids, ev.Mentions)
+		}
 		add(ids, CauseCall)
+	case ev.Cause == CauseCallMissed:
+		// A missed call tells those its ring told who never came (Within,
+		// business/Huddle), who are still members there and whom their level
+		// there still lets hear it (in a channel, as a mention: heardOf):
+		// never wider than the ring, and nobody without it.
+		if len(ev.Within) == 0 {
+			break
+		}
+		ids, err := members()
+		if err != nil {
+			return nil, tr, err
+		}
+		add(withinOf(ids, ev.Within), CauseCallMissed)
 	default:
 		// A DM's or a group's message is to its people: as the site has
 		// them, or everyone in it (the preference step keeps those who hear
@@ -288,7 +327,7 @@ func (r router) plan(ctx context.Context, ev Event, only string) ([]Decision, Tr
 		// "Mentions" reaches them as the mention; when it lets none, the
 		// strongest, which the preference step refuses by their level.
 		if c.cause = strongest(slices.DeleteFunc(slices.Clone(c.causes), func(k Cause) bool {
-			return !notifylevel.Lets(level, heardOf(k))
+			return !notifylevel.Lets(level, heardOf(k, p.Kind))
 		})); c.cause == "" {
 			c.cause = strongest(c.causes)
 		}
@@ -318,7 +357,7 @@ func (r router) plan(ctx context.Context, ev Event, only string) ([]Decision, Tr
 			if !told[key(c.id)] {
 				verdict = "thread_setting"
 			}
-		case !notifylevel.Lets(c.level, heardOf(c.cause)):
+		case !notifylevel.Lets(c.level, heardOf(c.cause, p.Kind)):
 			verdict = "level_" + c.level
 		}
 		note("preference", verdict)

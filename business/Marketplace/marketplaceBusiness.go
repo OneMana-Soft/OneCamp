@@ -23,6 +23,7 @@ import (
 	docBusiness "github.com/akashc777/OneCamp/business/Doc"
 	workflowBusiness "github.com/akashc777/OneCamp/business/Workflow"
 	marketplaceDomain "github.com/akashc777/OneCamp/domain/Marketplace"
+	"github.com/akashc777/OneCamp/helpers"
 	capabilityModels "github.com/akashc777/OneCamp/models/postgres/Capability"
 	model "github.com/akashc777/OneCamp/models/postgres/Marketplace"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
@@ -69,6 +70,9 @@ type InstallResult struct {
 	ProjectName string `json:"project_name,omitempty"`
 	ChannelID   string `json:"channel_id,omitempty"`
 	ChannelName string `json:"channel_name,omitempty"`
+	// BaseID is the base a table template's tables were made in, when it
+	// made one of its own (two tables or more).
+	BaseID string `json:"base_id,omitempty"`
 }
 
 func optStr(s string) *string {
@@ -242,7 +246,7 @@ func Install(ctx context.Context, id uuid.UUID, userInfo *userModels.UserInfo, o
 	}
 	if b, ok := builtinTableByID(id); ok {
 		return withAround(ctx, userInfo, opts, b.Name, func() (*InstallResult, []madeTable, error) {
-			return installBuiltinTable(ctx, b, userInfo)
+			return installBuiltinTable(ctx, b, userInfo, aroundAsked)
 		})
 	}
 	t, err := model.GetTemplate(ctx, id)
@@ -279,7 +283,7 @@ func Install(ctx context.Context, id uuid.UUID, userInfo *userModels.UserInfo, o
 	case KindBoard:
 		res, err = installBoard(ctx, t.Payload, t.Name, userInfo)
 	default:
-		return nil, &Refusal{http.StatusBadRequest, "unsupported template kind"}
+		return nil, &helpers.Refusal{Status: http.StatusBadRequest, Msg: "unsupported template kind"}
 	}
 	if err != nil {
 		return nil, err
@@ -334,7 +338,7 @@ type workflowPayload struct {
 func installWorkflow(ctx context.Context, payload string, userID uuid.UUID) (*InstallResult, error) {
 	var p workflowPayload
 	if err := json.Unmarshal([]byte(payload), &p); err != nil {
-		return nil, &Refusal{http.StatusBadRequest, "invalid workflow template"}
+		return nil, &helpers.Refusal{Status: http.StatusBadRequest, Msg: "invalid workflow template"}
 	}
 	in := workflowBusiness.WorkflowInput{
 		Name:          p.Name,
@@ -366,11 +370,11 @@ type tablePayload struct {
 func installTable(ctx context.Context, payload string, userInfo *userModels.UserInfo) (*InstallResult, []madeTable, error) {
 	var p tablePayload
 	if err := json.Unmarshal([]byte(payload), &p); err != nil {
-		return nil, nil, &Refusal{http.StatusBadRequest, "invalid table template"}
+		return nil, nil, &helpers.Refusal{Status: http.StatusBadRequest, Msg: "invalid table template"}
 	}
 	actor := dataTableBusiness.Actor{UserID: userInfo.UserPostgresInfo.Id, IsAdmin: userInfo.UserPostgresInfo.IsAdmin}
 	if strings.TrimSpace(p.Table.Name) == "" {
-		return nil, nil, &Refusal{http.StatusBadRequest, "table template is missing a name"}
+		return nil, nil, &helpers.Refusal{Status: http.StatusBadRequest, Msg: "table template is missing a name"}
 	}
 	tbl, err := dataTableBusiness.CreateTableFromTemplate(ctx, p.Table, p.Fields, p.Views, actor)
 	if err != nil {

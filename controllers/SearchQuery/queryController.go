@@ -46,6 +46,13 @@ type parseAnswer struct {
 	Suggestions []business.Suggestion `json:"suggestions,omitempty"`
 }
 
+// QueryFromWords POST /ai/query/from-words {words}: "Filter with AI" on the
+// search page, words read into query text by the workspace's model (the AI
+// edition; controllers/AI there). This edition answers 501.
+func QueryFromWords(w http.ResponseWriter, r *http.Request) {
+	helpers.WriteJSON(w, http.StatusNotImplemented, helpers.Envolope{"msg": "AI features are not supported on this build"})
+}
+
 // ParseQuery POST /query/parse {text, scope, caret?, mode?} answers the text
 // read as the signed-in person: the spec every compiler reads, whether it may
 // run, the issues with their places and what to do, the tokens for colour

@@ -74,17 +74,33 @@ func CheckRoomExists(ctx context.Context, roomId string) (exists bool, err error
 // Use IsCallActive for any "should we show the call dot" decision. Reserve
 // CheckRoomExists for room-lifecycle logic (e.g. deciding whether to create
 // a new room vs reuse an existing one).
-func IsCallActive(ctx context.Context, roomId string) (bool, error) {
+//
+// The dot never fails the page it sits on (V-1304): a profile, a channel's
+// header and a conversation each show it, and calling is optional. When
+// calling can't be offered (livekitInit.Available: unconfigured, or the last
+// probe failed) the dot reads "no call" without asking LiveKit; when LiveKit
+// errs or doesn't answer within callDotTimeout, it logs that and reads "no
+// call". It never reads a call that has no person in it.
+func IsCallActive(ctx context.Context, roomId string) bool {
+	if !livekitInit.Available() {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, callDotTimeout)
+	defer cancel()
 	active, err := livekitInit.LiveKitService.RoomHasHumanParticipants(ctx, roomId)
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"business/IsCallActive Failed to check human participants err: %+v",
-			err,
-		)
-		return false, err
+		helpers.LogErrorWithContext(ctx, "business/IsCallActive could not ask LiveKit who is in %s, so its dot reads no call: %+v", roomId, err)
+		return false
 	}
-	return active || inBreakoutRooms(ctx, roomId), nil
+	return active || inBreakoutRooms(ctx, roomId)
 }
+
+// callDotTimeout bounds the whole call-dot check: who is in the call's room,
+// then, if nobody, its breakout rooms. A reachable LiveKit answers in
+// milliseconds; the dot decorates a page, so it may hold it no longer than
+// half of livekitInit's probeTimeout (2 s), which a cold availability cache
+// can add once per 30 s.
+const callDotTimeout = time.Second
 
 // inBreakoutRooms reports whether a person is in one of the breakout rooms of
 // the call in a room. While a call's people are all in its breakout rooms, its

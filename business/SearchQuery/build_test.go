@@ -507,6 +507,54 @@ func TestFormatWritesASpecBackForItsReader(t *testing.T) {
 	}
 }
 
+// A spec goes back to a reader only as they read it (ForReader): a channel
+// and a project they may not open are (hidden) with no id, a person they may
+// see carries the label they read now (never the one the spec kept), and the
+// text is that same spec written out. The spec it came from is unchanged.
+func TestASpecIsShownToItsReaderInTheirOwnTerms(t *testing.T) {
+	fakeWorld(t)
+	kept, issues := search(t, `in:#launch in:"Q4 launch" from:@sam budget`)
+	if !Runs(issues) {
+		t.Fatalf("issues: %s", codes(issues))
+	}
+	// The saver's tree as kept: the person under the handle they had then.
+	for i, f := range kept.Filter.Filters {
+		if f.Field == "from" {
+			kept.Filter.Filters[i].Values = []querySpec.Value{{ID: samID, Type: "user", Label: "@samuel"}}
+		}
+	}
+	before, _ := json.Marshal(kept)
+	ana := Asker{Subject: accessBusiness.Subject{UserUUID: anaID}, Email: "ana@example.com"}
+	shown, text := ForReader(context.Background(), ana, kept)
+	after, _ := json.Marshal(kept)
+	if string(after) != string(before) {
+		t.Errorf("the kept spec changed:\n  %s\n  %s", before, after)
+	}
+	body, _ := json.Marshal(shown)
+	for _, leak := range []string{"launch", "Q4", launchID, q4ID, "samuel"} {
+		if strings.Contains(string(body), leak) {
+			t.Errorf("Ana is shown %q: %s", leak, body)
+		}
+	}
+	var got []string
+	for _, f := range shown.Filter.Filters {
+		for _, v := range f.Values {
+			got = append(got, f.Field+"="+v.ID+v.Label+v.Text)
+		}
+	}
+	want := "in=(hidden) in=(hidden) from=" + samID + "@sam text=budget"
+	if strings.Join(got, " ") != want {
+		t.Errorf("Ana's spec: %s\n  want %s", strings.Join(got, " "), want)
+	}
+	if text != `in:"(hidden)" in:"(hidden)" AND from:@sam AND budget` || text != Format(context.Background(), ana, kept) {
+		t.Errorf("Ana's text: %q", text)
+	}
+	// Sam, who may open them all, reads them by their names.
+	if _, text := ForReader(context.Background(), sam, kept); text != `in:#launch in:"Q4 launch" AND from:@sam AND budget` {
+		t.Errorf("Sam's text: %q", text)
+	}
+}
+
 // Suggestions: field names while a word is typed, a field's values after its
 // colon.
 func TestSuggestionsAtTheCaret(t *testing.T) {

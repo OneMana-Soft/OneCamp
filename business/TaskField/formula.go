@@ -146,6 +146,9 @@ func compileFormula(fields []*model.Field, self uuid.UUID, name, src string) (fo
 	if err != nil {
 		return kind, "", invalid("%s", strings.TrimSuffix(formula.Message(err), "."))
 	}
+	if formula.ReadsColumns(src) {
+		return kind, "", invalid("A task's formula reads its own task, so it can't add up a column with ALL")
+	}
 	stored, err := formula.Canonical(src, all)
 	if err != nil {
 		return kind, "", invalid("%s", strings.TrimSuffix(formula.Message(err), "."))

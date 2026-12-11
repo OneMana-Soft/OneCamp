@@ -85,47 +85,6 @@ func UpdatePostByUUID(query string, currentTime time.Time, postUUID uuid.UUID) (
 	return
 }
 
-func GetLatestPostInChannelCountByUserID(query string, userID uuid.UUID) (err error, channelPostCount map[string]*ChannelPostCount) {
-	ctx, cancel := context.WithTimeout(context.Background(), postgresInit.DBConn.DBTimeout)
-	defer cancel()
-	rows, err := postgresInit.DBConn.SqlDB.QueryContext(ctx, query, userID)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"models/GetLatestPostInChannelCountByUserID Failed to post count post err: %+v",
-			err)
-		return
-	}
-	// A scan error inside the loop returns early, so without this the pooled
-	// connection is never released — database/sql only auto-closes when Next()
-	// runs to completion.
-	defer rows.Close()
-
-	channelPostCount = make(map[string]*ChannelPostCount)
-
-	// Process the rows to get the result
-	for rows.Next() {
-		var channelPostCountTemp ChannelPostCount
-		if err = rows.Scan(&channelPostCountTemp.ChannelId, &channelPostCountTemp.PostCount); err != nil {
-			helpers.LogErrorWithContext(ctx,
-				"models/GetLatestPostInChannelCountByUserID Failed to scan row err: %+v",
-				err)
-			return
-		}
-
-		channelPostCount[channelPostCountTemp.ChannelId.String()] = &channelPostCountTemp
-	}
-	// Iteration can stop on a mid-query failure (dropped connection, server-side
-	// error) rather than on end-of-rows. Without this the function returns a
-	// PARTIAL result with a nil error, so the caller cannot tell truncated data
-	// from a genuinely short list.
-	if err = rows.Err(); err != nil {
-		helpers.LogErrorWithContext(ctx, "postModel.go rows iteration failed err: %+v", err)
-		return
-	}
-
-	return
-}
-
 func HardDeletePstByUUID(query string, postUUID uuid.UUID) (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), postgresInit.DBConn.DBTimeout)
 	defer cancel()

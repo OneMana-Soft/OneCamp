@@ -91,11 +91,17 @@ func (s *service) heldSearch(ctx context.Context, people []uuid.UUID, q retentio
 
 // heldGuest is one guest in a JSON export.
 type heldGuest struct {
-	UserID   *uuid.UUID `json:"user_id,omitempty"`
-	Email    string     `json:"email,omitempty"`
-	Name     string     `json:"name,omitempty"`
-	Role     string     `json:"role"`
-	Response string     `json:"response"`
+	UserID *uuid.UUID `json:"user_id,omitempty"`
+	Email  string     `json:"email,omitempty"`
+	Name   string     `json:"name,omitempty"`
+	Role   string     `json:"role"`
+	// Response is the answer as stored, the record itself (legal hold
+	// ruling); RespondedAt when it was given; Standing, the answer as it
+	// stands for the event's time (standingAnswer, V-816), as the hold's own
+	// calendar file says it.
+	Response    string     `json:"response"`
+	RespondedAt *time.Time `json:"responded_at,omitempty"`
+	Standing    string     `json:"standing_response"`
 }
 
 // heldEvent is one event in a JSON export: everything the row says, with its
@@ -125,6 +131,9 @@ type heldEvent struct {
 	DeletedAt    *time.Time  `json:"deleted_at,omitempty"`
 	DeletedBy    *uuid.UUID  `json:"deleted_by,omitempty"`
 	Instances    []heldEvent `json:"changed_instances,omitempty"`
+	// TimesSetAt is when the event's time was last set by a change (V-816):
+	// an answer given before it was for an earlier time.
+	TimesSetAt *time.Time `json:"times_set_at,omitempty"`
 }
 
 func asHeld(e *models.Event, guests []models.Attendee) heldEvent {
@@ -132,9 +141,10 @@ func asHeld(e *models.Event, guests []models.Attendee) heldEvent {
 		Notes: e.Notes, Location: e.Location, Start: e.StartAt, End: e.EndAt, StartDate: e.StartDate, EndDate: e.EndDate,
 		TZ: e.TZ, RRule: e.RRule, Until: e.UntilAt, RecurrenceID: e.RecurrenceID, Status: e.Status, Visibility: e.Visibility,
 		Organizer: e.CreatedBy, Guests: []heldGuest{}, CreatedAt: e.CreatedAt, UpdatedAt: e.UpdatedAt,
-		DeletedAt: e.DeletedAt, DeletedBy: e.DeletedBy}
+		DeletedAt: e.DeletedAt, DeletedBy: e.DeletedBy, TimesSetAt: e.TimesSetAt}
 	for _, g := range guests {
-		out.Guests = append(out.Guests, heldGuest{UserID: g.UserID, Email: g.Email, Name: g.Name, Role: g.Role, Response: g.Response})
+		out.Guests = append(out.Guests, heldGuest{UserID: g.UserID, Email: g.Email, Name: g.Name, Role: g.Role, Response: g.Response,
+			RespondedAt: g.RespondedAt, Standing: standingAnswer(e, g).Response})
 	}
 	return out
 }
@@ -163,7 +173,7 @@ func (s *service) heldExport(ctx context.Context, w io.Writer, people []uuid.UUI
 	written.N = len(rows)
 	note := retentionBusiness.PartNote(heldLabel, part, written)
 	if format == "ics" {
-		each, err := s.icsOf(ctx, uuid.Nil, rows)
+		each, err := s.icsOf(ctx, icsForCompliance(), rows)
 		if err != nil {
 			return retentionBusiness.Written{}, err
 		}

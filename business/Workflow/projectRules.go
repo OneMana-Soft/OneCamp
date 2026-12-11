@@ -26,15 +26,28 @@ import (
 // refusal (403), so an install through a token says so (CR-444 D1).
 var ErrThroughToken error = &helpers.Refusal{Status: http.StatusForbidden, Msg: "rules are set in the app, not through a token"}
 
+// errRuleNamesOutsider is a rule that names someone who isn't in its project,
+// in a condition or an action (answered 400 in these words).
+var errRuleNamesOutsider = errors.New("everyone a rule names must be in the project")
+
+// namedInProject is what the check of one person a rule names answered (ok,
+// err: memberOf's): nil when they are in the project, errRuleNamesOutsider
+// when they aren't (or no one is by that id), and, when the read failed,
+// ours: logged, in the same words but no errRuleNamesOutsider, so the form
+// answers it 500 (V-1286). It reads nothing itself.
+func namedInProject(ctx context.Context, ok bool, err error) error {
+	return helpers.RefusedUnless(ctx, "business/Workflow rule people", ok, err, errRuleNamesOutsider)
+}
+
 // ErrTooManyRules is a project at its cap.
 var ErrTooManyRules = fmt.Errorf("a project has at most %d rules", workflowModel.MaxRulesPerProject)
 
 // errNotThisProject is a rule from another project (or a workspace one).
 var errNotThisProject = errors.New("that rule isn't in this project")
 
-// errProjectRule is a project's rule asked for through the workspace's
-// workflow routes, which don't keep its conditions.
-var errProjectRule = errors.New("that rule belongs to a project: change it there")
+// errProjectRule is a project's or a table's rule asked for through the
+// workspace's workflow routes, which don't keep its conditions.
+var errProjectRule = errors.New("that rule belongs to a project or a table: change it there")
 
 // Seams for tests.
 var (
@@ -148,8 +161,9 @@ func prepareProjectRule(ctx context.Context, projectID uuid.UUID, in *WorkflowIn
 	}
 	for _, c := range in.Conditions.Items {
 		if (c.Field == "assignee" || c.Field == "creator") && c.Value != "" {
-			if ok, err := memberOf(ctx, c.Value, projectID.String()); err != nil || !ok {
-				return nil, fmt.Errorf("everyone a rule names must be in the project")
+			ok, err := memberOf(ctx, c.Value, projectID.String())
+			if err := namedInProject(ctx, ok, err); err != nil {
+				return nil, err
 			}
 		}
 	}

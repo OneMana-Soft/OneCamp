@@ -27,7 +27,7 @@ func TestABudgetedReadThatRunsOutOfSharedMemoryIsReadAgainWithoutWorkers(t *test
 	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	statementsGetAMinute(t)
+	integration.StatementsGetAMinute(t)
 	shmFull := &pgconn.PgError{Severity: "ERROR", Code: "53100",
 		Message: `could not resize shared memory segment "/PostgreSQL.1" to 8388608 bytes: No space left on device`}
 	// One row over no rows: the set's count, and the settings the read ran under.

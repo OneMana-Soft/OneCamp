@@ -39,7 +39,10 @@ func TestChannelReadsStartFromTheReader(t *testing.T) {
 
 	names := func(list []string) []string { slices.Sort(list); return list }
 
-	active, total, err := channelDomain.GetUserActiveChannelListWithLatestPost(ctx, uids["me"], nil, 0, 10)
+	mine := func(state channelDomain.ListState, page, size int) channelDomain.ListOptions {
+		return channelDomain.ListOptions{Scope: channelDomain.ListMine, State: state, Page: page, Size: size}
+	}
+	active, total, err := channelDomain.ChannelList(ctx, uids["me"], mine(channelDomain.ListActive, 0, 10))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,12 +53,12 @@ func TestChannelReadsStartFromTheReader(t *testing.T) {
 	if g := names(got); total != 2 || !slices.Equal(g, []string{"eng-oncall", "engineering"}) {
 		t.Errorf("active: %v (total %d), want my two live channels", g, total)
 	}
-	page, total, err := channelDomain.GetUserActiveChannelListWithLatestPost(ctx, uids["me"], nil, 1, 1)
+	page, total, err := channelDomain.ChannelList(ctx, uids["me"], mine(channelDomain.ListActive, 1, 1))
 	if err != nil || total != 2 || len(page) != 1 {
 		t.Errorf("second page of one: %d channels, total %d, err %v", len(page), total, err)
 	}
 
-	archived, total, err := channelDomain.GetUserArchivedChannelListWithLatestPost(ctx, uids["me"], nil, 0, 10)
+	archived, total, err := channelDomain.ChannelList(ctx, uids["me"], mine(channelDomain.ListArchived, 0, 10))
 	if err != nil {
 		t.Fatal(err)
 	}

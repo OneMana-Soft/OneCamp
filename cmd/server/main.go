@@ -18,10 +18,13 @@ import (
 	"syscall"
 
 	"github.com/akashc777/OneCamp/business"
+	approvalsBusiness "github.com/akashc777/OneCamp/business/Approvals"
 	archiveBusiness "github.com/akashc777/OneCamp/business/Archive"
 	assigneeRepairBusiness "github.com/akashc777/OneCamp/business/AssigneeRepair"
 	attachmentBusiness "github.com/akashc777/OneCamp/business/Attachment"
+	calendarBusiness "github.com/akashc777/OneCamp/business/Calendar"
 	chatBusiness "github.com/akashc777/OneCamp/business/Chat"
+	chatThreadBusiness "github.com/akashc777/OneCamp/business/ChatThread"
 	checkInBusiness "github.com/akashc777/OneCamp/business/CheckIn"
 	commandBusiness "github.com/akashc777/OneCamp/business/Command"
 	dataTableBusiness "github.com/akashc777/OneCamp/business/DataTable"
@@ -218,10 +221,17 @@ func startBackgroundLoops(ctx context.Context) {
 	// Once per install: every doc's global search entries rewritten from the
 	// doc (who may find it, whether it is deleted), and its comments' too.
 	docBusiness.SearchRepair.Start(ctx)
+	// Once per install: who each doc's body mentions moves from Postgres
+	// (resource_mentions, resource_mention_syncs) to the doc's Mention node in
+	// the graph, the one mention store (store audit D1).
+	docBusiness.MentionMove.Start(ctx)
 	// Once per install: the task comments an import brought before imports
 	// wrote a person's comment's entry, findable by the task's readers, but
 	// those of imports before their provider's fix, which stay out of search.
 	importBusiness.CommentSearchRepair.Start(ctx)
+	// Once per install: an event's docs, boards and tasks moved from
+	// calendar_event_files onto its CalEvent node as links (store audit D3).
+	calendarBusiness.EventFilesMove.Start(ctx)
 	// Once per install: a group's messages left in search under an id it had
 	// before someone was added, moved to the id it has now.
 	chatBusiness.GroupingRepair.Start(ctx)
@@ -267,9 +277,15 @@ func startBackgroundLoops(ctx context.Context) {
 	// tied to it by the recap it posted, so a departed owner's handover keeps
 	// a private conversation's notes in it (V-1209).
 	recordingBusiness.NotesDocBackfill.Start(ctx)
+	// Once per install: chat-thread follow choices made before a thread's
+	// choice was a resource_follows row move there (store audit F5).
+	chatThreadBusiness.FollowMove.Start(ctx)
 	// Every start: the listed form of each template saved before it was kept,
 	// so the Templates list never reads a payload (audit C11).
 	marketplaceBusiness.StartListedFormBackfill(ctx)
+	// Clients' verdicts kept only in client_reviews move into the approval
+	// decisions, the one ledger (store audit F3); a second run adds nothing.
+	approvalsBusiness.StartClientReviewMove(ctx)
 	// Every start: the default notification setting for anyone in a direct or
 	// group conversation who has none (groups someone was added to, and
 	// direct conversations, before the fix), or they are never told of it.
@@ -484,12 +500,10 @@ func main() {
 	// Email startup diagnostic, printed once at boot so operators can see
 	// whether transactional email is wired up. After the database connects:
 	// a key saved in Admin > Email counts as much as RESEND_API_KEY.
-	if emailService.IsEmailEnabled() {
-		helpers.LogInfoWithContext(ctx,
-			"Email subsystem ENABLED, sender=%s", emailService.SenderAddress())
+	if on, line := emailService.BootLine(); on {
+		helpers.LogInfoWithContext(ctx, "%s", line)
 	} else {
-		helpers.LogWarnWithContext(ctx,
-			"Email subsystem DISABLED: no key in Admin > Email or RESEND_API_KEY. Password reset and invitation emails will not be sent.")
+		helpers.LogWarnWithContext(ctx, "%s", line)
 	}
 
 	// connect to minio object storage

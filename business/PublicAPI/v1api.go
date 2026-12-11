@@ -6,9 +6,10 @@
 //   - its scope (or, for MCP, the handler's own per-tool scopes);
 //   - a limit per token and route, beside the token's own (ApiTokenRateLimit),
 //     with Retry-After;
-//   - Idempotency-Key on writes (helpers/idempotency): the same key with the
-//     same body is answered from the first answer, with another body refused,
-//     for 24 hours;
+//   - Idempotency-Key on writes (helpers/idempotency), a key for one record
+//     (the route and the request's path): the same key with the same body and
+//     If-Match is answered from the first answer, with another body or
+//     If-Match refused, for 24 hours;
 //   - for routes in the new shape: one error body ({"error": {code, message,
 //     hint}}), one page (Page: items, next_cursor), and an ETag where the
 //     value has a version (the page and If-Match readers arrive with the
@@ -328,6 +329,14 @@ func reached(rt Route, next http.Handler) http.Handler {
 	})
 }
 
+// RefusesApps holds an app's token out of a route served beside /v1 with
+// the same check (CalDAV, gcal-8 H5a) as reached holds it out of a route with
+// AppsRefused: refused in why's words, and refused when what the app may
+// reach can't be read.
+func RefusesApps(why string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler { return reached(Route{AppsRefused: why}, next) }
+}
+
 // appKey holds the app reached resolved for a request, so a handler that
 // holds the app itself (AppsInside) reads that one: one read per call, and one
 // refusal when it can't be read.
@@ -403,7 +412,7 @@ func refuseKey(w http.ResponseWriter, why idempotency.Refusal, err error) {
 		writeError(w, Errorf(http.StatusBadRequest, "unreadable_body", "", "the request's body couldn't be read: %v", err))
 	case idempotency.Reused:
 		writeError(w, Errorf(http.StatusUnprocessableEntity, "idempotency_key_reused", "send a new Idempotency-Key with a different request",
-			"this Idempotency-Key was sent with another body in the last 24 hours"))
+			"this Idempotency-Key was sent to this path with another body or If-Match in the last 24 hours"))
 	case idempotency.InProgress:
 		writeError(w, Errorf(http.StatusConflict, "in_progress", "wait a moment, then send it again with the same key",
 			"a request with this Idempotency-Key is still being answered"))

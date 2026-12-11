@@ -259,6 +259,12 @@ func TestThreadsYouFollow(t *testing.T) {
 		if _, err := w.env.PG.Exec(`DELETE FROM threads WHERE id = $1`, plan); err != nil {
 			t.Fatal(err)
 		}
+		// A thread from before replies were indexed had no follow choice kept
+		// anywhere. Maya's "off" above lives in resource_follows, which the
+		// threads row's delete doesn't reach, so it goes too.
+		if _, err := w.env.PG.Exec(`DELETE FROM resource_follows WHERE resource_kind = 'thread' AND resource_uuid = $1`, plan); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := w.env.PG.Exec(`DELETE FROM system_configs WHERE key = 'chat.threads.adopt'`); err != nil {
 			t.Fatal(err)
 		}

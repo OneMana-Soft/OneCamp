@@ -95,7 +95,7 @@ var (
 
 func init() {
 	businessComment.RegisterDocReaders(Readers)
-	notificationBusiness.RegisterDocReaders(ReadersOfMany)
+	notificationBusiness.RegisterReaders(notificationBusiness.AboutDoc, ReadersOfMany)
 }
 
 // DecidePeople is each person's decision on a doc, for people named by uuid
@@ -153,7 +153,7 @@ func reading(decided map[string]DocDecision) map[string]bool {
 // that isn't there, or isn't a uuid, is read by nobody. One read of the docs'
 // sharing and one of the grants on them that end, however many docs there
 // are. The emails asked again at their send ask it (business/Notification
-// RegisterDocReaders).
+// RegisterReaders).
 func ReadersOfMany(ctx context.Context, people map[string][]string) (map[string]map[string]bool, error) {
 	out := make(map[string]map[string]bool, len(people))
 	docs, ids := make([]string, 0, len(people)), make([]uuid.UUID, 0, len(people))

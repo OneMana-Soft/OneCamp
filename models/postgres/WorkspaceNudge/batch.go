@@ -99,11 +99,15 @@ func UpsertMany(ctx context.Context, in []UpsertInput) ([]Upserted, error) {
 		pq.Array(srcTypes), pq.Array(srcIDs), pq.Array(prios), pq.Array(keys))
 }
 
-// SupersedeStale closes every open nudge of anyone that isn't kept, in one
-// statement (nudgeDomain.SupersedeStale): keep is each person's dedup keys
-// that still hold, and a person absent from it keeps none. It answers the
-// ones it closed, by whose they were, so each person's tabs are told which.
-func SupersedeStale(ctx context.Context, keep map[uuid.UUID][]string) (map[uuid.UUID][]uuid.UUID, error) {
+// SupersedeStale closes every open nudge from source (source_type) of anyone
+// that isn't kept, in one statement (nudgeDomain.SupersedeStale): keep is
+// each person's dedup keys that still hold, and a person absent from it
+// keeps none. It closes for the people from `from` on in uuid order
+// (uuid.Nil: from the first), the ones a read took up; before, when valid,
+// only for those before that one (a read cut off there read them whole);
+// invalid, to the last. It answers the ones it closed, by whose they were,
+// so each person's tabs are told which.
+func SupersedeStale(ctx context.Context, source string, keep map[uuid.UUID][]string, from uuid.UUID, before uuid.NullUUID) (map[uuid.UUID][]uuid.UUID, error) {
 	users, dedupKeys := keyPairs(keep)
-	return closedByUser(ctx, nudgeDomain.SupersedeStale, pq.Array(users), pq.Array(dedupKeys))
+	return closedByUser(ctx, nudgeDomain.SupersedeStale, pq.Array(users), pq.Array(dedupKeys), source, before, from)
 }

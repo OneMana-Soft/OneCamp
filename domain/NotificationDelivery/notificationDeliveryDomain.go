@@ -31,3 +31,11 @@ func Record(rows int) string {
 		ON CONFLICT (event_id, user_id, delivery) DO NOTHING
 		RETURNING lower(user_id::text), delivery`
 }
+
+// Told is whom the event $1 told, by lower-case user id, each once: every
+// row its plan recorded, whatever the delivery and its state (sent, held by
+// a hold, or waiting while they're active elsewhere), so it is who the
+// event's plan decided to tell, not whose push went. A call's ring, read at
+// the call's end (business/Huddle, M9). The key (event_id first) serves it;
+// no row is ever deleted.
+const Told = `SELECT DISTINCT lower(user_id::text) FROM notification_deliveries WHERE event_id = $1`

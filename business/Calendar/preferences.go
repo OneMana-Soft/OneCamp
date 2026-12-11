@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	preferencesBusiness "github.com/akashc777/OneCamp/business/Preferences"
+	weekHours "github.com/akashc777/OneCamp/business/WeekHours"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/google/uuid"
 )
@@ -136,29 +137,64 @@ func init() {
 
 // HoursOf is each of these people's working hours in their zone, for those
 // who set both (the others have none: any time is in hours), in two reads.
+// Hours kept that Check refuses are the default hours in that zone
+// (weekHours.Default), never none; hours saved in a zone this server can't
+// load have no zone to put the defaults in, so are none here
+// (SearchedHours.NoZone, which KeptHoursOf reports).
 func HoursOf(ctx context.Context, people []uuid.UUID) (map[uuid.UUID]WorkingHours, error) {
-	weeks, err := preferencesBusiness.OfPeople(ctx, people, PrefWorkingHours)
+	kept, err := KeptHoursOf(ctx, people)
 	if err != nil {
 		return nil, err
 	}
-	zones, err := preferencesBusiness.OfPeople(ctx, people, "zone")
+	out := make(map[uuid.UUID]WorkingHours, len(kept))
+	for p, k := range kept {
+		if k.NoZone() {
+			continue
+		}
+		out[p] = k.Hours
+	}
+	return out, nil
+}
+
+// KeptHoursOf is HoursOf with where each one's hours came from, in the same
+// two reads: HoursKept for their own, HoursKeptInvalid for the default hours
+// in their zone in place of hours kept that Check refuses, and
+// HoursKeptInvalid with no hours (SearchedHours.NoZone) for hours saved in a
+// zone this server can't load, which has no defaults of its own. The
+// Availability Engine reads it, to say which hours it searched for the asker
+// and to search a NoZone person in the default hours where the request is.
+func KeptHoursOf(ctx context.Context, people []uuid.UUID) (map[uuid.UUID]SearchedHours, error) {
+	weeks, err := preferencesOf(ctx, people, PrefWorkingHours)
 	if err != nil {
 		return nil, err
 	}
-	out := map[uuid.UUID]WorkingHours{}
+	zones, err := preferencesOf(ctx, people, "zone")
+	if err != nil {
+		return nil, err
+	}
+	out := map[uuid.UUID]SearchedHours{}
 	for p, raw := range weeks {
 		var week map[string][]Span
 		var zone string
 		if json.Unmarshal(raw, &week) != nil || json.Unmarshal(zones[p], &zone) != nil || zone == "" {
 			continue
 		}
-		h := WorkingHours{TZ: zone, Week: week}
-		if _, err := h.Check(); err == nil {
-			out[p] = h
+		h, from := WorkingHours{TZ: zone, Week: week}, HoursKept
+		if _, err := h.Check(); err != nil {
+			h, from = weekHours.Default(zone), HoursKeptInvalid
+			if _, err := h.Check(); err != nil {
+				// A zone this server can't load: no hours of their own to give.
+				h = WorkingHours{}
+			}
 		}
+		out[p] = SearchedHours{Hours: h, Source: from}
 	}
 	return out, nil
 }
+
+// preferencesOf is preferencesBusiness.OfPeople, KeptHoursOf's read (and so
+// HoursOf's); swapped in tests.
+var preferencesOf = preferencesBusiness.OfPeople
 
 // hoursOfPeople is HoursOf; swapped in tests.
 var hoursOfPeople = HoursOf

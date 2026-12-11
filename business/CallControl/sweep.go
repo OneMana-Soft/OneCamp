@@ -11,6 +11,7 @@ import (
 	"time"
 
 	callStateBusiness "github.com/akashc777/OneCamp/business/CallState"
+	liveKitBusiness "github.com/akashc777/OneCamp/business/LiveKit"
 	sweepBusiness "github.com/akashc777/OneCamp/business/Sweep"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/livekitInit"
@@ -36,6 +37,8 @@ func Reconcile(ctx context.Context) error {
 	if !livekitInit.LiveKitService.Ready() {
 		return nil
 	}
+	// A recording whose egress_ended never reached us is settled (zoom-17).
+	settleLostRecordings(ctx)
 	rooms, err := livekitInit.LiveKitService.ListAllRooms(ctx)
 	if err != nil {
 		return err
@@ -115,7 +118,7 @@ func reconcileRoom(ctx context.Context, room string, lk *livekit.Room, s *callSt
 	defer roomLocks.Release(room)
 	if lk == nil {
 		if s != nil {
-			endReconciled(ctx, room, "")
+			endReconciled(ctx, room, "", true)
 		}
 		return
 	}
@@ -132,13 +135,13 @@ func reconcileRoom(ctx context.Context, room string, lk *livekit.Room, s *callSt
 	}
 	if s != nil && s.RoomSID != "" && lk.Sid != "" && s.RoomSID != lk.Sid {
 		// The room was closed and made again: the recorded call is an old one.
-		endReconciled(ctx, room, s.RoomSID)
+		endReconciled(ctx, room, s.RoomSID, true)
 		s = nil
 	}
 	// Ends a call only when nobody is in it, asked as the leave webhook asks.
 	if anyone, _ := stillHere(people, nil); !anyone {
 		if s != nil && time.Since(s.StartedAt) > emptyGrace {
-			endReconciled(ctx, room, lk.Sid)
+			endReconciled(ctx, room, lk.Sid, false)
 		}
 		return
 	}
@@ -192,8 +195,25 @@ func reconcileRoom(ctx context.Context, room string, lk *livekit.Room, s *callSt
 	}
 }
 
-func endReconciled(ctx context.Context, room, roomSID string) {
-	if _, _, err := callStateBusiness.End(ctx, room, roomSID, model.EndedReconciled); err != nil {
+// endReconciled ends the call in a room. When LiveKit's room of the call is
+// gone, or made again since (gone), its room_finished may never have reached
+// us, and the call's transcript would stay pending, unlisted and outside
+// retention: the end that ends the call ends its transcript too, keyed by the
+// room the call was in (zoom-17), through room_finished's own EndCallSession,
+// which leaves a transcript ended already as it is. An emptied room that is
+// still there ends no transcript: its transcriber writes the last words after
+// the last person leaves, and the room's own room_finished ends it.
+func endReconciled(ctx context.Context, room, roomSID string, gone bool) {
+	s, ended, err := callStateBusiness.End(ctx, room, roomSID, model.EndedReconciled)
+	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/CallControl could not end the call in %s: %+v", room, err)
 	}
+	if !gone || !ended || s == nil || s.RoomSID == "" {
+		return
+	}
+	at := time.Now()
+	if s.EndedAt != nil {
+		at = *s.EndedAt
+	}
+	liveKitBusiness.EndCallSession(ctx, helpers.CallSessionKeyFor(s.RoomSID), s.StartedAt, at)
 }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
+	activityBusiness "github.com/akashc777/OneCamp/business/Activity"
 	commentBusiness "github.com/akashc777/OneCamp/business/Comment"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/google/uuid"
@@ -18,10 +19,12 @@ type service struct {
 	resources *Registry
 	now       func() time.Time
 	newID     func() string
+	// tellInbox tells a reader's own tabs and devices their Inbox moved (business/Activity TellInboxMoved).
+	tellInbox func(person, seen string, unread int)
 }
 
 func newService(s store, r *Registry) *service {
-	return &service{store: s, resources: r, now: func() time.Time { return time.Now().UTC() }, newID: uuid.NewString}
+	return &service{store: s, resources: r, now: func() time.Time { return time.Now().UTC() }, newID: uuid.NewString, tellInbox: activityBusiness.TellInboxMoved}
 }
 
 // resource is the adapter for a kind, or ErrUnavailable.
@@ -190,7 +193,13 @@ func (s *service) MarkRead(ctx context.Context, who accessBusiness.Subject, thre
 		return nil // a comment from before threads is never unread
 	}
 	now := s.now()
-	return s.store.join(ctx, t.ID, who.UserUUID, RoleReader, &now)
+	if err := s.store.join(ctx, t.ID, who.UserUUID, RoleReader, &now); err != nil {
+		return err
+	}
+	// Their Inbox counts the thread's replies and its own message's mention
+	// read now: their other tabs and devices read the badge again (V-1401).
+	s.tellInbox(who.UserUUID, "", 0)
+	return nil
 }
 
 func (s *service) List(ctx context.Context, who accessBusiness.Subject, res accessBusiness.Resource, f Filter) ([]View, error) {

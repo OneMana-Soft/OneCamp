@@ -109,3 +109,18 @@ func TestATransactionsMarkLeavesWithIt(t *testing.T) {
 	}
 	t.Fatal("a dropped transaction's mark is still held after 100 collections")
 }
+
+// PlannedEachRun puts pgx's QueryExecModeDescribeExec ahead of a read's
+// arguments once, so Postgres plans that read for each run.
+func TestAReadPlannedEachRunCarriesDescribeExecOnce(t *testing.T) {
+	want := []any{pgx.QueryExecModeDescribeExec, 7, "%deal%"}
+	if got := PlannedEachRun(7, "%deal%"); !slices.Equal(got, want) {
+		t.Errorf("PlannedEachRun(7, %%deal%%) = %v; want %v", got, want)
+	}
+	if got := PlannedEachRun(PlannedEachRun(7, "%deal%")...); !slices.Equal(got, want) {
+		t.Errorf("PlannedEachRun twice = %v; want %v, the mode once", got, want)
+	}
+	if got := PlannedEachRun(); !slices.Equal(got, []any{pgx.QueryExecModeDescribeExec}) {
+		t.Errorf("PlannedEachRun() = %v; want the mode alone", got)
+	}
+}

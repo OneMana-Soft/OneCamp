@@ -22,6 +22,7 @@ import (
 
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
 	entityLinkBusiness "github.com/akashc777/OneCamp/business/EntityLink"
+	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
 	domain "github.com/akashc777/OneCamp/domain/Calendar"
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
@@ -40,6 +41,10 @@ const (
 func init() {
 	accessBusiness.RegisterKind(KindEvent, eventRules{})
 	accessBusiness.RegisterKind(KindBooking, bookingRules{})
+	// A queued email about an event is asked again by it at the send.
+	notificationBusiness.RegisterReaders(notificationBusiness.AboutEvent, func(ctx context.Context, people map[string][]string) (map[string]map[string]bool, error) {
+		return stored.readersOfMany(ctx, people)
+	})
 	// Repeating events are the one store's: the web asks before it offers one,
 	// and is told yes once the events are there (not while they move).
 	helpers.RegisterFeature(helpers.FeatureNameCalendarRepeats, helpers.CalendarReadsFromStore)
@@ -93,30 +98,11 @@ func eventDecision(ev *dgraphStruct.DgraphEvent, userUUID string) accessBusiness
 	return d
 }
 
-// decideMany is the event rule over the one store: one read for every id. An
-// event in the trash is none for everyone, with Was what they had, and its
-// organiser still its owner. An instance of a repeating event is decided as
-// its series is.
+// decideMany is the event rule over the one store (decisionOf) for who: the
+// events and their guests in one read each (eventsOf), and, for the events
+// who isn't on, one decision of their calendars.
 func (s *service) decideMany(ctx context.Context, who accessBusiness.Subject, ids []string) (map[string]accessBusiness.Decision, error) {
-	out := map[string]accessBusiness.Decision{}
-	if err := s.ready(ctx); err != nil {
-		return nil, err
-	}
-	byID := map[uuid.UUID][]string{}
-	var keys []uuid.UUID
-	for _, id := range ids {
-		if u, _, err := parseRef(id); err == nil {
-			if byID[u] == nil {
-				keys = append(keys, u)
-			}
-			byID[u] = append(byID[u], id)
-		}
-	}
-	rows, err := s.store.getMany(ctx, keys)
-	if err != nil {
-		return nil, err
-	}
-	guests, err := s.store.attendees(ctx, idsOf(rows))
+	byID, rows, guests, err := s.eventsOf(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -134,27 +120,104 @@ func (s *service) decideMany(ctx context.Context, who accessBusiness.Subject, id
 			return nil, err
 		}
 	}
+	out := map[string]accessBusiness.Decision{}
 	for _, e := range rows {
-		var d accessBusiness.Decision
-		switch roleOf(e, guests[e.ID], person) {
-		case roleOrganiser:
-			d.Level, d.Owner, d.Reasons = accessBusiness.LevelFull, true, []string{reasonCreator}
-		case roleGuest:
-			d.Level, d.Reasons = accessBusiness.LevelView, []string{reasonGuest}
-		case roleReader:
-			d.Level, d.Reasons = accessBusiness.LevelView, []string{reasonSubscribed}
-		default:
-			// What shows as Busy to them is theirs to open nowhere else.
-			if c := onCalendar[e.CalendarID.String()]; c.Level >= accessBusiness.LevelView && !hiddenFrom(e, guests[e.ID], person, c) {
-				d.Level, d.Reasons = accessBusiness.LevelView, []string{reasonCalendar}
-			}
-		}
-		d.Was = d.Level
-		if e.DeletedAt != nil {
-			d.Deleted, d.Level = true, accessBusiness.LevelNone
-		}
+		d := decisionOf(e, guests[e.ID], person, onCalendar[e.CalendarID.String()])
 		for _, id := range byID[e.ID] {
 			out[id] = d
+		}
+	}
+	return out, nil
+}
+
+// eventsOf reads the events refs name (an event's uuid or an instance's ref;
+// an instance is decided as its series is) and their guests: one read each,
+// however many refs, and each event's refs by its uuid.
+func (s *service) eventsOf(ctx context.Context, refs []string) (map[uuid.UUID][]string, []*models.Event, map[uuid.UUID][]models.Attendee, error) {
+	if err := s.ready(ctx); err != nil {
+		return nil, nil, nil, err
+	}
+	byID := map[uuid.UUID][]string{}
+	var keys []uuid.UUID
+	for _, ref := range refs {
+		if u, _, err := parseRef(ref); err == nil {
+			if byID[u] == nil {
+				keys = append(keys, u)
+			}
+			byID[u] = append(byID[u], ref)
+		}
+	}
+	rows, err := s.store.getMany(ctx, keys)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	guests, err := s.store.attendees(ctx, idsOf(rows))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return byID, rows, guests, nil
+}
+
+// decisionOf is the event rule for e as read (guests its guests) for person,
+// given what they may do with e's calendar (calendar; none when not asked):
+// its organiser manages it, its guests and the reader of the subscribed
+// calendar it came from see it, and anyone else sees it where a calendar
+// they see shows it, unless as Busy alone. An event in the trash is none for
+// everyone, with Was what they had, and its organiser still its owner. The
+// one rule for decideMany and readersOfMany. Pure.
+func decisionOf(e *models.Event, guests []models.Attendee, person uuid.UUID, calendar accessBusiness.Decision) accessBusiness.Decision {
+	var d accessBusiness.Decision
+	switch roleOf(e, guests, person) {
+	case roleOrganiser:
+		d.Level, d.Owner, d.Reasons = accessBusiness.LevelFull, true, []string{reasonCreator}
+	case roleGuest:
+		d.Level, d.Reasons = accessBusiness.LevelView, []string{reasonGuest}
+	case roleReader:
+		d.Level, d.Reasons = accessBusiness.LevelView, []string{reasonSubscribed}
+	default:
+		// What shows as Busy to them is theirs to open nowhere else.
+		if calendar.Level >= accessBusiness.LevelView && !hiddenFrom(e, guests, person, calendar) {
+			d.Level, d.Reasons = accessBusiness.LevelView, []string{reasonCalendar}
+		}
+	}
+	d.Was = d.Level
+	if e.DeletedAt != nil {
+		d.Deleted, d.Level = true, accessBusiness.LevelNone
+	}
+	return d
+}
+
+// readersOfMany is, for each event a queued email is about (by its ref,
+// keyed as given), which of the people asked (by uuid, keyed as given) are
+// still on it, by the event rule (decisionOf) with no calendar asked: its
+// organiser, its guests, the reader of the subscribed calendar it came
+// from; nobody on one in the trash. An invitation, a change, an answer and
+// a call's recap are each to someone as its guest or its organiser, so
+// someone taken off the event is no longer told, even where a calendar they
+// see shows it. The two reads of eventsOf for the whole batch: the
+// send-time re-check's rule for business/Notification AboutEvent.
+func (s *service) readersOfMany(ctx context.Context, people map[string][]string) (map[string]map[string]bool, error) {
+	refs := make([]string, 0, len(people))
+	for ref := range people {
+		refs = append(refs, ref)
+	}
+	byID, rows, guests, err := s.eventsOf(ctx, refs)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]map[string]bool{}
+	for _, e := range rows {
+		for _, ref := range byID[e.ID] {
+			for _, who := range people[ref] {
+				person, _ := uuid.Parse(who)
+				if decisionOf(e, guests[e.ID], person, accessBusiness.Decision{}).Level < accessBusiness.LevelView {
+					continue
+				}
+				if out[ref] == nil {
+					out[ref] = map[string]bool{}
+				}
+				out[ref][who] = true
+			}
 		}
 	}
 	return out, nil

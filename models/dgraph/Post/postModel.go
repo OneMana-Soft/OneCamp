@@ -3,7 +3,6 @@ package models
 import (
 	"context"
 	"encoding/json"
-	"errors"
 
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/dgraphInit"
@@ -13,7 +12,7 @@ import (
 
 // ErrNotFound is a post read that found nothing: an answer, unlike a query
 // that failed. Its text is the one this read always gave.
-var ErrNotFound = errors.New("failed to get dgraph user")
+var ErrNotFound = helpers.NotFound("failed to get dgraph user")
 
 // CreateOrUpdatePost runs the post's upsert. Posts written into one channel
 // at once each add themselves to its ch_posts, and Dgraph aborts all but one

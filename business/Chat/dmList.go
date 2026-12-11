@@ -21,6 +21,7 @@ import (
 	sweepBusiness "github.com/akashc777/OneCamp/business/Sweep"
 	domain "github.com/akashc777/OneCamp/domain/Chat"
 	conversationDomain "github.com/akashc777/OneCamp/domain/Conversation"
+	userDomain "github.com/akashc777/OneCamp/domain/User"
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	chatModels "github.com/akashc777/OneCamp/models/postgres/Chat"
@@ -156,7 +157,28 @@ func GetUserChatListPage(ctx context.Context, userUUID uuid.UUID, edge *domain.D
 	// leaves it out; it still moved the edge above, so paging passes it.
 	page = slices.DeleteFunc(page, func(d *dgraphStruct.DgraphDm) bool { return len(d.Chats) == 0 })
 	out.DMs = conversationDomain.WithoutHidden(ctx, userUUID.String(), withUnread(page, counts))
+	FillDevicesConnected(ctx, out.DMs)
 	return out, nil
+}
+
+// FillDevicesConnected sets the live device count (the online dot) of every
+// participant of the DMs listed, and of each one's latest message's sender,
+// in one Redis pipeline for the whole list (H2-E1): the graph no longer
+// keeps the count.
+func FillDevicesConnected(ctx context.Context, dms []*dgraphStruct.DgraphDm) {
+	var people []*dgraphStruct.DgraphUser
+	for _, dm := range dms {
+		if dm == nil {
+			continue
+		}
+		people = append(people, dm.Participants...)
+		for _, c := range dm.Chats {
+			if c != nil {
+				people = append(people, c.From)
+			}
+		}
+	}
+	userDomain.DevicesConnectedOf(ctx, people...)
 }
 
 // unreadIDs is the grouping ids with unread messages, the most recently

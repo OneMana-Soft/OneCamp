@@ -89,3 +89,27 @@ func TestPlaceName(t *testing.T) {
 		t.Errorf("PlaceName(nil) = %q", got)
 	}
 }
+
+// A day whose midnight a clock change skips (America/Santiago, 6 Sep 2026)
+// starts at its first time, 01:00 that day, not 23:00 the day before (CR-643
+// F4, N8); east of UTC (Africa/Cairo, 24 Apr 2026) it already does.
+func TestDayStartOfADayWithNoMidnight(t *testing.T) {
+	for _, c := range []struct {
+		zone string
+		y    int
+		m    time.Month
+		d    int
+	}{
+		{"America/Santiago", 2026, time.September, 6},
+		{"Africa/Cairo", 2026, time.April, 24},
+	} {
+		loc, err := time.LoadLocation(c.zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := DayStart(time.Date(c.y, c.m, c.d, 12, 0, 0, 0, loc), loc)
+		if got, want := start.Format("2006-01-02 15:04"), time.Date(c.y, c.m, c.d, 12, 0, 0, 0, time.UTC).Format("2006-01-02")+" 01:00"; got != want {
+			t.Errorf("%s: noon on %d %s starts its day at %s, want %s", c.zone, c.d, c.m, got, want)
+		}
+	}
+}

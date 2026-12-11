@@ -56,13 +56,28 @@ func ChannelChanges(before *dgraphStruct.DgraphChannel, after *adapter.UpdateCha
 	if after.ChannelName != "" && after.ChannelName != before.Name {
 		add(resourceEventBusiness.ChannelRenamed, map[string]string{"name": after.ChannelName, "was": before.Name})
 	}
-	if after.ChannelAbout != "" && after.ChannelAbout != before.About {
-		add(resourceEventBusiness.ChannelTopicChanged, map[string]string{"topic": after.ChannelAbout})
+	// A topic set, or removed ("": "removed the topic."); an update that
+	// doesn't send the topic (nil) says nothing of it.
+	if topic := TopicChange(before, after); topic != nil {
+		add(resourceEventBusiness.ChannelTopicChanged, map[string]string{"topic": *topic})
 	}
 	if privacy == PrivacyOpened || privacy == PrivacyClosed {
 		add(resourceEventBusiness.ChannelPrivacyChanged, map[string]string{"private": strconv.FormatBool(privacy == PrivacyClosed)})
 	}
 	return out
+}
+
+// EmitIdleArchived tells the bus the server archived the channel after days
+// without a message (idleArchive.go): the change is the server's own
+// (System), written as the workspace's automation bot (botUUID), so its line
+// names no person and says why.
+func EmitIdleArchived(ctx context.Context, channelUUID, botUUID string, days int) {
+	if channelUUID == "" || botUUID == "" {
+		return
+	}
+	emit(ctx, resourceEventBusiness.Event{Kind: resourceEventBusiness.ChannelArchived, ResourceKind: "channel", ResourceUUID: channelUUID,
+		Actor: resourceEventBusiness.Actor{UserUUID: botUUID, System: true}, At: time.Now(),
+		Data: map[string]string{resourceEventBusiness.IdleDaysKey: strconv.Itoa(days)}})
 }
 
 // EmitChannelChanges tells the bus what actor's update changed.

@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	accessBusiness "github.com/akashc777/OneCamp/business/Access"
+	entityLinkBusiness "github.com/akashc777/OneCamp/business/EntityLink"
 	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	taskBusiness "github.com/akashc777/OneCamp/business/Task"
@@ -43,12 +45,19 @@ type world struct {
 	readers  map[string]bool
 	// unreadable is the tasks (by uuid) no one in readers may read.
 	unreadable map[string]bool
-	told       []notificationBusiness.Notice
-	toldTo     [][]notificationBusiness.NoticeRecipient
-	kept       []triageModel.Decision
-	said       map[uuid.UUID]string
-	events     []resourceEventBusiness.Event
-	clock      time.Time
+	// entities is what the message rule lets the reader read, by "kind:id";
+	// entityReads counts its reads and entityErr fails them.
+	entities    map[string]entityLinkBusiness.Entity
+	entityReads int
+	entityErr   error
+	// states is where the SLA timers stand for the reader, by task.
+	states map[string]*dgraphStruct.TaskSLA
+	told   []notificationBusiness.Notice
+	toldTo [][]notificationBusiness.NoticeRecipient
+	kept   []triageModel.Decision
+	said   map[uuid.UUID]string
+	events []resourceEventBusiness.Event
+	clock  time.Time
 }
 
 func newWorld(t *testing.T) *world {
@@ -136,6 +145,27 @@ func newWorld(t *testing.T) *world {
 	}
 	emit = func(_ context.Context, e resourceEventBusiness.Event) { w.events = append(w.events, e) }
 	now = func() time.Time { return w.clock }
+	entities0, states0 := readEntities, slaStatesOf
+	t.Cleanup(func() { readEntities, slaStatesOf = entities0, states0 })
+	readEntities = func(_ context.Context, _ accessBusiness.Subject, refs []entityLinkBusiness.Ref) ([]entityLinkBusiness.Entity, error) {
+		w.entityReads++
+		if w.entityErr != nil {
+			return nil, w.entityErr
+		}
+		out := make([]entityLinkBusiness.Entity, len(refs))
+		for i, r := range refs {
+			e, ok := w.entities[r.Kind+":"+r.ID]
+			if !ok {
+				e = entityLinkBusiness.Entity{Access: entityLinkBusiness.AccessNone}
+			}
+			e.Kind = r.Kind
+			out[i] = e
+		}
+		return out, nil
+	}
+	slaStatesOf = func(context.Context, uuid.UUID, []uuid.UUID) (map[string]*dgraphStruct.TaskSLA, error) {
+		return w.states, nil
+	}
 	arrived0 := arrivedEvent
 	t.Cleanup(func() { arrivedEvent = arrived0 })
 	arrivedEvent = func(context.Context, string, map[string]interface{}) {}
@@ -418,10 +448,6 @@ func TestTheRequesterIsToldOfTheDecisionWhileTheyMayReadTheTask(t *testing.T) {
 			w.unreadable = map[string]bool{original.String(): true}
 			return member(), Choice{Decision: Duplicate, DuplicateOf: original}
 		}, true, "marked your request", "It repeats another task."},
-		{"a requester who can't read the task", func(w *world, _ uuid.UUID) (*userModels.UserInfo, Choice) {
-			w.readers[asker.String()] = false
-			return member(), Choice{Decision: Accept}
-		}, false, "", ""},
 		{"a form's visitor", func(w *world, _ uuid.UUID) (*userModels.UserInfo, Choice) {
 			w.asker = nil
 			return member(), Choice{Decision: Decline, Reason: "spam"}

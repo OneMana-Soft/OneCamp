@@ -575,14 +575,16 @@ func TestBookingPages(t *testing.T) {
 			if v.Cancelled || v.PageLive || !v.Start.Equal(at(20)) || v.Title != "Office hours" {
 				t.Errorf("the guest's link shows %+v", v)
 			}
-			// Nobody else can take the address, so an old link never lands on their page.
+			// Nobody else can take the address, so an old link never lands on
+			// their page. They are told it is taken, not whose deleted page
+			// holds it (V-1492).
 			other := uuid.New()
 			exec(`INSERT INTO users (id, email_id, username) VALUES ($1, 'kim@acme.test', 'kim')`, other)
 			if _, err := calendarBusiness.SaveBookingPage(ctx, other, calendarBusiness.PageInput{
 				Slug: "office-hours", Title: "Mine now", DurationMinutes: 30, MaxDaysAhead: 30, Active: true,
 				Hours: calendarBusiness.WorkingHours{Days: []int{1}, Start: "09:00", End: "17:00", TZ: "UTC"},
-			}); !errors.Is(err, helpers.ErrConflict) || !strings.Contains(err.Error(), `already uses the address "office-hours"`) {
-				t.Errorf("someone else took the address, or wasn't told which one clashed: %v", err)
+			}); !errors.Is(err, helpers.ErrConflict) || !strings.Contains(err.Error(), "That address is taken") || strings.Contains(err.Error(), "Office hours") {
+				t.Errorf("someone else took the address, or was told whose deleted page holds it: %v", err)
 			}
 			// Moving a page of their own onto the address is the same clash,
 			// found by Postgres' unique constraint on the address.
@@ -596,7 +598,7 @@ func TestBookingPages(t *testing.T) {
 			if _, err := calendarBusiness.SaveBookingPage(ctx, other, calendarBusiness.PageInput{
 				Id: kims.Id.String(), Slug: "office-hours", Title: "Kim's page", DurationMinutes: 30, MaxDaysAhead: 30, Active: true,
 				Hours: calendarBusiness.WorkingHours{Days: []int{1}, Start: "09:00", End: "17:00", TZ: "UTC"},
-			}); !errors.Is(err, helpers.ErrConflict) || !strings.Contains(err.Error(), `"office-hours"`) {
+			}); !errors.Is(err, helpers.ErrConflict) || !strings.Contains(err.Error(), "That address is taken") {
 				t.Errorf("moving a page onto a taken address: %v", err)
 			}
 			// Nor can the page be removed outright under its bookings any more.

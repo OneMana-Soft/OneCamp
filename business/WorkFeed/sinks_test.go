@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	outboxBusiness "github.com/akashc777/OneCamp/business/Outbox"
 	"github.com/akashc777/OneCamp/helpers"
+	"github.com/google/uuid"
 )
 
 // freshSinks gives a test sinks of its own, in the Outbox's registry and the
@@ -148,6 +150,42 @@ func runSinkOf(t *testing.T, name string, ev outboxBusiness.Event) error {
 	return s.Run(context.Background(), ev)
 }
 
+// A token's write carries every mark it has across, the token's among them,
+// so the listeners its task's event reaches hold an AI teammate it sets going
+// to a member's powers, as when the event is dispatched straight from the
+// write (HANDOFF-MARK). An entry written before (its marks one by one, by
+// name) runs as it did, as no token's.
+func TestAnEventCarriesEveryMarkOfTheWrite(t *testing.T) {
+	cs, seqs := []Change{change("t1", KindUpdated)}, []int64{7}
+	freshSinks(t)
+	RegisterSink(Sink{Name: "hooks", Kinds: []string{KindUpdated}, Run: nothing})
+	ctx := helpers.Quietly(helpers.WithGitHubOrigin(context.WithValue(context.Background(), helpers.ApiTokenIDContextKey, "tok-1")))
+	got := eventsFor(ctx, cs, seqs)
+	if len(got) != 1 || got[0].Entities[marksEntity] == "" || got[0].Entities["github"] != "1" {
+		t.Fatalf("a token's change is %+v, want all its marks and the old names'", got)
+	}
+	for name, c := range map[string]struct {
+		entities             map[string]string
+		token, quiet, github bool
+	}{
+		"a token's entry":         {got[0].Entities, true, true, true},
+		"an entry from before it": {map[string]string{"sequence": "7", "task": "t1", "github": "1"}, false, false, true},
+	} {
+		var token, quiet, github bool
+		freshSinks(t)
+		RegisterSink(Sink{Name: "hooks", Kinds: []string{KindUpdated}, Run: func(ctx context.Context, _ string, _ Entry) error {
+			token, quiet, github = helpers.ActsThroughToken(ctx), helpers.Quiet(ctx), helpers.IsGitHubOrigin(ctx)
+			return nil
+		}})
+		swapIn(t, &fakeLog{next: 7})
+		Record(context.Background(), change("t1", KindUpdated))
+		if err := runSinkOf(t, "hooks", outboxBusiness.Event{EventID: "e7", Entities: c.entities}); err != nil ||
+			token != c.token || quiet != c.quiet || github != c.github {
+			t.Errorf("%s ran its sink as token=%v quiet=%v github=%v (err %v), want %v %v %v", name, token, quiet, github, err, c.token, c.quiet, c.github)
+		}
+	}
+}
+
 // A stranger's submission carries the door it came through to the sink; an
 // event written before doors were named ("1") is a form's.
 func TestAnEventCarriesTheDoorAStrangersWordsCameThrough(t *testing.T) {
@@ -184,5 +222,92 @@ func TestAnEventCarriesTheDoorAStrangersWordsCameThrough(t *testing.T) {
 		if err := runSinkOf(t, "hooks", outboxBusiness.Event{EventID: "e7", Entities: entities}); err != nil || door != c.wantDoor {
 			t.Errorf("the sink ran with door %q (err %v), want %q", door, err, c.wantDoor)
 		}
+	}
+}
+
+// A member's door (a message sent to triage) reaches the sink by name and
+// never as a stranger's mark; a stranger's submission carries only its own.
+func TestAnEventCarriesAMembersDoorWithoutAStrangersMark(t *testing.T) {
+	cs, seqs := []Change{change("t1", KindUpdated)}, []int64{7}
+	freshSinks(t)
+	RegisterSink(Sink{Name: "hooks", Kinds: []string{KindUpdated}, Run: nothing})
+	got := eventsFor(helpers.WithArrivalDoor(context.Background(), "chat"), cs, seqs)
+	if len(got) != 1 || got[0].Entities["arrival_door"] != "chat" || got[0].Entities["public_submission"] != "" {
+		t.Fatalf("event %+v", got)
+	}
+	if got := eventsFor(helpers.WithPublicSubmission(context.Background()), cs, seqs); len(got) != 1 || got[0].Entities["arrival_door"] != "" {
+		t.Fatalf("a stranger's submission named a member's door: %+v", got)
+	}
+	var door string
+	var public bool
+	freshSinks(t)
+	RegisterSink(Sink{Name: "hooks", Kinds: []string{KindUpdated}, Run: func(ctx context.Context, _ string, _ Entry) error {
+		door, public = helpers.ArrivalDoor(ctx), helpers.IsPublicSubmission(ctx)
+		return nil
+	}})
+	swapIn(t, &fakeLog{next: 7})
+	Record(context.Background(), change("t1", KindUpdated))
+	if err := runSinkOf(t, "hooks", outboxBusiness.Event{EventID: "e7", Entities: map[string]string{"sequence": "7", "arrival_door": "chat"}}); err != nil || door != "chat" || public {
+		t.Errorf("the sink ran with door %q public %v (err %v)", door, public, err)
+	}
+}
+
+// A write made on a context holding the server's own read
+// (helpers.WithSystemRead) runs its sinks without it: the Outbox entry, kept
+// and tried again for hours, carries the write's marks and never the grant,
+// so a sink and the listeners it reaches (business/Task's task events) read
+// with the access checks (CODE-REVIEWER-884 item 1).
+func TestAWriteUnderTheServersOwnReadRunsItsSinksWithoutIt(t *testing.T) {
+	cs, seqs := []Change{change("t1", KindUpdated)}, []int64{7}
+	freshSinks(t)
+	RegisterSink(Sink{Name: "hooks", Kinds: []string{KindUpdated}, Run: nothing})
+	got := eventsFor(helpers.WithSystemRead(helpers.WithGitHubOrigin(context.Background())), cs, seqs)
+	if len(got) != 1 || strings.Contains(got[0].Entities[marksEntity], "system_read") {
+		t.Fatalf("the write's event is %+v, want one without the server's own read", got)
+	}
+	var system, github bool
+	freshSinks(t)
+	RegisterSink(Sink{Name: "hooks", Kinds: []string{KindUpdated}, Run: func(ctx context.Context, _ string, _ Entry) error {
+		system, github = helpers.IsSystemRead(ctx), helpers.IsGitHubOrigin(ctx)
+		return nil
+	}})
+	swapIn(t, &fakeLog{next: 7})
+	Record(context.Background(), change("t1", KindUpdated))
+	if err := runSinkOf(t, "hooks", outboxBusiness.Event{EventID: "e7", Entities: got[0].Entities}); err != nil || system || !github {
+		t.Errorf("the sink ran with system read %v and GitHub %v (err %v), want false and true", system, github, err)
+	}
+}
+
+// A sink reads the store itself: it runs after the write, perhaps hours after
+// (a try again), so what the write read of the store (a project with no cycle
+// schedule, tasks it made open) is never written on the Outbox entry, and an
+// entry that carries it anyway runs its sink without it
+// (CODE-REVIEWER-884 item 3).
+func TestASinkReadsTheStoreItself(t *testing.T) {
+	cs, seqs := []Change{change("t1", KindUpdated)}, []int64{7}
+	project, task := uuid.New(), uuid.New()
+	freshSinks(t)
+	RegisterSink(Sink{Name: "hooks", Kinds: []string{KindUpdated}, Run: nothing})
+	ctx := helpers.WithNoCycleSchedule(helpers.WithOpenTasks(helpers.WithGitHubOrigin(context.Background()), task), project)
+	got := eventsFor(ctx, cs, seqs)
+	if len(got) != 1 || got[0].Entities["github"] != "1" {
+		t.Fatalf("the write's event is %+v, want one with its GitHub mark", got)
+	}
+	if marks := got[0].Entities[marksEntity]; strings.Contains(marks, "no_cycle_schedule") || strings.Contains(marks, "open_tasks") {
+		t.Errorf("the Outbox entry carries what the write read of the store: %s", marks)
+	}
+	var noSchedule, open, github bool
+	freshSinks(t)
+	RegisterSink(Sink{Name: "hooks", Kinds: []string{KindUpdated}, Run: func(ctx context.Context, _ string, _ Entry) error {
+		noSchedule, open, github = helpers.NoCycleSchedule(ctx, project), helpers.TasksOpen(ctx, task.String()), helpers.IsGitHubOrigin(ctx)
+		return nil
+	}})
+	swapIn(t, &fakeLog{next: 7})
+	Record(context.Background(), change("t1", KindUpdated))
+	carried := `{"github":true,"no_cycle_schedule":"` + project.String() + `","open_tasks":["` + task.String() + `"]}`
+	if err := runSinkOf(t, "hooks", outboxBusiness.Event{EventID: "e7", Entities: map[string]string{"sequence": "7", marksEntity: carried}}); err != nil ||
+		noSchedule || open || !github {
+		t.Errorf("a sink of an entry carrying the store's reads ran with no cycle schedule %v, task open %v, GitHub %v (err %v), want false false true",
+			noSchedule, open, github, err)
 	}
 }

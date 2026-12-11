@@ -6,7 +6,7 @@ package tableDomain
 // cells. models/postgres/DataTable runs them through pgexec.
 
 // OpenTablesSQL reads the live tables among $1.
-const OpenTablesSQL = `SELECT id, name, description, icon, visibility, created_by, created_at, updated_at, deleted_at, general_level
+const OpenTablesSQL = `SELECT id, name, description, icon, visibility, created_by, created_at, updated_at, deleted_at, general_level, ` + BaseColumns + `
 	FROM data_tables WHERE id = ANY($1) AND deleted_at IS NULL`
 
 // FieldsOfTablesSQL reads the live fields of the tables $1, each table's in

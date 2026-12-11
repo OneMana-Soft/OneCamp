@@ -94,37 +94,11 @@ var bulkSeams = struct {
 }
 
 // checkTasks is what stops the person (who) from need on each of ts, by
-// lower-case task uuid; a task missing from the map they may do it to. One
-// read of their roles and the tasks' restrictions however many tasks.
+// lower-case task uuid (workAccess.CheckTasks): one read of their roles and
+// one of the tasks' restrictions however many tasks, and one audit row per
+// project for the tasks a field rule kept from them.
 func checkTasks(ctx context.Context, who *model.UserInfo, ts []*dgraphStruct.DgraphTask, need workAccess.Need) map[string]error {
-	out := map[string]error{}
-	var projects []*dgraphStruct.DgraphProject
-	for _, t := range ts {
-		if t.Project != nil {
-			projects = append(projects, t.Project)
-		}
-	}
-	standings, err := workAccess.OfMany(ctx, who.UserDgraphInfo.Uuid, projects)
-	if err == nil {
-		var facts map[string]workAccess.TaskFacts
-		facts, err = workAccess.FactsForMany(ctx, who.UserDgraphInfo.Uuid, who.UserDgraphInfo.Uid, ts...)
-		if err == nil {
-			for _, t := range ts {
-				var s workAccess.Standing
-				if t.Project != nil {
-					s = standings[strings.ToLower(t.Project.Uuid)]
-				}
-				if e := s.CheckTask(need, facts[strings.ToLower(t.Uuid)]); e != nil {
-					out[strings.ToLower(t.Uuid)] = e
-				}
-			}
-			return out
-		}
-	}
-	for _, t := range ts {
-		out[strings.ToLower(t.Uuid)] = err
-	}
-	return out
+	return workAccess.CheckTasks(ctx, who.UserDgraphInfo.Uuid, who.UserDgraphInfo.Uid, ts, need)
 }
 
 func indexTasks(ts []*dgraphStruct.DgraphTask, clear ...string) {
@@ -179,9 +153,19 @@ func (c BulkChange) valid() error {
 	return nil
 }
 
+// need is what the change asks of each task: a status and a due date their
+// own needs (a task's assignee who comments may make them), a deletion or a
+// restore a deletion, anything else a change.
 func (c BulkChange) need() workAccess.Need {
-	if c.Op == BulkDelete || c.Op == BulkRestore {
+	switch c.Op {
+	case BulkDelete, BulkRestore:
 		return workAccess.NeedDeleteTask
+	case BulkStatus:
+		return workAccess.NeedSetStatus
+	case BulkDue:
+		return workAccess.NeedSetDates
+	case BulkPriority, BulkTagAdd, BulkTagRemove, BulkCycle, BulkMilestone:
+		return workAccess.NeedSetPlan
 	}
 	return workAccess.NeedEditTask
 }

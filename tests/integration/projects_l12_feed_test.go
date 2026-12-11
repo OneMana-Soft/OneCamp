@@ -86,7 +86,13 @@ func TestLinear12DACycleFeedFollowsItsPersonsAccess(t *testing.T) {
 		t.Fatalf("Ben's link reads: %d\n%s", code, ics)
 	}
 	// Reading it says nothing of whether it's live: GET answers without the address.
-	if code, out := s.read("ben", cycleController.CycleFeed, ""); code != http.StatusOK || !strings.Contains(out, `"live": true`) || strings.Contains(out, first) {
+	code, out := s.read("ben", cycleController.CycleFeed, "")
+	var readBack struct {
+		Data struct {
+			Live bool `json:"live"`
+		} `json:"data"`
+	}
+	if code != http.StatusOK || json.Unmarshal([]byte(out), &readBack) != nil || !readBack.Data.Live || strings.Contains(out, first) {
 		t.Fatalf("Ben's link as read back: %d %s", code, out)
 	}
 

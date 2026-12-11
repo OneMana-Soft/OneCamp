@@ -24,9 +24,11 @@ import (
 func init() {
 	// A channel's call notice goes through the router too; business/Channel
 	// can't import it (the router reads business/Reach, which reads Channel).
-	channelBusiness.TellCallsWith(func(ctx context.Context, eventID, channelID, actor string, push map[string]string) []string {
-		return notifyBusiness.Told(notifyBusiness.Tell(ctx, notifyBusiness.Event{ID: eventID, Cause: notifyBusiness.CauseCall, Actor: actor,
-			Place: notifyBusiness.Place{Kind: notifyBusiness.PlaceChannel, ID: channelID}, Push: push}))
+	channelBusiness.TellCallsWith(func(ctx context.Context, eventID, channelID, actor string, mentions []string, push map[string]string) ([]string, []string) {
+		// Told by what was newly told (each emailed once); loud by the plan.
+		ds, loud := notifyBusiness.TellLoud(ctx, notifyBusiness.Event{ID: eventID, Cause: notifyBusiness.CauseCall, Actor: actor,
+			Place: notifyBusiness.Place{Kind: notifyBusiness.PlaceChannel, ID: channelID}, Mentions: mentions, Push: push})
+		return notifyBusiness.Told(ds), loud
 	})
 	// So does a reply in a channel thread (business/Comment can't import it
 	// either): the email goes to whom the thread's rule told, the Activity

@@ -14,7 +14,8 @@ package business
 //     the same entry;
 //   - notify:   the Activity item, push and email today's sendNewPostNotification
 //     sends, each person told once (outbox FirstTime);
-//   - events:   post.created to the listeners and webhooks (DispatchEvent).
+//   - events:   post.created to the listeners and webhooks (DispatchDurable,
+//     as the event's own id, so a retry is the same delivery).
 //
 // The AI edition's embedding is its own sink, in postEmbedSink.go.
 
@@ -32,6 +33,7 @@ import (
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	mqttStruct "github.com/akashc777/OneCamp/models/mqtt"
 	openSearchStruct "github.com/akashc777/OneCamp/models/openSearch"
+	"github.com/google/uuid"
 )
 
 // MessageTopic is the outbox topic every message's events are on.
@@ -59,7 +61,11 @@ var (
 	createSearchEntry = domain.CreatePostWithAttachmentsInOpenSearch
 	notifyPost        = notifyNewPost
 	dispatchPost      = webhookBusiness.DispatchEvent
-	firstTime         = outboxBusiness.FirstTime
+	// dispatchPostDurable is the events sink's way out: the outbox event's own
+	// id on every run, and an error when it isn't queued.
+	dispatchPostDurable = webhookBusiness.DispatchDurable
+	firstTime           = outboxBusiness.FirstTime
+	giveBack            = outboxBusiness.GiveBack
 )
 
 // postRead keeps the post one event's sinks read, for the length of a drain's
@@ -184,10 +190,9 @@ func notifySink(ctx context.Context, ev outboxBusiness.Event) error {
 		replyTo = r.PostBy.Uuid
 	}
 	title := fmt.Sprintf("#%s - %s", ch.Name, a.DisplayName())
-	notifyPost(ctx, title, helpers.HTMLToPlainText(p.Text), p.Text, ch.Uuid, mentions, ch, p.Uuid, a, replyTo, func(how, recipient string) bool {
-		return firstTime(ctx, ev, sinkNotify+":"+how, recipient)
-	})
-	return nil
+	tell := outboxBusiness.NoticesOf(ctx, ev, sinkNotify, firstTime, giveBack)
+	notifyPost(ctx, title, helpers.HTMLToPlainText(p.Text), p.Text, ch.Uuid, mentions, ch, p.Uuid, a, replyTo, tell)
+	return tell.Err()
 }
 
 func eventsSink(ctx context.Context, ev outboxBusiness.Event) error {
@@ -195,9 +200,14 @@ func eventsSink(ctx context.Context, ev outboxBusiness.Event) error {
 	if err != nil || p == nil {
 		return err
 	}
+	// As the event's own id, the same on every run, so a run again queues
+	// nothing twice; one that isn't queued is run again.
+	id, err := uuid.Parse(ev.EventID)
+	if err != nil {
+		return err
+	}
 	ch := channelOf(p)
-	dispatchPost(context.WithoutCancel(ctx), "post.created", postCreatedEvent(p.Uuid, ch.Uuid, ch.Name, p.Text, authorOf(p)))
-	return nil
+	return dispatchPostDurable(context.WithoutCancel(ctx), id, "post.created", postCreatedEvent(p.Uuid, ch.Uuid, ch.Name, p.Text, authorOf(p)))
 }
 
 func init() {

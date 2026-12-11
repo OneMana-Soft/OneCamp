@@ -21,6 +21,7 @@ package business
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 
@@ -410,14 +411,23 @@ func (w walk) walkKeys() []string {
 // direction its index is built (so no NULLS clause: a value is never NULL
 // on its walk, and a number's s always is).
 func (w walk) sql(a *sqlArgs) (joins, cond, order string) {
+	joins = w.join(a) // its parameter first, then the condition's
+	return joins, w.cond(a), w.order()
+}
+
+// join is the walk's join of its field's entries s ("" for the rows').
+func (w walk) join(a *sqlArgs) string {
 	if w.field == nil {
-		cond = "TRUE"
-		if w.in != nil {
-			cond += " AND COALESCE((" + w.in.cond(a) + "), FALSE)"
-		}
-		return "", cond, "ORDER BY r.position_key, r.id"
+		return ""
 	}
-	joins = `JOIN data_table_cell_index s ON s.row_id = r.id AND s.field_id = ` + a.add(w.field.key) + `::uuid`
+	return `JOIN data_table_cell_index s ON s.row_id = r.id AND s.field_id = ` + a.add(w.field.key) + `::uuid`
+}
+
+// order is the walk's ORDER BY.
+func (w walk) order() string {
+	if w.field == nil {
+		return "ORDER BY r.position_key, r.id"
+	}
 	parts := make([]string, 0, len(w.vals)+2)
 	for _, v := range w.vals {
 		if w.desc {
@@ -425,8 +435,19 @@ func (w walk) sql(a *sqlArgs) (joins, cond, order string) {
 		}
 		parts = append(parts, v)
 	}
-	parts = append(parts, "s.p", "s.row_id")
-	cond = "s." + w.col + " IS NOT NULL"
+	return "ORDER BY " + strings.Join(append(parts, "s.p", "s.row_id"), ", ")
+}
+
+// cond is the walk's condition on a walked row.
+func (w walk) cond(a *sqlArgs) string {
+	if w.field == nil {
+		cond := "TRUE"
+		if w.in != nil {
+			cond += " AND COALESCE((" + w.in.cond(a) + "), FALSE)"
+		}
+		return cond
+	}
+	cond := "s." + w.col + " IS NOT NULL"
 	if w.empty {
 		cond = emptyEntry
 	}
@@ -436,7 +457,47 @@ func (w walk) sql(a *sqlArgs) (joins, cond, order string) {
 	if w.in != nil {
 		cond += " AND COALESCE((" + w.in.cond(a) + "), FALSE)"
 	}
-	return joins, cond, "ORDER BY " + strings.Join(parts, ", ")
+	return cond
+}
+
+// walkCursorAt is a walk's cursor at row, as the walk that holds it would
+// have written it after outs windows of its listing ran out of time: one lookup of
+// the row and its entry of the walks' field (every walk of a spec walks one,
+// walksOf), the walk being the first whose condition it meets. "" when no
+// walk holds it (gone meanwhile), and the listing stays on the one query.
+func walkCursorAt(ctx context.Context, table uuid.UUID, walks []walk, row uuid.UUID, outs int) (query.Cursor, error) {
+	var vals []string
+	for _, w := range walks {
+		if w.field != walks[0].field || (len(w.vals) > 0 && vals != nil && strings.Join(w.vals, ",") != strings.Join(vals, ",")) {
+			return "", nil
+		}
+		if len(w.vals) > 0 {
+			vals = w.vals
+		}
+	}
+	a := &sqlArgs{base: 1}
+	joins := walks[0].join(a)
+	which := make([]string, len(walks))
+	for i, w := range walks {
+		which[i] = "WHEN " + w.cond(a) + " THEN " + strconv.Itoa(i)
+	}
+	tail := walks[0].walkKeys()
+	tail = tail[len(tail)-2:]
+	keys := append(append([]string{"CASE " + strings.Join(which, " ") + " END::int8"}, vals...), tail...)
+	found, err := model.QueryRowWindow(ctx, table, joins, "r.id = "+a.add(row.String())+"::uuid", keys, "", a.vals, 0, 1)
+	if err != nil || len(found) == 0 {
+		return "", err
+	}
+	k := found[0].Keys
+	i, ok := k[0].(int64)
+	if !ok || i < 0 || int(i) >= len(walks) {
+		return "", nil
+	}
+	at := []interface{}{int(i)}
+	if len(walks[i].vals) > 0 {
+		at = append(at, k[1:1+len(vals)]...)
+	}
+	return walkCursorOf(append(at, k[1+len(vals):]...), outs), nil
 }
 
 // afterIn is one condition after a cursor's keys on this walk: part 0 the

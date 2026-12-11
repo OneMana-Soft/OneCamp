@@ -96,6 +96,15 @@ var (
 	// channel of more than 20 people too (chat B28); private channels and
 	// smaller ones always show them.
 	ChatLinesJoinsInLarge = BoolPolicy{Key: "chat.lines.joins_large", Default: false}
+	// ChatLinkPreviews shows a small card under a message for each link to
+	// another site, read by this server through SafeFetch (chat P4, D-M14).
+	// On by default on every install (owner question O16); an admin turns it
+	// off for the workspace, and then no message's link is fetched.
+	ChatLinkPreviews = BoolPolicy{Key: "chat.link_previews", Default: true}
+	// ChatCustomEmojiAdminsOnly keeps adding custom emoji to workspace
+	// admins (chat B25b, D-M8). Off by default: any member may add one. Who
+	// added an emoji, or an admin, deletes it either way.
+	ChatCustomEmojiAdminsOnly = BoolPolicy{Key: "chat.custom_emoji_admins_only", Default: false}
 	// DocsExportMembers lets members export docs; admins always may.
 	DocsExportMembers = BoolPolicy{Key: "docs.export.members", Default: true}
 	// GuestLinkMaxDays caps how long a guest link lasts; 0 sets no cap.
@@ -148,6 +157,17 @@ var (
 	// A1), its members on the tasks assigned to them, or its admins only (the
 	// rule before roles). Set for the workspace, and for each project.
 	ProjectsEditWho = ChoicePolicy{Key: "projects.edit.who", Default: "members", Choices: []string{"members", "assigned", "admins"}}
+	// ProjectsFields*Who is who changes one group of a task's fields
+	// (asana-14): whoever may change the task ("editors", as before), its
+	// members, or its admins only. It only narrows "Who can change tasks".
+	// Planning and content offer no "members": no commenter has them, so it
+	// would say nothing. Set for the workspace, and for each project.
+	ProjectsFieldsStatusWho   = ChoicePolicy{Key: "projects.fields.status.who", Default: "editors", Choices: []string{"editors", "members", "admins"}}
+	ProjectsFieldsDatesWho    = ChoicePolicy{Key: "projects.fields.dates.who", Default: "editors", Choices: []string{"editors", "members", "admins"}}
+	ProjectsFieldsAssigneeWho = ChoicePolicy{Key: "projects.fields.assignee.who", Default: "editors", Choices: []string{"editors", "members", "admins"}}
+	ProjectsFieldsValuesWho   = ChoicePolicy{Key: "projects.fields.values.who", Default: "editors", Choices: []string{"editors", "members", "admins"}}
+	ProjectsFieldsPlanningWho = ChoicePolicy{Key: "projects.fields.planning.who", Default: "editors", Choices: []string{"editors", "admins"}}
+	ProjectsFieldsContentWho  = ChoicePolicy{Key: "projects.fields.content.who", Default: "editors", Choices: []string{"editors", "admins"}}
 	// ProjectsCreateWho is who makes projects in a team: the team's admins
 	// (as before) or all its members.
 	ProjectsCreateWho = ChoicePolicy{Key: "projects.create.who", Default: "team_admins", Choices: []string{"team_admins", "team_members"}}
@@ -227,6 +247,10 @@ type Store interface {
 	// BoolsIn answers a policy for many scopes of one kind in one read, or
 	// ErrScopesUnread when their values couldn't be read.
 	BoolsIn(ctx context.Context, p BoolPolicy, kind string, ids []string) (map[string]bool, error)
+	// ChoicesIn answers several choice policies for many scopes of one kind,
+	// by scope id and then policy key, as ChoiceIn would each, in one read of
+	// the scopes not already kept.
+	ChoicesIn(ctx context.Context, ps []ChoicePolicy, kind string, ids []string) map[string]map[string]string
 	// Require refuses a request when p is off for the signed-in member. Admins
 	// always pass.
 	Require(p BoolPolicy) func(http.Handler) http.Handler

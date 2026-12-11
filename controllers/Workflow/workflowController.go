@@ -52,9 +52,11 @@ func actorFrom(r *http.Request) workflowBusiness.Actor {
 	}
 }
 
-// writeManageErr maps a business manage-error to the right HTTP status.
+// writeManageErr maps a business manage-error to the right HTTP status. A
+// check whose read failed is ours: 500, its cause logged at the check.
 func writeManageErr(w http.ResponseWriter, err error) {
 	switch {
+	case helpers.WriteCheckFailed(w, err, "workflow"):
 	case workflowBusiness.IsForbidden(err):
 		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": "you can only manage workflows you created"})
 	case workflowBusiness.IsNotFound(err):
@@ -110,7 +112,9 @@ func CreateWorkflow(w http.ResponseWriter, r *http.Request) {
 
 	wf, err := workflowBusiness.CreateWorkflow(ctx, req.toInput(), userInfo.UserPostgresInfo.Id)
 	if err != nil {
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": err.Error()})
+		if !helpers.WriteCheckFailed(w, err, "workflow") {
+			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": err.Error()})
+		}
 		return
 	}
 

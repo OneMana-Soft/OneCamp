@@ -20,6 +20,7 @@ import (
 	appBusiness "github.com/akashc777/OneCamp/business/App"
 	contentcodec "github.com/akashc777/OneCamp/business/ContentCodec"
 	contentIOBusiness "github.com/akashc777/OneCamp/business/ContentIO"
+	v1api "github.com/akashc777/OneCamp/business/PublicAPI"
 	docDomain "github.com/akashc777/OneCamp/domain/Doc"
 	"github.com/akashc777/OneCamp/helpers"
 	authService "github.com/akashc777/OneCamp/services/Auth"
@@ -59,12 +60,16 @@ var listDocs = contentIOBusiness.ListDocs
 // when read says the call only read, else as a failed write (500).
 func docError(w http.ResponseWriter, r *http.Request, err error, read bool) {
 	var refused *collab.OpError
+	var labelled *helpers.Refusal
 	switch {
-	case helpers.WriteRefusal(w, err):
+	// The doc was read first, so a label's or a workspace rule's refusal is
+	// Seen; its code stays as the route's legacy "code" (as MCP's ToolRefusal).
+	case errors.As(err, &labelled) && labelled.Forbids():
+		v1api.WriteRefusal(w, v1api.Refuse(v1api.Seen, labelled.Msg), map[string]any{"code": labelled.Code})
 	case errors.Is(err, contentIOBusiness.ErrNotFound), errors.Is(err, collab.ErrDocInTrash), errors.Is(err, collab.ErrNoSuchDoc):
-		helpers.WriteDocNotFound(w)
+		v1api.WriteRefusal(w, v1api.Refuse(v1api.Unseen, ""), nil)
 	case errors.Is(err, contentIOBusiness.ErrForbidden):
-		refuse(w, http.StatusForbidden, "The token's owner can't change this doc, or add pages under it.")
+		v1api.WriteRefusal(w, v1api.Refuse(v1api.Seen, "The token's owner can't change this doc, or add pages under it."), nil)
 	case errors.Is(err, contentIOBusiness.ErrEmpty):
 		refuse(w, http.StatusBadRequest, "The markdown is empty: there is nothing to add.")
 	case errors.Is(err, contentcodec.ErrTooDeep):

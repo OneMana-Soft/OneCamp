@@ -38,6 +38,26 @@ func init() {
 // and it records the call again if its recording ended with the room
 // (resumeRecording).
 func restoreRoom(ctx context.Context, s *callStateBusiness.Session) {
+	meta := settingsMeta(ctx, s)
+	if len(meta) > 0 {
+		if _, err := livekitInit.LiveKitService.UpdateRoomMetadata(ctx, s.Room, meta); err != nil {
+			helpers.LogErrorWithContext(ctx, "business/CallControl could not write the call's settings into %s made again: %+v", s.Room, err)
+		}
+	}
+	if err := mirrorBreakouts(ctx, s); err != nil {
+		helpers.LogErrorWithContext(ctx, "business/CallControl could not write the call's rooms into %s made again: %+v", s.Room, err)
+	}
+	if err := liveKitBusiness.FollowCall(ctx, s.Room); err != nil {
+		helpers.LogErrorWithContext(ctx, "business/CallControl could not give %s made again its call's transcription switch: %+v", s.Room, err)
+	}
+	resumeRecording(ctx, s)
+}
+
+// settingsMeta is the call's settings as restoreRoom writes them into its
+// room made again, under the keys the acts that set them write: its lock,
+// spotlight, muting on entry, what it holds, and the board on its stage as
+// tellBoard writes it (stageBoard: marked when a recording leaves it out).
+func settingsMeta(ctx context.Context, s *callStateBusiness.Session) map[string]any {
 	meta := map[string]any{}
 	if s.Locked != nil {
 		meta[metaLocked] = map[string]any{"by": s.Locked.By, "since": s.Locked.At.UnixMilli()}
@@ -52,20 +72,9 @@ func restoreRoom(ctx context.Context, s *callStateBusiness.Session) {
 		meta[metaHeld] = s.Held
 	}
 	if s.Board != nil {
-		meta[metaBoard] = s.Board
+		meta[metaBoard] = stageBoard(ctx, s.Board)
 	}
-	if len(meta) > 0 {
-		if _, err := livekitInit.LiveKitService.UpdateRoomMetadata(ctx, s.Room, meta); err != nil {
-			helpers.LogErrorWithContext(ctx, "business/CallControl could not write the call's settings into %s made again: %+v", s.Room, err)
-		}
-	}
-	if err := mirrorBreakouts(ctx, s); err != nil {
-		helpers.LogErrorWithContext(ctx, "business/CallControl could not write the call's rooms into %s made again: %+v", s.Room, err)
-	}
-	if err := liveKitBusiness.FollowCall(ctx, s.Room); err != nil {
-		helpers.LogErrorWithContext(ctx, "business/CallControl could not give %s made again its call's transcription switch: %+v", s.Room, err)
-	}
-	resumeRecording(ctx, s)
+	return meta
 }
 
 // actOnBreakouts does what someone running a call asked of its rooms (an

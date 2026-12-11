@@ -194,3 +194,132 @@ func waitLong(t *testing.T, what string, within time.Duration, cond func() bool)
 	}
 	t.Fatalf("timed out waiting for %s", what)
 }
+
+// An event the outbox runs again is handed to the workers again: a new entry
+// with the same event id. Each listener hears it once; a run again while a
+// listener is still hearing it leaves its entry pending until that run says
+// done, and is then acknowledged without running it again (slack-23 1a).
+func TestADurableEventReachesEachWorkerListenerOnce(t *testing.T) {
+	ctx := context.Background()
+	env := integration.SetupEnv(t)
+	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
+		t.Fatal(err)
+	}
+	integration.SetupRedis(t)
+	rdb := redisInit.RedisClient
+
+	marker := uuid.NewString()
+	var steady, slow atomic.Int32
+	release := make(chan struct{})
+	var once sync.Once
+	letGo := func() { once.Do(func() { close(release) }) }
+	defer letGo()
+	webhookBusiness.RegisterEventListener(func(_ context.Context, kind string, data map[string]interface{}) {
+		if data["marker"] == marker && kind == "post.created" {
+			steady.Add(1)
+		}
+	})
+	webhookBusiness.RegisterEventListener(func(_ context.Context, kind string, data map[string]interface{}) {
+		if data["marker"] == marker && kind == "post.updated" {
+			slow.Add(1)
+			<-release
+		}
+	})
+	undo := webhookBusiness.HandEventsToWorkers()
+	defer undo()
+	drainCtx, stopDrain := context.WithCancel(ctx)
+	defer stopDrain()
+	webhookBusiness.StartEventDrain(drainCtx)
+	pending := func() int64 {
+		p, err := rdb.XPending(ctx, "events:handoff", "listeners").Result()
+		if err != nil {
+			return -1
+		}
+		return p.Count
+	}
+
+	t.Run("run again, each listener hears it once", func(t *testing.T) {
+		id := uuid.New()
+		for try := 1; try <= 2; try++ {
+			if err := webhookBusiness.DispatchDurable(ctx, id, "post.created", map[string]interface{}{"marker": marker, "post_id": "p-1"}); err != nil {
+				t.Fatalf("run %d answered %v", try, err)
+			}
+			waitFor(t, "the entry to be heard and acknowledged", func() bool { return steady.Load() >= 1 && pending() == 0 })
+		}
+		time.Sleep(300 * time.Millisecond)
+		if n := steady.Load(); n != 1 {
+			t.Errorf("a listener heard one event run twice %d times, want once", n)
+		}
+	})
+
+	t.Run("a run again while a listener still hears it waits for it", func(t *testing.T) {
+		id := uuid.New()
+		data := map[string]interface{}{"marker": marker, "post_id": "p-2"}
+		if err := webhookBusiness.DispatchDurable(ctx, id, "post.updated", data); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "the slow listener to start", func() bool { return slow.Load() == 1 })
+		if err := webhookBusiness.DispatchDurable(ctx, id, "post.updated", data); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		if n := pending(); n != 2 {
+			t.Errorf("%d entries pending while the first run still hears it, want 2 (the run again waits)", n)
+		}
+		if n := slow.Load(); n != 1 {
+			t.Errorf("the slow listener heard it %d times while its first run held it, want once", n)
+		}
+		letGo()
+		waitLong(t, "both entries to be acknowledged", 40*time.Second, func() bool { return pending() == 0 })
+		if n := slow.Load(); n != 1 {
+			t.Errorf("the slow listener heard one event %d times, want once", n)
+		}
+	})
+}
+
+// Two runs of one event at once in a process that runs its listeners: one
+// claims each listener, the other says the event isn't heard yet (slack-23
+// 1a N2), on Redis.
+func TestTwoOverlappingRunsOfADurableEventClaimOnce(t *testing.T) {
+	ctx := context.Background()
+	env := integration.SetupEnv(t)
+	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
+		t.Fatal(err)
+	}
+	integration.SetupRedis(t)
+
+	marker := uuid.NewString()
+	var entered atomic.Int32
+	release := make(chan struct{})
+	defer close(release)
+	webhookBusiness.RegisterEventListener(func(_ context.Context, _ string, data map[string]interface{}) {
+		if data["marker"] == marker {
+			entered.Add(1)
+			<-release
+		}
+	})
+	id := uuid.New()
+	errs := make(chan error, 2)
+	var start sync.WaitGroup
+	start.Add(1)
+	for i := 0; i < 2; i++ {
+		go func() {
+			start.Wait()
+			errs <- webhookBusiness.DispatchDurable(ctx, id, "post.created", map[string]interface{}{"marker": marker})
+		}()
+	}
+	start.Done()
+	failed := 0
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err != nil {
+			failed++
+		}
+	}
+	time.Sleep(300 * time.Millisecond)
+	if n := entered.Load(); n != 1 {
+		t.Errorf("two overlapping runs ran the listener %d times, want once", n)
+	}
+	if failed != 1 {
+		t.Errorf("%d runs answered an error, want the one that found the listener held, to be run again", failed)
+	}
+}

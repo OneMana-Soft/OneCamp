@@ -58,6 +58,34 @@ var (
 // to make its page.
 var errPageReadOnly = errors.New("You can read this row's page, but not write in it.")
 
+// rowPageEdit is a row's page as the edit rules are asked of it: no column
+// rule can name it (a rule locks only its table's own fields), so only the
+// row rule decides it, as it decides the row's cells.
+const rowPageEdit = "#page"
+
+// pageLocked is a page refused by the row rule: errPageReadOnly, which the
+// controller answers with its words, and the rule's refusal (lockedErr).
+type pageLocked struct{ error }
+
+func (e pageLocked) Unwrap() []error { return []error{errPageReadOnly, e.error} }
+
+// pageRefusal is why who may not write a row's page: the table's row rule,
+// in its words, or errPageReadOnly (they may only read the table). Asked
+// only once refused: one read of the table, of its rules and of the row's
+// owner.
+func pageRefusal(ctx context.Context, who accessBusiness.Subject, table, row uuid.UUID) error {
+	user, _ := uuid.Parse(who.UserUUID)
+	a := Actor{UserID: user, IsAdmin: who.Admin}
+	t, err := loadEditable(ctx, table, a)
+	if err != nil {
+		return errPageReadOnly
+	}
+	if err := editRules(ctx, outsideReads(ctx), t, a, []model.Change{{Row: row, Field: rowPageEdit}}); isLocked(err) {
+		return pageLocked{err}
+	}
+	return errPageReadOnly
+}
+
 // IsPageReadOnly is errPageReadOnly, for the controller.
 func IsPageReadOnly(err error) bool { return errors.Is(err, errPageReadOnly) }
 
@@ -165,7 +193,7 @@ func EnsureRowPageFor(ctx context.Context, who accessBusiness.Subject, table, ro
 		return "", false, err
 	}
 	if pageLevel(d) < accessBusiness.LevelEdit {
-		return "", false, errPageReadOnly
+		return "", false, pageRefusal(ctx, who, table, row)
 	}
 	title := "Untitled"
 	if titles, err := rowTitlesOf(ctx, []uuid.UUID{row}); err == nil {

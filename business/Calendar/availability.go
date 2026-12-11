@@ -181,9 +181,21 @@ func BusyFor(ctx context.Context, userUUID string, from, to time.Time) (Busy, er
 // doesn't count while the policy is off. Everything that tells when someone
 // is busy asks this: their busy times, their status and their hours.
 func PeopleSeenBy(ctx context.Context, askerUUID string, people []string) (seen, private []string, err error) {
+	return peopleSeenBy(ctx, askerUUID, people, false)
+}
+
+// PeopleSeenByMember is PeopleSeenBy for an asker the caller already holds as
+// a member now: the request's own account says so (notificationBusiness
+// ActsAsPerson: not a guest, a connected org's person or a bot), so their
+// membership is not read again. Everything else is PeopleSeenBy's rule.
+func PeopleSeenByMember(ctx context.Context, askerUUID string, people []string) (seen, private []string, err error) {
+	return peopleSeenBy(ctx, askerUUID, people, true)
+}
+
+func peopleSeenBy(ctx context.Context, askerUUID string, people []string, member bool) (seen, private []string, err error) {
 	// An asker that names no one (uuid.Nil) sees no one else's times.
 	asker, _ := uuid.Parse(askerUUID)
-	shown, err := stored.busySeenOf(ctx, asker, people)
+	shown, err := stored.busySeen(ctx, asker, people, member)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -228,8 +240,58 @@ type FindTimeInput struct {
 	From            time.Time    `json:"from"`
 	To              time.Time    `json:"to"`
 	Hours           WorkingHours `json:"hours"`
+	// HoursFrom is where Hours came from (HoursAsked, HoursAskedInvalid or
+	// HoursNotGiven), set by the Go caller that made them; no request body
+	// sets it, so a body's hours are HoursAsked.
+	HoursFrom HoursSource `json:"-"`
+	// DefaultHours is the default hours in the request's own location,
+	// Monday to Friday 09:00 to 18:00 there, set by the Go caller that knows
+	// that location (a fixed UTC offset, which Hours can only write in UTC);
+	// no request body sets it. The Availability Engine searches someone whose
+	// saved zone this server can't load (SearchedHours.NoZone) in them, in
+	// place of the default hours in Hours' zone.
+	DefaultHours WorkingHours `json:"-"`
 	// Rooms are rooms the meeting needs: a time one is booked isn't offered.
 	Rooms []string `json:"rooms,omitempty"`
+}
+
+// HoursSource is where the hours searched for someone came from. The
+// Availability Engine says it for the asker (availabilityBusiness.Ranked),
+// and it is all "Find a better time" (business/AI) says about those hours.
+type HoursSource int
+
+const (
+	// HoursAsked is the hours a request gave, used as given: the zero, so
+	// a request body's hours are these.
+	HoursAsked HoursSource = iota
+	// HoursAskedInvalid is the hours a request gave made usable (the
+	// default hour for a start or end that can't be used).
+	HoursAskedInvalid
+	// HoursNotGiven is the default hours for a request that gave none.
+	HoursNotGiven
+	// HoursKept is the person's own saved hours.
+	HoursKept
+	// HoursKeptInvalid is the default hours in the person's zone in place
+	// of saved hours that can't be used (KeptHoursOf); with no hours when
+	// their saved zone is one this server can't load (SearchedHours.NoZone),
+	// which the Availability Engine searches in the default hours where the
+	// request is.
+	HoursKeptInvalid
+	// HoursNone is no hours: any time is in hours.
+	HoursNone
+)
+
+// SearchedHours is the hours searched for someone and where they came from.
+type SearchedHours struct {
+	Hours  WorkingHours
+	Source HoursSource
+}
+
+// NoZone is whether these are saved hours in a zone this server can't load:
+// HoursKeptInvalid with no hours (KeptHoursOf), no zone to put the default
+// hours in.
+func (s SearchedHours) NoZone() bool {
+	return s.Source == HoursKeptInvalid && s.Hours.TZ == ""
 }
 
 // FindTimeResult is the suggested slots and, per person, when they're busy.

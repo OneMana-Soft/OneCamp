@@ -104,7 +104,7 @@ func TestADataMoveTellsNobody(t *testing.T) {
 	// shadow these bodies). octo has no profile there (a 404).
 	fakeGitHub(t, map[string]string{"/repos/acme/quiet-move/issues": string(listed),
 		"/repos/acme/quiet-move/issues/3": string(issue3), "/repos/acme/quiet-move/issues/3/comments": string(comments3)})
-	githubBusiness.StartGitHubImportWorker(ctx)
+	startImportWorker(t)
 	if _, err := githubBusiness.EnqueueImportIssues(ctx, link, w.people["maya"]); err != nil {
 		t.Fatal(err)
 	}

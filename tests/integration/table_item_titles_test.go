@@ -154,6 +154,15 @@ func TestTableItemTitles(t *testing.T) {
 		}
 	})
 
+	t.Run("an agent of Maya's asked by Bo shows only what both may open", func(t *testing.T) {
+		b, err := dataTableBusiness.GetBundle(dataTableBusiness.AlsoFor(w.ctx, bo), tb.Id, maya)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, whole := read(t, b)
+		noSecrets(t, "Maya's agent asked by Bo", whole)
+	})
+
 	t.Run("a guest link shows people's names and no other item", func(t *testing.T) {
 		b, err := dataTableBusiness.GetGuestBundle(w.ctx, tb.Id)
 		if err != nil {

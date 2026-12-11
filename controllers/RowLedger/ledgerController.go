@@ -9,6 +9,7 @@ package controllers
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
@@ -57,6 +58,10 @@ func writeErr(w http.ResponseWriter, err error) {
 		helpers.WriteJSON(w, http.StatusConflict, helpers.Envolope{"msg": conflict.Error(), "row": conflict.Row})
 	case business.IsConflict(err):
 		helpers.WriteJSON(w, http.StatusConflict, helpers.Envolope{"msg": err.Error()})
+	case business.IsBaseDeleted(err):
+		helpers.WriteJSON(w, http.StatusConflict, helpers.Envolope{"msg": business.BaseDeletedWords, "code": "base_deleted"})
+	case business.IsVersionNotFound(err):
+		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "version not found"})
 	default:
 		tableController.WriteErr(w, err)
 	}
@@ -176,6 +181,49 @@ func Redo(w http.ResponseWriter, r *http.Request) {
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": out})
 }
 
+// PutBackRow POST /tables/{id}/rows/{rowId}/restore {change_set, fields?}:
+// the row, or the cells named, back as it was right after that change.
+func PutBackRow(w http.ResponseWriter, r *http.Request) {
+	id, ok := tableID(w, r)
+	if !ok {
+		return
+	}
+	row, ok := idParam(r, "rowId")
+	if !ok {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "invalid row id"})
+		return
+	}
+	var in business.PutBackRowInput
+	if !decode(w, r, &in) {
+		return
+	}
+	out, err := business.PutBackRow(r.Context(), id, row, in, actorFrom(r))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": out})
+}
+
+// PutBackTable POST /tables/{id}/rows/restore-to {at, preview?}: the table's
+// rows back as they were at a time, for those who manage it.
+func PutBackTable(w http.ResponseWriter, r *http.Request) {
+	id, ok := tableID(w, r)
+	if !ok {
+		return
+	}
+	var in business.PutBackTableInput
+	if !decode(w, r, &in) {
+		return
+	}
+	out, err := business.PutBackTable(r.Context(), id, in, actorFrom(r))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": out})
+}
+
 // RowHistory GET /tables/{id}/rows/{rowId}/history?before=: newest first.
 func RowHistory(w http.ResponseWriter, r *http.Request) {
 	id, ok := tableID(w, r)
@@ -238,13 +286,28 @@ func TablesTrash(w http.ResponseWriter, r *http.Request) {
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": out})
 }
 
-// RestoreTable POST /tables/{id}/restore: a deleted table, back.
+// RestoreTable POST /tables/{id}/restore {base_id?}: a deleted table, back
+// into its base, or into the base named (one its restorer may add to). Its
+// base deleted and none named: 409 code base_deleted, in words.
 func RestoreTable(w http.ResponseWriter, r *http.Request) {
 	id, ok := tableID(w, r)
 	if !ok {
 		return
 	}
-	t, err := business.RestoreTable(r.Context(), id, actorFrom(r))
+	var in struct {
+		Base uuid.UUID `json:"base_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "invalid request body"})
+		return
+	}
+	var t any
+	var err error
+	if in.Base == uuid.Nil {
+		t, err = business.RestoreTable(r.Context(), id, actorFrom(r))
+	} else {
+		t, err = business.RestoreTableInto(r.Context(), id, in.Base, actorFrom(r))
+	}
 	if err != nil {
 		writeErr(w, err)
 		return

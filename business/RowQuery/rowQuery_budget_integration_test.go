@@ -28,6 +28,7 @@ import (
 	model "github.com/akashc777/OneCamp/models/postgres/DataTable"
 	"github.com/akashc777/OneCamp/tests/integration"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/lib/pq"
 )
 
@@ -47,40 +48,12 @@ const entriesPerRow = 40
 // through the table, the tuples they read, and the entries read by index.
 type reads struct{ seqScans, seqTuples, indexTuples int64 }
 
-// readsNow is the counts once the collector has heard of every transaction
-// so far: they have held still for a second. A backend reports a
-// transaction's counts up to half a second after it ends, and later on a
-// loaded machine, so a fixed wait could read them early.
+// readsNow is the counts once every transaction so far is in them
+// (integration.SettledTableStats).
 func readsNow(ctx context.Context, t *testing.T) reads {
 	t.Helper()
-	const settled, every, most = time.Second, 100 * time.Millisecond, 20 * time.Second
-	last, since, start := readsOnce(ctx, t), time.Now(), time.Now()
-	for time.Since(since) < settled {
-		if time.Since(start) > most {
-			t.Fatalf("the counts never held still for %v in %v", settled, most)
-		}
-		time.Sleep(every)
-		if r := readsOnce(ctx, t); r != last {
-			last, since = r, time.Now()
-		}
-	}
-	return last
-}
-
-// readsOnce is the counts as the collector has them now.
-func readsOnce(ctx context.Context, t *testing.T) reads {
-	t.Helper()
-	if _, err := postgresInit.DBConn.SqlDB.ExecContext(ctx, `SELECT pg_stat_clear_snapshot()`); err != nil {
-		t.Fatal(err)
-	}
-	var r reads
-	err := postgresInit.DBConn.SqlDB.QueryRowContext(ctx, `SELECT COALESCE(SUM(seq_scan), 0), COALESCE(SUM(seq_tup_read), 0), COALESCE(SUM(idx_tup_read), 0)
-		FROM pg_stat_user_tables t JOIN LATERAL (SELECT SUM(idx_tup_read) AS idx_tup_read FROM pg_stat_user_indexes i WHERE i.relid = t.relid) i ON TRUE
-		WHERE t.relname IN ('data_table_cell_index', 'data_table_rows')`).Scan(&r.seqScans, &r.seqTuples, &r.indexTuples)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return r
+	s := integration.SettledTableStats(ctx, t, "data_table_cell_index", "data_table_rows")
+	return reads{seqScans: s.SeqScans, seqTuples: s.SeqTuples, indexTuples: s.IndexTuples}
 }
 
 // budgetTable is a table of budgetRows deals, filled at once and indexed
@@ -92,14 +65,18 @@ type budgetTable struct {
 	name, amount, due, done, status *model.Field
 }
 
-func newBudgetTable(t *testing.T) budgetTable {
+func newBudgetTable(t *testing.T) budgetTable { return newBudgetTableOf(t, budgetRows, nil) }
+
+// newBudgetTableOf is a budgetTable of rows deals, its statements traced by
+// tr when it isn't nil (postgresInit.ConnectTracedForTest).
+func newBudgetTableOf(t *testing.T, rows int, tr pgx.QueryTracer) budgetTable {
 	t.Helper()
 	env := integration.SetupEnv(t)
 	ctx := context.Background()
-	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
+	if err := postgresInit.ConnectTracedForTest(ctx, env.DSN, tr); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	statementsGetAMinute(t)
+	integration.StatementsGetAMinute(t)
 	integration.SetupDgraph(t)
 	me := uuid.New()
 	if _, err := postgresInit.DBConn.SqlDB.ExecContext(ctx, `INSERT INTO users (id, email_id, username, display_name, created_at, updated_at)
@@ -129,13 +106,13 @@ func newBudgetTable(t *testing.T) budgetTable {
 	}
 	status := add("Status", model.FieldSelect, map[string]interface{}{"options": opts})
 
-	for i := 0; i < budgetRows; i += 500 {
+	for i := 0; i < rows; i += 500 {
 		var sb strings.Builder
 		args := []interface{}{tb.Id}
 		sb.WriteString(`INSERT INTO data_table_rows (id, table_id, "values", position, position_key, row_no, created_by, created_at, updated_at) VALUES `)
 		for j := i; j < i+500; j++ {
 			cells := map[string]interface{}{
-				name.Id.String():   fmt.Sprintf("Deal %05d", (j*7919)%budgetRows),
+				name.Id.String():   fmt.Sprintf("Deal %05d", (j*7919)%rows),
 				amount.Id.String(): float64((j * 104729) % 100000),
 				due.Id.String():    time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, (j*31)%365).Format("2006-01-02"),
 				done.Id.String():   j%3 == 0,
@@ -153,7 +130,7 @@ func newBudgetTable(t *testing.T) budgetTable {
 			t.Fatalf("rows: %v", err)
 		}
 	}
-	if _, err := postgresInit.DBConn.SqlDB.ExecContext(ctx, `UPDATE data_tables SET next_row_no = $2 WHERE id = $1`, tb.Id, budgetRows+1); err != nil {
+	if _, err := postgresInit.DBConn.SqlDB.ExecContext(ctx, `UPDATE data_tables SET next_row_no = $2 WHERE id = $1`, tb.Id, rows+1); err != nil {
 		t.Fatal(err)
 	}
 	// Made whole as the repair sweep makes a table filled at once, which has

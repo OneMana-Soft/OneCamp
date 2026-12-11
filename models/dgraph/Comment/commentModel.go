@@ -245,7 +245,9 @@ func GetDgraphCommentInfoByUUID(ctx context.Context, query string, variables map
 	}
 
 	if len(commentsInfo.CommentInfo) == 0 {
-		err = errors.New("failed to get dgraph user")
+		// Found nothing: helpers.ErrNotFound, which a caller can answer as
+		// a 404 rather than as the graph not answering.
+		err = helpers.NotFound("failed to get dgraph user")
 		helpers.LogErrorWithContext(ctx,
 			"models/GetDgraphCommentInfoByUUID failed to get dgraph post")
 
@@ -257,7 +259,9 @@ func GetDgraphCommentInfoByUUID(ctx context.Context, query string, variables map
 		return nil, err
 	}
 	if dgraphUser.Task != nil && dgraphUser.Task.Hidden {
-		return nil, errors.New("failed to get dgraph user")
+		// The same answer as a comment that isn't there (helpers.NotFound,
+		// above): a fault's 503 here would tell the reader it exists.
+		return nil, helpers.NotFound("failed to get dgraph user")
 	}
 	return
 }

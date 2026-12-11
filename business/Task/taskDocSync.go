@@ -145,7 +145,9 @@ func TodoToTask(ctx context.Context, user *model.UserInfo, docUUID, projectUUID,
 }
 
 // SetTodoDone is a tick (done) or an untick in a doc, made to the task its
-// to-do stands for: done, or back to To do.
+// to-do stands for: done, or back to To do. A status change, so it asks what
+// the task's panel asks of one (NeedSetStatus: its assignee's own-task right
+// included, P1-A).
 func SetTodoDone(ctx context.Context, user *model.UserInfo, docUUID, taskUUID string, done bool) error {
 	doc, err := uuid.Parse(docUUID)
 	if err != nil {
@@ -176,7 +178,7 @@ func SetTodoDone(ctx context.Context, user *model.UserInfo, docUUID, taskUUID st
 	if err != nil {
 		return err
 	}
-	if err := s.CheckTask(workAccess.NeedEditTask, f); err != nil {
+	if err := s.CheckTaskOn(ctx, workAccess.NeedSetStatus, f, info.Uuid); err != nil {
 		return err
 	}
 	status := dgraphStruct.TASK_STATUS_TODO

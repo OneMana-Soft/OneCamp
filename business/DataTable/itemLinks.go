@@ -28,8 +28,9 @@ package business
 //
 // An item the reader can't open, that's gone, or that's past what one read
 // names comes back {id, type, hidden: true}, so the web keeps it when it
-// writes the cell back. A guest's read names people, without their ids,
-// which are members', and leaves every other item out.
+// writes the cell back. An agent asked by someone else names an item only
+// when both of them can open it (AlsoFor). A guest's read names people,
+// without their ids, which are members', and leaves every other item out.
 
 import (
 	"context"
@@ -244,6 +245,9 @@ func nameItems(ctx context.Context, wanted []fieldTypes.ItemRef) itemNames {
 		byKind[r.Type] = append(byKind[r.Type], r.ID)
 	}
 	readers := []*itemReader{{uuid: a.UserID.String()}}
+	if also, ok := ctx.Value(alsoKey{}).(Actor); ok {
+		readers = append(readers, &itemReader{uuid: also.UserID.String()})
+	}
 	for kind, ids := range byKind {
 		askers := readers
 		if kind == fieldTypes.ItemUser {

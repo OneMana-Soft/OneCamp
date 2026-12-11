@@ -55,19 +55,3 @@ func Departed(ctx context.Context, id uuid.UUID) (*Person, error) {
 	}
 	return &p, nil
 }
-
-// ActiveMember reports whether id is someone in the workspace now: not
-// deactivated, not a bot, not an outside person. Who a handover may go to.
-func ActiveMember(ctx context.Context, id uuid.UUID) (bool, string, error) {
-	const q = `SELECT email_id FROM users
-		WHERE id = $1 AND deleted_at IS NULL AND is_bot = false AND is_external = false`
-	email, found, err := pgexec.QueryOne(ctx, q, func(r pgexec.Row) (string, error) {
-		var e string
-		return e, r.Scan(&e)
-	}, id)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx, "models/Departed/ActiveMember err: %+v", err)
-		return false, "", err
-	}
-	return found, email, nil
-}

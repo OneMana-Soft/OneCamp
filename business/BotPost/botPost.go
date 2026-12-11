@@ -21,11 +21,13 @@ import (
 
 	commandAdapter "github.com/akashc777/OneCamp/adapter/Command"
 	commentBusiness "github.com/akashc777/OneCamp/business/Comment"
+	linkPreviewBusiness "github.com/akashc777/OneCamp/business/LinkPreview"
 	mqttBusiness "github.com/akashc777/OneCamp/business/Mqtt"
 	refsBusiness "github.com/akashc777/OneCamp/business/Refs"
 	userBusiness "github.com/akashc777/OneCamp/business/User"
 	channelDomain "github.com/akashc777/OneCamp/domain/Channel"
 	commentDomain "github.com/akashc777/OneCamp/domain/Comment"
+	messageDomain "github.com/akashc777/OneCamp/domain/Message"
 	postDomain "github.com/akashc777/OneCamp/domain/Post"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/mqttInit"
@@ -348,6 +350,7 @@ func editCommentAsBot(ctx context.Context, postUUID, commentUUID uuid.UUID, text
 
 	now := helpers.CreateTimeOrNow(ctx)
 	formatted := badgeHTML(trimmed, "")
+	formatted = linkPreviewBusiness.KeepOff(ctx, messageDomain.CommentText, commentUUID, formatted)
 
 	// 1. Postgres updated_at bump.
 	if err := commentDomain.UpdateCommentByUUID(ctx, commentUUID, now); err != nil {

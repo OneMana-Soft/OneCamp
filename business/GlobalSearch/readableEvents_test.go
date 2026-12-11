@@ -15,6 +15,7 @@ import (
 	recordingDomain "github.com/akashc777/OneCamp/domain/Recording"
 	openSearchStruct "github.com/akashc777/OneCamp/models/openSearch"
 	opensearchModels "github.com/akashc777/OneCamp/models/openSearch/GlobalSearch"
+	"github.com/akashc777/OneCamp/tests/integration"
 	"github.com/google/uuid"
 )
 
@@ -37,7 +38,9 @@ func TestMain(m *testing.M) {
 	transcriptHomesOf = func(context.Context, []string, []string) (map[string]recordingDomain.TranscriptHome, error) {
 		return nil, nil
 	}
-	os.Exit(m.Run())
+	// integration.Main is m.Run() in a unit build; in the integration build it
+	// also stops the servers this package's integration tests started.
+	os.Exit(integration.Main(m))
 }
 
 func eventHit(id string) *openSearchStruct.GlobalSearchOpenSearchResp {

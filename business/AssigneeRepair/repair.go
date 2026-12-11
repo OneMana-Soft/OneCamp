@@ -122,7 +122,7 @@ var (
 	adminsOf        = projectDomain.AdminsOf
 	activeUsers     = userDomain.GetActiveUsersByUUIDsForNotification
 	workspaceAdmins = func(ctx context.Context) ([]*userModel.User, error) {
-		users, _, err := userDomain.GetAllAdminUsers(ctx, 0, 200)
+		users, _, err := userDomain.GetAllAdminUsers(ctx, userDomain.LiveAdmins, 0, 200)
 		return users, err
 	}
 	tell         = notificationBusiness.Tell

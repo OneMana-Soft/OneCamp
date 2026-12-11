@@ -24,6 +24,25 @@ const (
 	failureTTL = 10 * time.Minute
 )
 
+// Every fetch a preview makes, its page, its oEmbed answer and its pictures,
+// is bounded the same way whatever asked for it (a doc's bookmark, a
+// project's link or a message's card, chat P4): the web's own ports, here and
+// at every redirect, at most three redirects, safefetch's 5 s, and a small
+// body. A message's link is anyone's to paste, so these are its limits too.
+const (
+	// pageMaxBytes is how much of a page is read: its <head> is near the top.
+	pageMaxBytes = 1 << 20
+	// oembedMaxBytes is how much of an oEmbed answer is read.
+	oembedMaxBytes = 64 << 10
+	// maxRedirects is how many redirects a preview's fetch follows.
+	maxRedirects = 3
+)
+
+// fetchOptions are a preview fetch's bounds (above), with what it accepts.
+func fetchOptions(maxBytes int64, accept string) safefetch.Options {
+	return safefetch.Options{MaxBytes: maxBytes, Timeout: safefetch.DefaultTimeout, MaxRedirects: maxRedirects, WebPortsOnly: true, Accept: accept}
+}
+
 // signInHosts are where a private page sends a visitor who isn't signed in:
 // a preview of one would be the sign-in page's.
 var signInHosts = map[string]bool{
@@ -84,7 +103,7 @@ func Unfurl(ctx context.Context, rawURL string, budget func() error) (Card, erro
 func read(ctx context.Context, u *url.URL) Card {
 	card := Card{URL: u.String()}
 	if p, ok := providerFor(u); ok {
-		if res, err := fetch(ctx, p.oembedURL(u.String()), safefetch.Options{Accept: "application/json"}); err == nil && res.Status == http.StatusOK && !res.Truncated {
+		if res, err := fetch(ctx, p.oembedURL(u.String()), fetchOptions(oembedMaxBytes, "application/json")); err == nil && res.Status == http.StatusOK && !res.Truncated {
 			if readOEmbed(res.Body, p, &card) {
 				card.Provider, card.Fetched = p.id, true
 				card.IconURL = p.icon
@@ -96,7 +115,7 @@ func read(ctx context.Context, u *url.URL) Card {
 		card = Card{URL: u.String()}
 	}
 
-	res, err := fetch(ctx, u.String(), safefetch.Options{Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5"})
+	res, err := fetch(ctx, u.String(), fetchOptions(pageMaxBytes, "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5"))
 	if err != nil {
 		card.Reason = reasonFor(ctx, err)
 		helpers.LogInfoWithContext(ctx, "business/Unfurl: %s wasn't previewed (%s): %v", u.Host, card.Reason, err)
@@ -122,7 +141,7 @@ func read(ctx context.Context, u *url.URL) Card {
 	// A page with nothing to say may point at its own oEmbed answer.
 	if card.Title == "" && meta.oembed != "" {
 		if href := absURL(res.URL, meta.oembed); href != "" {
-			if o, err := fetch(ctx, href, safefetch.Options{Accept: "application/json"}); err == nil && o.Status == http.StatusOK && !o.Truncated {
+			if o, err := fetch(ctx, href, fetchOptions(oembedMaxBytes, "application/json")); err == nil && o.Status == http.StatusOK && !o.Truncated {
 				var fromOEmbed Card
 				if readOEmbed(o.Body, provider{}, &fromOEmbed) {
 					card.Title = fromOEmbed.Title
@@ -145,10 +164,16 @@ func read(ctx context.Context, u *url.URL) Card {
 // ask for a preview find out which names the server's own DNS knows
 // (db.corp.example) by trying them. A link that is plainly inside (an address,
 // localhost, *.internal) is refused before anything is looked up, and says so.
+// A port other than 80 or 443, and too many redirects, say what they are: the
+// host may well be a public one.
 func reasonFor(ctx context.Context, err error) string {
 	switch {
 	case errors.Is(err, safefetch.ErrResolvesInside):
 		return ReasonUnreachable
+	case errors.Is(err, safefetch.ErrPort):
+		return ReasonPort
+	case errors.Is(err, safefetch.ErrRedirects):
+		return ReasonRedirects
 	case safefetch.Refused(err):
 		return ReasonBlocked
 	case errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil:

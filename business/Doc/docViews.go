@@ -17,7 +17,9 @@ import (
 	auditModels "github.com/akashc777/OneCamp/models/postgres/AdminAudit"
 )
 
-// RecordDocView records (deduplicated, throttled) that a user opened the doc.
+// RecordDocView is a user opening the doc: once they may read it, their
+// notices about it are read and the view recorded (deduplicated, throttled):
+// resourceView Opened.
 func RecordDocView(ctx context.Context, docUUID, userUID, userUUID string) error {
 	doc, err := domain.GetBasicDgraphDocByUUID(ctx, docUUID, userUID)
 	if err != nil {
@@ -32,7 +34,7 @@ func RecordDocView(ctx context.Context, docUUID, userUID, userUUID string) error
 	if !CanRead(doc, userUUID) {
 		return errors.New("unauthorized")
 	}
-	return resourceViewBusiness.RecordView(ctx, resourceViewBusiness.ResourceDoc, docUUID, userUUID)
+	return resourceViewBusiness.Opened(ctx, resourceViewBusiness.ResourceDoc, docUUID, userUUID)
 }
 
 // ListDocViewers returns one page of the doc's distinct viewers (most-recent
@@ -48,8 +50,8 @@ func ListDocViewers(ctx context.Context, docUUID, userUID string, limit, offset 
 	if IsDeleted(doc) {
 		return nil, goneFor(CouldEdit(doc, userUID))
 	}
-	if !CanEdit(doc, userUID) {
-		return nil, errors.New("unauthorized")
+	if err := editorsOnly(doc, userUID); err != nil {
+		return nil, err
 	}
 	return resourceViewBusiness.ListViewersResolved(ctx, resourceViewBusiness.ResourceDoc, docUUID, limit, offset)
 }
@@ -113,8 +115,8 @@ func DocInsights(ctx context.Context, docUUID, userUID string) (*DocInsightsView
 	if IsDeleted(doc) {
 		return nil, goneFor(CouldEdit(doc, userUID))
 	}
-	if !CanEdit(doc, userUID) {
-		return nil, errors.New("unauthorized")
+	if err := editorsOnly(doc, userUID); err != nil {
+		return nil, err
 	}
 	views, err := insightsOf(ctx, resourceViewBusiness.ResourceDoc, docUUID)
 	if err != nil {

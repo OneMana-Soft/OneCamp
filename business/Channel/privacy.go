@@ -22,12 +22,19 @@ const (
 	PrivacyClosed                  // public to private
 )
 
+// IsPrivate says whether channel is private. A channel whose privacy didn't
+// load, or a node written without it (the app writes it on every channel it
+// makes), is taken as private: unknown privacy never reads as public. Pure.
+func IsPrivate(channel *dgraphStruct.DgraphChannel) bool {
+	return channel == nil || channel.IsPrivate == nil || *channel.IsPrivate
+}
+
 // PrivacyChangeOf is what an update asking for private (the requested value)
 // does to channel, as it stands. An archive keeps the channel's privacy as it
 // is asked to be, and is no change of it. A channel whose privacy didn't load
 // is taken as private, so opening it is asked of an admin. Pure.
 func PrivacyChangeOf(channel *dgraphStruct.DgraphChannel, private bool) PrivacyChange {
-	wasPrivate := channel == nil || channel.IsPrivate == nil || *channel.IsPrivate
+	wasPrivate := IsPrivate(channel)
 	switch {
 	case wasPrivate && !private:
 		return PrivacyOpened

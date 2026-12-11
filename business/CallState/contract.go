@@ -117,7 +117,11 @@ type Recording struct {
 	StartedBy string     `json:"started_by,omitempty"`
 	StartedAt time.Time  `json:"started_at"`
 	EndedAt   *time.Time `json:"ended_at,omitempty"`
-	Status    string     `json:"status"`
+	// Status is "recording" while it runs (no ended_at); how it ended once
+	// it has: "ready", "failed" or "empty" (business/Recording's statuses);
+	// or "unknown": its end never reached the server; it ended no later than
+	// the call, and ended_at is the call's end.
+	Status string `json:"status"`
 }
 
 // QA is a call's Q&A settings (calls package A): whether people may ask,

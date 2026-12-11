@@ -49,6 +49,16 @@ func (exportOff) IntIn(_ context.Context, p policyBusiness.IntPolicy, _ policyBu
 func (exportOff) ChoiceIn(_ context.Context, p policyBusiness.ChoicePolicy, _ policyBusiness.Scope) string {
 	return p.Default
 }
+func (exportOff) ChoicesIn(_ context.Context, ps []policyBusiness.ChoicePolicy, _ string, ids []string) map[string]map[string]string {
+	out := make(map[string]map[string]string, len(ids))
+	for _, id := range ids {
+		out[id] = make(map[string]string, len(ps))
+		for _, p := range ps {
+			out[id][p.Key] = p.Default
+		}
+	}
+	return out
+}
 func (exportOff) Require(policyBusiness.BoolPolicy) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

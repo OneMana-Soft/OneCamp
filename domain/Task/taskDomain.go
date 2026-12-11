@@ -21,6 +21,7 @@ import (
 	OpenSearchBulkModels "github.com/akashc777/OneCamp/models/openSearch/Bulk"
 	OpenSearchModels "github.com/akashc777/OneCamp/models/openSearch/Task"
 	githubLinkModel "github.com/akashc777/OneCamp/models/postgres/GitHubLink"
+	softDelete "github.com/akashc777/OneCamp/models/postgres/SoftDelete"
 	models "github.com/akashc777/OneCamp/models/postgres/Task"
 	taskKeyModel "github.com/akashc777/OneCamp/models/postgres/TaskKey"
 	"github.com/akashc777/OneCamp/models/taskread"
@@ -1161,9 +1162,12 @@ func FindTasksByGitHubPRURLs(ctx context.Context, urls []string) (map[string]str
 	return res, nil
 }
 
-// GetTaskLastSyncedAtByIssueURL returns the last sync time for a task by issue URL.
+// GetTaskLastSyncedAtByIssueURL returns the latest sync among the live tasks
+// linked to the issue, which the issue event compares with its own time to
+// skip the sync's own echo. A deleted task's sync is no longer ours to echo.
 func GetTaskLastSyncedAtByIssueURL(ctx context.Context, issueURL string) (*time.Time, error) {
-	query := `SELECT github_last_synced_at FROM tasks WHERE github_issue_url = $1 LIMIT 1`
+	query := `SELECT t.github_last_synced_at FROM tasks t WHERE t.github_issue_url = $1 AND ` + softDelete.Live("t") + `
+		ORDER BY t.github_last_synced_at DESC NULLS LAST LIMIT 1`
 	lastSyncedAt, err := models.GetTaskLastSyncedAtByIssueURL(ctx, query, issueURL)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "domain/GetTaskLastSyncedAtByIssueURL Failed err: %+v", err)
@@ -1172,9 +1176,11 @@ func GetTaskLastSyncedAtByIssueURL(ctx context.Context, issueURL string) (*time.
 	return lastSyncedAt, nil
 }
 
-// GetTaskLastSyncedAtByPRURL returns the last sync time for a task by PR URL.
+// GetTaskLastSyncedAtByPRURL returns the latest sync among the live tasks
+// linked to the pull request (as GetTaskLastSyncedAtByIssueURL).
 func GetTaskLastSyncedAtByPRURL(ctx context.Context, prURL string) (*time.Time, error) {
-	query := `SELECT github_last_synced_at FROM tasks WHERE github_pr_url = $1 LIMIT 1`
+	query := `SELECT t.github_last_synced_at FROM tasks t WHERE t.github_pr_url = $1 AND ` + softDelete.Live("t") + `
+		ORDER BY t.github_last_synced_at DESC NULLS LAST LIMIT 1`
 	lastSyncedAt, err := models.GetTaskLastSyncedAtByPRURL(ctx, query, prURL)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "domain/GetTaskLastSyncedAtByPRURL Failed err: %+v", err)

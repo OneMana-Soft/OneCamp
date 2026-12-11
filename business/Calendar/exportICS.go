@@ -50,7 +50,7 @@ func (s *service) Export(ctx context.Context, who *model.UserInfo, to io.Writer)
 	}
 	// A subscribed calendar's events are its address's, not the person's.
 	rows = slices.DeleteFunc(rows, func(e *models.Event) bool { return e.Source == sourceSubscribed })
-	each, err := s.icsOf(ctx, me, rows)
+	each, err := s.icsOf(ctx, icsForReader(me), rows)
 	if err != nil {
 		return 0, err
 	}
@@ -62,12 +62,43 @@ func (s *service) Export(ctx context.Context, who *model.UserInfo, to io.Writer)
 	return len(rows), err
 }
 
+// icsAudience is who an iCalendar write is for: a person reading it
+// (icsForReader), or a retention hold's compliance record
+// (icsForCompliance). The zero audience is a reader path with no reader,
+// which lists no guests: no zero value means "every guest".
+type icsAudience struct {
+	reader     uuid.UUID
+	compliance bool
+}
+
+// icsForReader is a write for reader: an export, a feed, CalDAV or a push
+// to their own Google calendar.
+func icsForReader(reader uuid.UUID) icsAudience { return icsAudience{reader: reader} }
+
+// icsForCompliance is a retention hold's record of what its people's events
+// were. Only the hold's export (heldExport) writes for it.
+func icsForCompliance() icsAudience { return icsAudience{compliance: true} }
+
+// guestsOf is the guests of e the audience's write lists: every one on the
+// compliance record, none on a reader path with no reader, and otherwise
+// those the web shows the reader (guestsShown).
+func (a icsAudience) guestsOf(e *models.Event, all []models.Attendee) []models.Attendee {
+	switch {
+	case a.compliance:
+		return all
+	case a.reader == uuid.Nil:
+		return nil
+	}
+	return guestsShown(e, all, a.reader)
+}
+
 // icsOf is each row (a series or a single event) as the codec's events, as
-// reader sees them: a series with its skipped, added and changed instances,
-// titled as reader reads them (titleOf), notes in full, every guest with
-// their answer, reader's own reminders as alarms, and where it's joined. An
-// export, a feed and two-way sync all write events through it.
-func (s *service) icsOf(ctx context.Context, reader uuid.UUID, rows []*models.Event) ([][]ICS.Event, error) {
+// its audience sees them: a series with its skipped, added and changed
+// instances, titled as the reader reads them (titleOf), notes in full, the
+// guests the audience is shown (guestsOf) with their answers, the reader's
+// own reminders as alarms, and where it's joined. An export, a feed,
+// two-way sync and a hold's export all write events through it.
+func (s *service) icsOf(ctx context.Context, to icsAudience, rows []*models.Event) ([][]ICS.Event, error) {
 	var series, ids []uuid.UUID
 	for _, e := range rows {
 		ids = append(ids, e.ID)
@@ -79,19 +110,35 @@ func (s *service) icsOf(ctx context.Context, reader uuid.UUID, rows []*models.Ev
 	if err != nil {
 		return nil, err
 	}
+	guests, err := s.store.attendees(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	return s.icsFrom(ctx, to, rows, overrides, guests, true)
+}
+
+// icsFrom is icsOf over the rows' instances (overrides) and guests already
+// read. The reader's reminders are read as alarms only withAlarms: a CalDAV
+// app keeps its own, so CalDAV reads none. An instance lists its series'
+// guests, as the audience is shown them.
+func (s *service) icsFrom(ctx context.Context, to icsAudience, rows, overrides []*models.Event, guests map[uuid.UUID][]models.Attendee, withAlarms bool) ([][]ICS.Event, error) {
+	reader := to.reader
 	bySeries := map[uuid.UUID][]*models.Event{}
 	for _, o := range overrides {
 		if o.SeriesID != nil {
 			bySeries[*o.SeriesID] = append(bySeries[*o.SeriesID], o)
 		}
 	}
-	guests, err := s.store.attendees(ctx, ids)
-	if err != nil {
-		return nil, err
-	}
-	reminders, err := s.rem.remindersFor(ctx, reader, ids)
-	if err != nil {
-		return nil, err
+	reminders := map[uuid.UUID][]int{}
+	if withAlarms {
+		ids := make([]uuid.UUID, 0, len(rows))
+		for _, e := range rows {
+			ids = append(ids, e.ID)
+		}
+		var err error
+		if reminders, err = s.rem.remindersFor(ctx, reader, ids); err != nil {
+			return nil, err
+		}
 	}
 	people, err := s.peopleNamed(ctx, rows, guests)
 	if err != nil {
@@ -101,12 +148,12 @@ func (s *service) icsOf(ctx context.Context, reader uuid.UUID, rows []*models.Ev
 	now := s.now()
 	out := make([][]ICS.Event, 0, len(rows))
 	for _, e := range rows {
-		attendees := exportedGuests(guests[e.ID], people)
+		shown := to.guestsOf(e, guests[e.ID])
 		alarms := alarmsOf(reminders[e.ID])
 		organiser := addressOfPerson(e.CreatedBy, people)
 		base := func(row *models.Event) ICS.Event {
 			ev := ICS.Event{UID: exportedUID(e.ICalUID), Sequence: row.Sequence, Stamp: now, Summary: title(row),
-				Description: notesAsText(row), Location: row.Location, Organizer: organiser, Attendees: attendees,
+				Description: notesAsText(row), Location: row.Location, Organizer: organiser, Attendees: exportedGuests(standingAnswers(row, shown), people),
 				Transparent: row.Transparency == transparencyTransparent, Class: classOf(row.Visibility), Alarms: alarms, Conference: callLinkIn(notesAsText(row))}
 			if row.Status == statusCancelled {
 				ev.Status = "CANCELLED"

@@ -11,12 +11,52 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
+	"github.com/akashc777/OneCamp/models/pgexec"
 	"github.com/akashc777/OneCamp/models/taskread"
 )
+
+// A statement through the server's pool waits out a stall that a loaded run
+// puts in its way. Production gives a statement 3 s (ConnectPostgres's
+// dbTimeout); at load ~20 the thread-reply test ran past it, "timeout: context
+// deadline exceeded", and passed alone (V-1322). A test checks what the code
+// does, never how fast a shared machine runs it. A table held for 4 s stands
+// in for the stall.
+func TestAStatementOfTheServersPoolWaitsOutALoadedRunsStall(t *testing.T) {
+	env := ConnectServerPostgres(t)
+	ctx := context.Background()
+	tx, err := env.PG.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE users IN ACCESS EXCLUSIVE MODE`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("hold the table: %v", err)
+	}
+	const stall = 4 * time.Second
+	released := make(chan error, 1)
+	go func() {
+		time.Sleep(stall)
+		released <- tx.Commit()
+	}()
+
+	start := time.Now()
+	_, err = pgexec.Scalar[int64](ctx, `SELECT count(*) FROM users`)
+	waited := time.Since(start)
+	if rerr := <-released; rerr != nil {
+		t.Fatalf("release the table: %v", rerr)
+	}
+	if err != nil {
+		t.Fatalf("a statement of the server's pool behind a %v stall failed after %v: %v", stall, waited.Round(time.Millisecond), err)
+	}
+	if waited < stall/2 {
+		t.Fatalf("the statement took %v, so the held table never stalled it: this test proves nothing", waited.Round(time.Millisecond))
+	}
+}
 
 func TestAReadWithoutConnectingPostgresSaysSo(t *testing.T) {
 	for _, before := range []struct {

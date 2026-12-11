@@ -95,20 +95,21 @@ func TestRevokingChannelAccessInvalidatesTheCache(t *testing.T) {
 	}
 }
 
-// Taking a channel, project or team from someone must drop their cached
-// profile too.
+// Taking a channel, project, team or group from someone must drop their
+// cached profile too.
 //
 // The person's graph profile (user:dgraph) is cached for an hour and lists
-// their channels, projects and teams. Every request reads it through the auth
+// their channels, projects, teams and groups. Every request reads it through the auth
 // middleware, and global search, the AI's reach and command delivery are
 // scoped by those lists. No revoke path dropped it, so someone removed from a
 // private channel kept searching it for up to an hour. Same walk as above, for
 // the same reason: the next revoke path is the one that will forget.
 func TestRevokingMembershipInvalidatesTheMembersProfile(t *testing.T) {
-	// The domain writes that take a channel, project or team from someone.
-	// They're handed graph uids and the cache is keyed on the person's uuid,
-	// so again the duty lands on the caller.
-	revokes := regexp.MustCompile(`domain\.(?:DeleteChannelMemberEdge|RemoveMemberFromProject|DeleteTeamMemberEdge)\(`)
+	// The domain writes that take a channel, project, team or group from
+	// someone. They're handed graph uids and the cache is keyed on the
+	// person's uuid, so again the duty lands on the caller. Leaving a group
+	// calls chatDomain.LeaveGroup through its test seam, leaveGroupNode.
+	revokes := regexp.MustCompile(`domain\.(?:DeleteChannelMemberEdge|RemoveMemberFromProject|DeleteTeamMemberEdge|LeaveGroup)\(|\bleaveGroupNode\(`)
 	purges := "InvalidateUserMemberships"
 	exempt := map[string]string{
 		"RemoveChannelBotMemberEdge": "an agent's bot principal holds no session and searches " +
@@ -120,7 +121,7 @@ func TestRevokingMembershipInvalidatesTheMembersProfile(t *testing.T) {
 			continue
 		}
 		if !strings.Contains(s.body, purges) {
-			t.Errorf("%s: %s takes a channel, project or team from someone without calling %s.\n"+
+			t.Errorf("%s: %s takes a channel, project, team or group from someone without calling %s.\n"+
 				"Until their cached profile is dropped, search and every other reader of it "+
 				"still covers what they were removed from, for up to the hour it's kept.",
 				s.path, s.name, purges)

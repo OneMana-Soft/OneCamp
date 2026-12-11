@@ -556,7 +556,7 @@ func GenericOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	// the check off via OIDC_REQUIRE_VERIFIED_EMAIL=false (some private IdPs
 	// don't emit the claim).
 	if cfg.RequireVerifiedEmail && !helpers.TrueClaim(claims.EmailVerified) {
-		helpers.LogErrorWithContext(ctx, "controllers/GenericOIDCCallback rejecting unverified email %q", email)
+		helpers.LogErrorWithContext(ctx, "controllers/GenericOIDCCallback rejecting unverified email %s", helpers.AddressTag(email))
 		http.Redirect(w, r, authService.SignInErrorURL("oidc_email_unverified", "Your IdP reports this email as unverified"), http.StatusFound)
 		return
 	}
@@ -703,7 +703,7 @@ func syncSSOAdmin(ctx context.Context, email string, isSSOManaged, currentlyAdmi
 func recordDirectoryAdmin(ctx context.Context, action, summary, email string, groups []string) {
 	if err := adminAuditBusiness.RecordForPrincipal(ctx, nil, "", adminAuditBusiness.ActorSystem, action,
 		adminAuditBusiness.CategorySecurity, summary, map[string]interface{}{"email": email, "groups": groups}); err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/syncSSOAdmin %s for %s wasn't written to the audit log: %v", action, email, err)
+		helpers.LogErrorWithContext(ctx, "controllers/syncSSOAdmin %s for %s wasn't written to the audit log: %v", action, helpers.AddressTag(email), err)
 	}
 }
 

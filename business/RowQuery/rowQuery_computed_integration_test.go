@@ -145,7 +145,7 @@ func TestComputedFieldsSortAndFilterAt100k(t *testing.T) {
 	if err := postgresInit.ConnectPostgres(ctx, env.DSN); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	statementsGetAMinute(t)
+	integration.StatementsGetAMinute(t)
 	integration.SetupDgraph(t)
 	// The planner knows the tables filled at once only as they are counted
 	// below, whenever the autovacuum looks.

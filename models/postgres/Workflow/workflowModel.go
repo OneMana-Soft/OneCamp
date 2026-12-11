@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	workflowDomain "github.com/akashc777/OneCamp/domain/Workflow"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	"github.com/google/uuid"
@@ -49,6 +50,12 @@ const (
 	// TriggerTaskArrived fires when work comes to wait in a project's triage
 	// (business/Triage task.arrived), with the door it came in by (source).
 	TriggerTaskArrived = "task_arrived"
+	// TriggerRowCreated fires when a row is made in a table's rule's table
+	// (trigger_config source narrows how it was made: "form" or "person").
+	TriggerRowCreated = "row_created"
+	// TriggerRowChanged fires when a row's cells change in a table's rule's
+	// table (trigger_config fields narrows which fields count).
+	TriggerRowChanged = "row_changed"
 )
 
 // ValidTriggerType reports whether t is a supported trigger kind (mirrors the
@@ -58,7 +65,8 @@ func ValidTriggerType(t string) bool {
 	case TriggerMessagePosted, TriggerReactionAdded, TriggerUserJoinedChannel,
 		TriggerTaskCreated, TriggerTaskStatusChanged, TriggerMeetingEnded,
 		TriggerTaskAssigned, TriggerTaskFieldChanged,
-		TriggerSchedule, TriggerTaskDueSoon, TriggerTaskOverdue, TriggerFormSubmitted, TriggerApprovalDecided, TriggerTaskArrived:
+		TriggerSchedule, TriggerTaskDueSoon, TriggerTaskOverdue, TriggerFormSubmitted, TriggerApprovalDecided, TriggerTaskArrived,
+		TriggerRowCreated, TriggerRowChanged:
 		return true
 	default:
 		return false
@@ -87,6 +95,8 @@ type Workflow struct {
 	Actions       string     `json:"actions"` // raw JSON array
 	// A project rule's project; nil for a workspace workflow.
 	ProjectId *uuid.UUID `json:"project_id,omitempty"`
+	// A table rule's table; nil for every other rule.
+	TableId *uuid.UUID `json:"table_id,omitempty"`
 	// Raw JSON: {"match":"all|any","items":[{field,op,value}]}.
 	Conditions string `json:"conditions"`
 	// Raw JSON array: what runs when the conditions don't hold.
@@ -104,13 +114,12 @@ type scanner interface {
 	Scan(dest ...any) error
 }
 
-const selectColumns = `id, name, is_active, created_by, trigger_type, trigger_config,
-	bot_name, channel_id, keywords, match_type, actions, run_count, last_run_at,
-	last_error, created_at, updated_at, deleted_at, project_id, conditions, else_actions, paused_reason`
+// selectColumns is a rule's columns: the one list, in domain/Workflow.
+const selectColumns = workflowDomain.RuleColumns
 
 func scanWorkflow(s scanner) (*Workflow, error) {
 	var w Workflow
-	var channelId, projectId uuid.NullUUID
+	var channelId, projectId, tableId uuid.NullUUID
 	var botName, lastError, paused sql.NullString
 	var lastRunAt, deletedAt sql.NullTime
 
@@ -136,12 +145,16 @@ func scanWorkflow(s scanner) (*Workflow, error) {
 		&w.Conditions,
 		&w.ElseActions,
 		&paused,
+		&tableId,
 	)
 	if err != nil {
 		return nil, err
 	}
 	if projectId.Valid {
 		w.ProjectId = &projectId.UUID
+	}
+	if tableId.Valid {
+		w.TableId = &tableId.UUID
 	}
 	if paused.Valid {
 		w.PausedReason = &paused.String
@@ -177,6 +190,7 @@ type Fields struct {
 	MatchType         string
 	ActionsJSON       string
 	ProjectId         *uuid.UUID
+	TableId           *uuid.UUID
 	ConditionsJSON    string
 	ElseActionsJSON   string
 }
@@ -203,9 +217,9 @@ func CreateWorkflow(ctx context.Context, createdBy uuid.UUID, f Fields) (uuid.UU
 
 	f.defaults()
 	id := uuid.New()
-	const q = `INSERT INTO workflows (id, name, created_by, trigger_type, trigger_config, bot_name, channel_id, keywords, match_type, actions, is_active, project_id, conditions, else_actions)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`
-	_, err := postgresInit.DBConn.SqlDB.ExecContext(dbctx, q, id, f.Name, createdBy, f.TriggerType, f.TriggerConfigJSON, f.BotName, f.ChannelId, f.KeywordsJSON, f.MatchType, f.ActionsJSON, f.IsActive, f.ProjectId, f.ConditionsJSON, f.ElseActionsJSON)
+	const q = `INSERT INTO workflows (id, name, created_by, trigger_type, trigger_config, bot_name, channel_id, keywords, match_type, actions, is_active, project_id, conditions, else_actions, table_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`
+	_, err := postgresInit.DBConn.SqlDB.ExecContext(dbctx, q, id, f.Name, createdBy, f.TriggerType, f.TriggerConfigJSON, f.BotName, f.ChannelId, f.KeywordsJSON, f.MatchType, f.ActionsJSON, f.IsActive, f.ProjectId, f.ConditionsJSON, f.ElseActionsJSON, f.TableId)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "models/CreateWorkflow Failed to insert workflow err: %+v", err)
 		return uuid.Nil, err
@@ -300,7 +314,7 @@ func ListWorkflows(ctx context.Context) ([]*Workflow, error) {
 	dbctx, cancel := context.WithTimeout(ctx, postgresInit.DBConn.DBTimeout)
 	defer cancel()
 
-	q := `SELECT ` + selectColumns + ` FROM workflows WHERE deleted_at IS NULL AND project_id IS NULL ORDER BY created_at DESC LIMIT 1000`
+	q := `SELECT ` + selectColumns + ` FROM workflows WHERE deleted_at IS NULL AND project_id IS NULL AND table_id IS NULL ORDER BY created_at DESC LIMIT 1000`
 	rows, err := postgresInit.DBConn.SqlDB.QueryContext(dbctx, q)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "models/ListWorkflows Failed err: %+v", err)
@@ -327,7 +341,7 @@ func ListWorkflowsByCreator(ctx context.Context, createdBy uuid.UUID) ([]*Workfl
 	dbctx, cancel := context.WithTimeout(ctx, postgresInit.DBConn.DBTimeout)
 	defer cancel()
 
-	q := `SELECT ` + selectColumns + ` FROM workflows WHERE deleted_at IS NULL AND project_id IS NULL AND created_by=$1 ORDER BY created_at DESC LIMIT 1000`
+	q := `SELECT ` + selectColumns + ` FROM workflows WHERE deleted_at IS NULL AND project_id IS NULL AND table_id IS NULL AND created_by=$1 ORDER BY created_at DESC LIMIT 1000`
 	rows, err := postgresInit.DBConn.SqlDB.QueryContext(dbctx, q, createdBy)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "models/ListWorkflowsByCreator Failed err: %+v", err)

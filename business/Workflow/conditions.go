@@ -29,6 +29,10 @@ type Condition struct {
 	Field string `json:"field"`
 	Op    string `json:"op"`
 	Value string `json:"value,omitempty"`
+	// tick is a table rule's cell condition on a checkbox field, as the
+	// engine reads the table's fields when it loads its rules (markTicks):
+	// a box nobody ticked has no cell, and reads as not ticked. Never saved.
+	tick bool
 }
 
 // Conditions are a rule's tests, all of which (or any of which) must hold.
@@ -107,6 +111,9 @@ func (c *Conditions) validate() error {
 		it.Op = strings.TrimSpace(it.Op)
 		it.Value = strings.TrimSpace(it.Value)
 		ops, ok := fieldOps[it.Field]
+		if isCellField(it.Field) {
+			ops, ok = cellOps, true
+		}
 		if !ok {
 			return fmt.Errorf("a condition can't test %q", it.Field)
 		}

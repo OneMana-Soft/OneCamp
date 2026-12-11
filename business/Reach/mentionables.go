@@ -16,10 +16,10 @@ import (
 	channelBusiness "github.com/akashc777/OneCamp/business/Channel"
 	domain "github.com/akashc777/OneCamp/domain/Message"
 	teamDomain "github.com/akashc777/OneCamp/domain/Team"
+	prefDomain "github.com/akashc777/OneCamp/domain/UserNotificationPreference"
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
-	prefModels "github.com/akashc777/OneCamp/models/postgres/UserNotificationPreference"
 )
 
 // Place is where a composer writes.
@@ -93,7 +93,7 @@ var (
 		admin := who.UserPostgresInfo.IsAdmin && !helpers.ActsThroughToken(ctx)
 		return teamDomain.TeamsWithMembersOf(ctx, who.UserDgraphInfo.Uid, admin)
 	}
-	zonesOf = prefModels.ZonesOf
+	zonesOf = prefDomain.ZonesOf
 	// Whether id is a channel new members join: the admin's choice, or the
 	// workspace's #general while there is none, by the rule joining uses
 	// (V-731: reading only the choice offered @everyone nowhere until an

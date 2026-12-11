@@ -71,7 +71,7 @@ func archiveRoutes(as *userModel.UserInfo) http.Handler {
 
 // person is a signed-in member of the workspace, an admin or not.
 func person(admin bool) *userModel.UserInfo {
-	u := &userModel.UserInfo{UserDgraphInfo: dgraphStruct.DgraphUser{Uuid: "sam", UserName: "Sam Rivera"}}
+	u := &userModel.UserInfo{UserDgraphInfo: dgraphStruct.DgraphUser{Uid: "0x5a", Uuid: "sam", UserName: "Sam Rivera"}}
 	u.UserPostgresInfo.Id = uuid.MustParse("5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b")
 	u.UserPostgresInfo.IsAdmin = admin
 	return u

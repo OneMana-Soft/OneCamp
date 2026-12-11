@@ -151,13 +151,15 @@ func TestStoringAPictureSaysWhyItCouldnt(t *testing.T) {
 		"no-doc":   business.ErrNoSuchDoc,
 		"no-edit":  business.ErrCantEdit,
 		"blocked":  &business.NotStoredError{Reason: business.ReasonBlocked},
+		"port":     &business.NotStoredError{Reason: business.ReasonPort},
+		"hops":     &business.NotStoredError{Reason: business.ReasonRedirects},
 		"svg":      &business.NotStoredError{Reason: business.ReasonNotImage},
 		"odd":      &business.NotStoredError{Reason: "something new"},
 		"broken":   errors.New("minio is down"),
 	}
 	want := map[string]int{
 		"ok": 200, "limited": 429, "bad-url": 400, "bad-kind": 400, "no-doc": 404, "no-edit": 403,
-		"blocked": 422, "svg": 422, "odd": 422, "broken": 503,
+		"blocked": 422, "port": 422, "hops": 422, "svg": 422, "odd": 422, "broken": 503,
 	}
 	storeRemote = func(_ context.Context, who accessBusiness.Subject, docUUID, raw, kind string, budget func() error) (business.Stored, error) {
 		if who.UserUUID != sam.UserDgraphInfo.Uuid || who.UserUID != sam.UserDgraphInfo.Uid || docUUID != doc || kind != "image" || budget == nil {
@@ -188,6 +190,15 @@ func TestStoringAPictureSaysWhyItCouldnt(t *testing.T) {
 			}
 		case "blocked":
 			if out["reason"] != business.ReasonBlocked || !strings.Contains(out["msg"].(string), "Upload the file instead") {
+				t.Errorf("%s: %v", name, out)
+			}
+		case "port":
+			// A public host on port 8080 isn't "inside your network".
+			if out["reason"] != business.ReasonPort || out["msg"] != "Pictures can only come from ordinary web addresses (port 80 or 443). Upload the file instead." {
+				t.Errorf("%s: %v", name, out)
+			}
+		case "hops":
+			if out["reason"] != business.ReasonRedirects || out["msg"] != "That link redirects too many times. Upload the file instead." {
 				t.Errorf("%s: %v", name, out)
 			}
 		case "svg":

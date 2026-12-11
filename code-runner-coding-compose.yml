@@ -34,7 +34,9 @@ services:
     #
     # WORTH REPLACING: this is a single-tag image in a personal namespace, last built in 2021,
     # sitting on a security boundary. A first-party build would be the right dependency here.
-    image: vimagick/tinyproxy@sha256:72b441b95ee1e641af948f68f09492f9f795ead72b73954414e339168c98ad8c
+    # When the publisher prunes this pin, make falls back to :latest and says
+    # so in one line; TINYPROXY_IMAGE names another image instead.
+    image: ${TINYPROXY_IMAGE:-vimagick/tinyproxy@sha256:72b441b95ee1e641af948f68f09492f9f795ead72b73954414e339168c98ad8c}
     restart: unless-stopped
     volumes:
       - ./other-services/code-runner/egress-proxy/tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro

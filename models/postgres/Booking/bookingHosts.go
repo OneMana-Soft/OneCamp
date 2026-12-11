@@ -27,6 +27,8 @@ type Host struct {
 	InvitedAt  time.Time  `json:"invited_at"`
 	AcceptedAt *time.Time `json:"-"`
 	LeftAt     *time.Time `json:"-"`
+	// Departed is a host who has left the workspace, read with their name.
+	Departed bool `json:"-"`
 }
 
 // hostState is a row's state from its times.

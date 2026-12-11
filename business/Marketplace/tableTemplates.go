@@ -6,8 +6,8 @@ package business
 // needs and a few rows that show them. Their ids are fixed (the web asks for
 // them by id). One installs through the one way several tables are made at
 // once, ImportBaseAs, as the member, so it can make only what they could make
-// by hand; until bases (A5) are built its tables are in the workspace's one
-// base. The first table is the one that opens.
+// by hand, in a base of its own (installBuiltinTable). The first table is
+// the one that opens.
 
 import (
 	"context"
@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"time"
 
+	baseBusiness "github.com/akashc777/OneCamp/business/Base"
 	dataTableBusiness "github.com/akashc777/OneCamp/business/DataTable"
 	tableDomain "github.com/akashc777/OneCamp/domain/DataTable"
 	"github.com/akashc777/OneCamp/helpers"
@@ -448,11 +449,20 @@ func tableBuiltinsListed() []*marketplaceModel.Template {
 
 // installBuiltinTable makes a table template's tables for the member, as
 // they'd make them by hand, through ImportBaseAs: an install that fails part
-// way takes back what it made. It opens on the first table; its tables are
-// answered in the template's order.
-func installBuiltinTable(ctx context.Context, b BuiltinTableTemplate, userInfo *userModels.UserInfo) (*InstallResult, []madeTable, error) {
+// way takes back what it made. Two tables or more are made in a base of the
+// template's name, the member's (baseBusiness.ImportAsBase): private, or shown
+// to the workspace when they're made for a team (forTeam: the project and
+// channel around them link them to the team). It opens on the first table;
+// its tables are answered in the template's order.
+func installBuiltinTable(ctx context.Context, b BuiltinTableTemplate, userInfo *userModels.UserInfo, forTeam bool) (*InstallResult, []madeTable, error) {
 	actor := dataTableBusiness.Actor{UserID: userInfo.UserPostgresInfo.Id, IsAdmin: userInfo.UserPostgresInfo.IsAdmin}
-	made, err := dataTableBusiness.ImportBaseAs(ctx, actor, b.base(time.Now()))
+	ib := b.base(time.Now())
+	ib.Name = b.Name
+	install := baseBusiness.ImportAsBase
+	if forTeam {
+		install = baseBusiness.ImportAsWorkspaceBase
+	}
+	made, err := install(ctx, actor, ib)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to install %s: %w", b.Name, err)
 	}
@@ -463,5 +473,9 @@ func installBuiltinTable(ctx context.Context, b BuiltinTableTemplate, userInfo *
 	for _, t := range b.Tables {
 		tables = append(tables, madeTable{ID: made.Tables[t.Key], Name: t.Name})
 	}
-	return &InstallResult{Kind: marketplaceModel.KindTable, EntityID: made.Tables[b.Tables[0].Key].String(), Name: b.Name}, tables, nil
+	res := &InstallResult{Kind: marketplaceModel.KindTable, EntityID: made.Tables[b.Tables[0].Key].String(), Name: b.Name}
+	if made.Base != uuid.Nil {
+		res.BaseID = made.Base.String()
+	}
+	return res, tables, nil
 }

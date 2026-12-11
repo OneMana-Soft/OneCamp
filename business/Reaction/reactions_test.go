@@ -30,11 +30,17 @@ type graph struct {
 	// the read and the write (the key's @upsert answers with it).
 	twin string
 	gone bool // no such parent
+	// custom is the workspace's own emoji: each alias or name to its name.
+	custom map[string]string
 }
 
 func useGraph(t *testing.T, g *graph) {
 	t.Helper()
-	wasOn, wasAdd, wasRetag, wasRemove := reactionsOn, addOnce, retag, removeFrom
+	wasOn, wasAdd, wasRetag, wasRemove, wasCustom := reactionsOn, addOnce, retag, removeFrom, customByName
+	customByName = func(_ context.Context, id string) (string, bool, error) {
+		n, ok := g.custom[id]
+		return n, ok, nil
+	}
 	reactionsOn = func(_ context.Context, edge, parentUUID string) (string, []domain.Held, error) {
 		if g.gone {
 			return "", nil, domain.ErrNoParent
@@ -69,7 +75,9 @@ func useGraph(t *testing.T, g *graph) {
 		g.held = slices.DeleteFunc(g.held, func(h domain.Held) bool { return slices.Contains(uids, h.UID) })
 		return nil
 	}
-	t.Cleanup(func() { reactionsOn, addOnce, retag, removeFrom = wasOn, wasAdd, wasRetag, wasRemove })
+	t.Cleanup(func() {
+		reactionsOn, addOnce, retag, removeFrom, customByName = wasOn, wasAdd, wasRetag, wasRemove, wasCustom
+	})
 }
 
 var onPost = Parent{On: OnPost, UUID: "p-1", ContentBy: jonas}
@@ -313,4 +321,39 @@ func TestTheReactionIsStampedByTheServer(t *testing.T) {
 func refusedWith(err error, status int, msg string) bool {
 	r, ok := AsRefusal(err)
 	return ok && r.Status == status && r.Msg == msg
+}
+
+// A workspace's own emoji (chat B25b) is a reaction by its name, whichever of
+// its names was picked: a reaction by an alias joins the name's pill, and the
+// caps hold for custom emoji as for any.
+func TestAReactionByACustomEmojisAliasIsByItsName(t *testing.T) {
+	g := &graph{custom: map[string]string{"partyparrot": "partyparrot", "birb": "partyparrot"}}
+	useGraph(t, g)
+	ctx := context.Background()
+
+	first, err := Add(ctx, onPost, maya, "partyparrot")
+	if err != nil || !first.Created {
+		t.Fatalf("by its name: %+v %v", first, err)
+	}
+	again, err := Add(ctx, onPost, maya, "birb")
+	if err != nil || again.Created || again.UID != first.UID {
+		t.Fatalf("by its alias, they have it already: %+v %v", again, err)
+	}
+	if len(g.added) != 1 || g.added[0].Emoji != "partyparrot" {
+		t.Fatalf("wrote %+v", g.added)
+	}
+	jonasAdds, err := Add(ctx, onPost, jonas, "birb")
+	if err != nil || g.added[len(g.added)-1].Emoji != "partyparrot" {
+		t.Fatalf("someone else by its alias: %+v %v, wrote %+v", jonasAdds, err, g.added)
+	}
+
+	// Replace (an app from before several reactions) takes the name too.
+	g2 := &graph{custom: g.custom, held: []domain.Held{{UID: "0x77", By: maya, Emoji: "+1"}}}
+	useGraph(t, g2)
+	if _, _, err := Replace(ctx, onPost, maya, "0x77", "birb"); err != nil {
+		t.Fatalf("replace: %v", err)
+	}
+	if len(g2.retagged) != 1 || g2.retagged[0] != "0x77:partyparrot" {
+		t.Fatalf("retagged %v", g2.retagged)
+	}
 }

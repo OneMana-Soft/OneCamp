@@ -256,7 +256,7 @@ func SetTaskField(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "Task not found"})
 		return
 	}
-	if !projectaccess.AllowTask(w, r, task, workAccess.NeedEditTask) {
+	if !projectaccess.AllowTask(w, r, task, workAccess.NeedSetFields) {
 		return
 	}
 	projectID, err := uuid.Parse(task.Project.Uuid)

@@ -17,11 +17,13 @@ import (
 )
 
 // rowCommentCounts is a seam for tests: where the counts are read.
-var rowCommentCounts = func(ctx context.Context, ids []string) (map[string]int, error) {
-	return threadModels.OpenCommentCounts(ctx, tableAccess.KindTableRow, ids)
+var rowCommentCounts = func(ctx context.Context, ids []string) (map[string]map[string]int, error) {
+	return threadModels.OpenCommentCountsByCell(ctx, tableAccess.KindTableRow, ids)
 }
 
-// WithCommentCounts sets each row's Comments. Counts that can't be read leave
+// WithCommentCounts sets each row's Comments, and its CellComments: how many
+// of them are on each of its cells, so the grid marks the cell
+// (gsheets-collab-02), from the same one read for the page. Counts that can't be read leave
 // the rows without one, so the grid shows no mark: the rows themselves are
 // what the reader asked for, and they are never held back for a count.
 func WithCommentCounts(ctx context.Context, rows []*model.Row) {
@@ -38,6 +40,16 @@ func WithCommentCounts(ctx context.Context, rows []*model.Row) {
 		return
 	}
 	for _, r := range rows {
-		r.Comments = counts[r.Id.String()]
+		r.Comments, r.CellComments = 0, nil
+		for field, n := range counts[r.Id.String()] {
+			r.Comments += n
+			if field == "" {
+				continue // the row's own threads mark no cell
+			}
+			if r.CellComments == nil {
+				r.CellComments = map[string]int{}
+			}
+			r.CellComments[field] = n
+		}
 	}
 }

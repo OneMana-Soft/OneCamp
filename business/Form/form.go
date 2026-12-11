@@ -809,11 +809,15 @@ var (
 	tellRules      = func(ctx context.Context, data map[string]interface{}) {
 		webhookBusiness.DispatchEvent(ctx, "form.submitted", data)
 	}
-	countSince       = formModel.CountSince
-	recordSubmission = func(ctx context.Context, form uuid.UUID, task, row *uuid.UUID, answers []byte) (uuid.UUID, error) {
-		return formModel.Record(ctx, form, task, row, answers)
+	countSince      = formModel.CountSince
+	claimSubmission = func(ctx context.Context, form uuid.UUID, since time.Time, limit int, answers []byte) (uuid.UUID, bool, error) {
+		return formModel.ClaimSubmission(ctx, form, limit, func(ctx context.Context) (int, error) { return countSince(ctx, form, since) }, answers)
 	}
-	zoneOfForm = func(tz string) *time.Location {
+	keepSubmission = func(ctx context.Context, id uuid.UUID, task, row *uuid.UUID, answers []byte) error {
+		return formModel.Keep(ctx, id, task, row, answers)
+	}
+	unclaimSubmission = formModel.Unclaim
+	zoneOfForm        = func(tz string) *time.Location {
 		if tz = strings.TrimSpace(tz); tz != "" && len(tz) <= 64 {
 			if l, err := time.LoadLocation(tz); err == nil {
 				return l
@@ -841,13 +845,35 @@ func Submit(ctx context.Context, token string, raw map[string]any, signs formula
 	if err != nil {
 		return err
 	}
-	if n, err := countSince(ctx, f.Id, now.Add(-time.Hour)); err != nil {
+	// The submission takes its place under the hourly cap first, counted and
+	// claimed in one step (claimSubmission), and only then makes its task or
+	// row: counted apart, answers sent at once could each see room for the
+	// last place. The place is given back on every way out that makes
+	// neither, an error or a panic. keep writes the answers as filed.
+	claimed, _ := json.Marshal(answers)
+	sent, room, err := claimSubmission(ctx, f.Id, now.Add(-time.Hour), maxPerFormPerHour, claimed)
+	if err != nil {
 		return err
-	} else if n >= maxPerFormPerHour {
+	}
+	if !room {
 		return &FormError{"This form is taking a lot of answers right now. Try again in a while."}
 	}
+	made := false
+	defer func() {
+		if !made {
+			if err := unclaimSubmission(context.WithoutCancel(ctx), sent); err != nil {
+				helpers.LogErrorWithContext(ctx, "business/Form/Submit give back the place of %s err: %+v", sent, err)
+			}
+		}
+	}()
 	if f.TargetTable != nil {
-		return submitRow(ctx, l, answers)
+		row, err := submitRow(ctx, l, answers)
+		if err != nil {
+			return err
+		}
+		made = true
+		keep(ctx, sent, nil, &row, answers)
+		return nil
 	}
 	files, err := claimFiles(ctx, l, claim, answers)
 	if err != nil {
@@ -885,18 +911,25 @@ func Submit(ctx context.Context, token string, raw map[string]any, signs formula
 		files.release(ctx)
 		return err
 	}
+	made = true
 	// A project with triage on takes the task into it (package 9 R5a). The
 	// task is made either way (triage Arrive logs an item that didn't stick).
 	arriveInTriage(ctx, "business/Form Submit", f.ProjectUUID, taskID, triageBusiness.FromForm, requesterOf(l.fields, answers))
-	stored, _ := json.Marshal(answers)
-	sent, err := recordSubmission(ctx, f.Id, &taskID, nil, stored)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx, "business/Form/Submit record err: %+v", err)
-		sent = uuid.New()
-	}
+	keep(ctx, sent, &taskID, nil, answers)
 	told, event := context.WithoutCancel(ctx), submitted(l, sent, taskID, name, answers)
 	helpers.GoSafeNamed("business/Form.tellRules", func() { tellRules(told, event) })
 	return nil
+}
+
+// keep links claimed submission sent to the task it made or the row it
+// added, with answers as they were filed. The submission stands either way
+// (what it made is made): a link that fails is logged, and the claim stays,
+// counted against its hour's cap.
+func keep(ctx context.Context, sent uuid.UUID, task, row *uuid.UUID, answers []Answer) {
+	stored, _ := json.Marshal(answers)
+	if err := keepSubmission(ctx, sent, task, row, stored); err != nil {
+		helpers.LogErrorWithContext(ctx, "business/Form/Submit record err: %+v", err)
+	}
 }
 
 // requesterOf is who sent a form, as triage keeps them: the address its first

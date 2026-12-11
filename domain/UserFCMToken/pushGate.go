@@ -15,8 +15,9 @@ func pushGate(userCol string) string {
 }
 
 // notPaused is the push gate's hold: a person who has paused notifications,
-// is inside their quiet hours, or is in one of their own focus-time events
-// (migration 184; prefModels.FocusStore's Running, the rule email and the
+// is inside their quiet hours, or is in one of their own focus-time events or
+// their time off
+// (migration 184; prefModels.FocusStore's Holding, the rule email and the
 // held status read too), gets no push now. Notify anyway goes past it, but
 // never past stillActive (reachableThroughPauseQuery). Focus time is read
 // from whichever store holds the calendar's events, decided once for the
@@ -45,7 +46,7 @@ func notPaused(userCol string) string {
 // notPausedAt is notPaused at the instant the SQL expression now names
 // (NOW() for every lookup; a test names other instants, to hold the gate to
 // the Go hold's answer at each, NotPausedAtForTest). Focus time is read at
-// NOW() whatever now says (prefModels.FocusStore's Running).
+// NOW() whatever now says, time off too (prefModels.FocusStore's Holding).
 func notPausedAt(userCol, now string) string {
 	local := `(` + now + ` AT TIME ZONE COALESCE(NULLIF(p.quiet_hours_tz, ''), 'UTC'))::time`
 	// The schedule's wall clock: now in its zone, a timestamp without one.
@@ -75,7 +76,5 @@ func notPausedAt(userCol, now string) string {
 		    AND NOT EXISTS (
 		      SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(` + today + `) = 'array' THEN ` + today + ` END) r
 		      WHERE (` + clock + `)::time >= (r->>'start')::time AND (` + clock + `)::time < (r->>'end')::time))
-		AND NOT EXISTS (
-		  SELECT 1 FROM ` + focus.Events("fe") + `
-		  WHERE ` + focus.Running("fe", userCol) + `) `
+		AND NOT ` + focus.Holding(userCol) + ` `
 }

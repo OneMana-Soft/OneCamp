@@ -3,6 +3,7 @@ package business
 import (
 	"context"
 	"errors"
+	followBusiness "github.com/akashc777/OneCamp/business/Follow"
 	"github.com/akashc777/OneCamp/models/pgexec"
 	"slices"
 	"strconv"
@@ -929,6 +930,9 @@ func sendNewTaskNotification(body string, projectId string, taskName string, men
 	}) {
 		told[id] = true
 	}
+	// Being mentioned in a task's description follows it (linear-33):
+	// whoever it names who may read it, told of it or not.
+	followBusiness.FollowMentioned(ctx, taskUUID, notificationBusiness.MentionsAdded(nil, mentionsUUIDList, userDgraph.Uuid))
 
 	// 3. The push, and the desktop app's notice, to those of them the push
 	// gate lets through (business/Notification Deliver), whoever it was given
@@ -1975,20 +1979,27 @@ var ErrNotAllowed = workAccess.ErrNotAllowed
 // approval moving a task for its requester), unless ctx reads for no one in
 // particular (taskread.AsNobody) or for the system.
 func TaskFor(ctx context.Context, taskID uuid.UUID, who *model.UserInfo, need workAccess.Need) (*dgraphStruct.DgraphTask, workAccess.Standing, error) {
+	return TaskForAll(ctx, taskID, who, need)
+}
+
+// TaskForAll is TaskFor for a request that asks several needs of one task (a
+// batch of changes, each its own need): one read, and every need checked on
+// it, in order; the first refused is the answer.
+func TaskForAll(ctx context.Context, taskID uuid.UUID, who *model.UserInfo, needs ...workAccess.Need) (*dgraphStruct.DgraphTask, workAccess.Standing, error) {
 	if who == nil {
 		return nil, workAccess.Standing{}, ErrTaskNotVisible
 	}
 	uid := who.UserDgraphInfo.Uid
 	ctx = taskread.ActingAs(ctx, *who)
 	task, err := readable(GetDgraphBasicTaskInfo(ctx, taskID.String(), uid))(uid)
-	if err != nil || need == workAccess.NeedView {
+	if err != nil || workAccess.OnlyViews(needs...) {
 		return task, workAccess.Standing{}, err
 	}
 	s, f, err := workAccess.OfTask(ctx, who.UserDgraphInfo.Uuid, uid, task)
-	if err != nil {
-		return nil, s, err
+	if err == nil {
+		err = s.CheckTaskOnAll(ctx, f, task.Uuid, needs...)
 	}
-	if err := s.CheckTask(need, f); err != nil {
+	if err != nil {
 		return nil, s, err
 	}
 	return task, s, nil

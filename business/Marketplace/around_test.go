@@ -9,11 +9,19 @@ import (
 
 	dataTableBusiness "github.com/akashc777/OneCamp/business/DataTable"
 	projectLinkBusiness "github.com/akashc777/OneCamp/business/ProjectLink"
+	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 )
+
+// refusalOf is err as the refusal it carries, when it carries one: what the
+// install route answers (helpers.WriteRefusal).
+func refusalOf(err error) (*helpers.Refusal, bool) {
+	var r *helpers.Refusal
+	return r, errors.As(err, &r)
+}
 
 // aroundFakes stands in for everything the around asks and makes, and keeps
 // what was done, in order.
@@ -194,7 +202,7 @@ func TestTemplateAroundChecksBeforeAnyWrite(t *testing.T) {
 			if err == nil || res != nil {
 				t.Fatalf("went on: %+v %v", res, err)
 			}
-			if r, ok := AsRefusal(err); c.status != 0 && (!ok || r.Status != c.status) {
+			if r, ok := refusalOf(err); c.status != 0 && (!ok || r.Status != c.status) {
 				t.Errorf("refusal: %v, want %d", err, c.status)
 			}
 			same(t, "what was done", f.did, c.did...)
@@ -239,7 +247,7 @@ func TestTemplateAroundNameTakenJustNowIsAConflict(t *testing.T) {
 	f := aroundFakes{may: true, failAt: "channel", failErr: &pgconn.PgError{Code: "23505"}}
 	f.install(t)
 	_, err := withAround(context.Background(), someone(), InstallOptions{ProjectTeam: aTeam}, "CRM", installsCRM(&f))
-	if r, ok := AsRefusal(err); !ok || r.Status != http.StatusConflict || !strings.Contains(r.Msg, "“CRM”") {
+	if r, ok := refusalOf(err); !ok || r.Status != http.StatusConflict || !strings.Contains(r.Msg, "“CRM”") {
 		t.Errorf("answered %v", err)
 	}
 	if f.did[len(f.did)-1] != "drop tables a b" {
@@ -287,7 +295,7 @@ func TestTemplateAroundOnlyForTableTemplates(t *testing.T) {
 	f := aroundFakes{may: true}
 	f.install(t)
 	_, err := Install(context.Background(), BuiltinDocTemplates[0].ID, someone(), InstallOptions{ProjectTeam: aTeam})
-	if r, ok := AsRefusal(err); !ok || r.Status != http.StatusBadRequest {
+	if r, ok := refusalOf(err); !ok || r.Status != http.StatusBadRequest {
 		t.Errorf("a doc template with a project: %v", err)
 	}
 	same(t, "what was done", f.did)

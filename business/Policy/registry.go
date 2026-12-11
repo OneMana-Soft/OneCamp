@@ -99,6 +99,12 @@ var specs = []spec{
 		help:  "Versions older than this are removed at the next tidy, within six hours. Named and pinned versions are always kept."},
 	{key: ProjectsEditWho.Key, kind: KindChoice, def: ProjectsEditWho.Default, choices: ProjectsEditWho.Choices, scopes: []string{ScopeProject},
 		label: "Who can change tasks", help: "Members, members on the tasks assigned to them, or admins only. Each project can choose its own."},
+	fieldSpec(ProjectsFieldsStatusWho, "Who can change a task's status", "status, completing and reopening"),
+	fieldSpec(ProjectsFieldsDatesWho, "Who can change due and start dates", "due and start dates"),
+	fieldSpec(ProjectsFieldsAssigneeWho, "Who can change the assignee", "assignee"),
+	fieldSpec(ProjectsFieldsValuesWho, "Who can change custom field values", "custom field values"),
+	fieldSpec(ProjectsFieldsPlanningWho, "Who can change planning", "priority, labels, estimate, cycle and milestone"),
+	fieldSpec(ProjectsFieldsContentWho, "Who can change a task's name and description", "name, description and files"),
 	{key: ProjectsTriage.Key, kind: KindBool, def: ProjectsTriage.Default, scopes: []string{ScopeProject},
 		label: "Triage incoming work", help: "Tasks from forms and the API wait in triage until someone accepts them. Each project can choose its own."},
 	{key: ProjectsTriagePriority.Key, kind: KindBool, def: ProjectsTriagePriority.Default, scopes: []string{ScopeProject},
@@ -113,6 +119,12 @@ var specs = []spec{
 		label: "Ask before notifying this many people", help: "Notifying a channel this size or larger asks first. 0 never asks."},
 	{key: ChatBroadcastAdminsOnlyAt.Key, kind: KindInt, def: ChatBroadcastAdminsOnlyAt.Default, min: 0, max: 100000,
 		label: "Only admins notify channels larger than", help: "In a channel with more members than this, only its managers and admins can notify all of it. 0 sets no limit."},
+	{key: ChatLinkPreviews.Key, kind: KindBool, def: ChatLinkPreviews.Default,
+		label: "Link previews in messages", help: "A link to another site shows its title, a line about it and a picture, read by this server. Off, links stay links."},
+	{key: ChatCustomEmojiAdminsOnly.Key, kind: KindBool, def: ChatCustomEmojiAdminsOnly.Default,
+		label: "Only admins add custom emoji", help: "Off, any member can add an emoji of their own. Whoever added one, or an admin, can delete it."},
+	{key: ChatLinesJoinsInLarge.Key, kind: KindBool, def: ChatLinesJoinsInLarge.Default,
+		label: "Join and leave lines in large channels", help: "In public channels of more than 20 people. Private channels and smaller ones always show them."},
 	{key: CalendarFreeBusy.Key, kind: KindBool, def: CalendarFreeBusy.Default, scopes: []string{ScopePerson},
 		label: "Members see when others are busy", help: "Only when, never what. A calendar shared with someone shows what it's shared to show."},
 	{key: CalendarFeedsAllowed.Key, kind: KindBool, def: CalendarFeedsAllowed.Default,
@@ -231,6 +243,12 @@ func (r *Registry) List(ctx context.Context, p ListPolicy) []string {
 
 func (r *Registry) Choice(ctx context.Context, p ChoicePolicy) string {
 	raw, ok := r.stored(ctx, p.Key)
+	return choiceOf(raw, ok, p)
+}
+
+// choiceOf is p's answer for its stored value raw (ok: one is stored): raw
+// when it is one of p's choices, else its default. Pure.
+func choiceOf(raw string, ok bool, p ChoicePolicy) string {
 	if !ok || !p.Allows(raw) {
 		return p.Default
 	}
@@ -544,4 +562,11 @@ func describe(v any) string {
 		return strings.Join(x, ", ")
 	}
 	return fmt.Sprint(v)
+}
+
+// fieldSpec is the admin's listing of a field rule (asana-14): a choice each
+// project can set, which only narrows "Who can change tasks".
+func fieldSpec(p ChoicePolicy, label, what string) spec {
+	return spec{key: p.Key, kind: KindChoice, def: p.Default, choices: p.Choices, scopes: []string{ScopeProject},
+		label: label, help: "Whoever can change tasks, or fewer, for the task's " + what + ". Each project can choose its own."}
 }

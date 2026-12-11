@@ -640,7 +640,7 @@ func (w *reachWorld) addsMentions(t *testing.T, e mentionEdit) {
 	// its Inbox notice back: it leaves Sam's Inbox and badge, the row kept
 	// (soft), and the graph's mention of it stays left out of the feed.
 	shown := func() (n int) {
-		list, err := followModels.NoticesFor(context.Background(), w.people["sam"], time.Now().Add(time.Minute), 200)
+		list, err := followModels.NoticesFor(context.Background(), w.people["sam"], time.Now().Add(time.Minute), 200, false)
 		if err != nil {
 			t.Fatal(err)
 		}

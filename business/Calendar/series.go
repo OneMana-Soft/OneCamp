@@ -311,7 +311,8 @@ func expandInstances(ctx context.Context, rows []*models.Event, overrides series
 }
 
 // resolve is the occurrence an id names, and its owner's guests, for someone
-// on it: an event, a series (by its own id) or one of its instances.
+// on it: an event, a series (by its own id) or one of its instances, its rows
+// read from the store as they are needed (a page's: pageRows.occurrenceIn).
 func (s *service) resolve(ctx context.Context, who *model.UserInfo, ref string) (instance, []models.Attendee, error) {
 	id, rid, err := parseRef(ref)
 	if err != nil {
@@ -325,6 +326,20 @@ func (s *service) resolve(ctx context.Context, who *model.UserInfo, ref string) 
 		// An override's own id: the instance it is.
 		return s.resolve(ctx, who, instanceRef(*e.SeriesID, *e.RecurrenceID, false))
 	}
+	return occurrenceOf(who, e, guests, rid, func(series uuid.UUID, at time.Time) (*models.Event, error) {
+		return s.store.overrideAt(ctx, series, at)
+	})
+}
+
+// occurrenceOf is the occurrence of e (a live event, guests its guests) at
+// rid (nil: e itself) for someone on it, and its owner's guests;
+// ErrEventNotFound for anyone else, and for an instance of an event that
+// doesn't repeat, one its series doesn't have or one cancelled. overrideAt
+// finds the override of e's instance at rid, live or not (nil for none), and
+// is asked only for an instance. The rule resolve (rows read as needed) and
+// pageRows.occurrenceIn (rows read a page at once) both find an occurrence by.
+func occurrenceOf(who *model.UserInfo, e *models.Event, guests []models.Attendee, rid *time.Time,
+	overrideAt func(series uuid.UUID, at time.Time) (*models.Event, error)) (instance, []models.Attendee, error) {
 	if roleOf(e, guests, personOf(who)) == roleNone {
 		return instance{}, nil, ErrEventNotFound
 	}
@@ -334,7 +349,7 @@ func (s *service) resolve(ctx context.Context, who *model.UserInfo, ref string) 
 	if e.RRule == "" {
 		return instance{}, nil, ErrEventNotFound
 	}
-	o, err := s.store.overrideAt(ctx, e.ID, *rid)
+	o, err := overrideAt(e.ID, *rid)
 	if err != nil {
 		return instance{}, nil, err
 	}
@@ -559,7 +574,7 @@ func carry(ovs []*models.Event, next *models.Event, oldStart time.Time, oldLoc *
 		}
 		following(moved, next, rid)
 		moved.UpdatedAt = now
-		updates = append(updates, rowUpdate{e: moved})
+		updates = append(updates, changeOf(o, moved, nil))
 	}
 	return updates, trash
 }
@@ -585,6 +600,7 @@ func (s *service) updateSeries(ctx context.Context, who *model.UserInfo, cur, ne
 	if err := mayEdit(roleOf(cur, guests, personOf(who)), cur, next, guests, wanted); err != nil {
 		return nil, nil, err
 	}
+	theirsAlone(who, cur, next)
 	if err := check(next); err != nil {
 		return nil, nil, err
 	}
@@ -592,7 +608,7 @@ func (s *service) updateSeries(ctx context.Context, who *model.UserInfo, cur, ne
 	if err != nil {
 		return nil, nil, err
 	}
-	now, me := s.now(), personOf(who)
+	now, me := s.now().Truncate(time.Microsecond), personOf(who)
 	next.ID, next.UpdatedAt = cur.ID, now
 	var updates []rowUpdate
 	var trash []uuid.UUID
@@ -624,8 +640,24 @@ func (s *service) updateSeries(ctx context.Context, who *model.UserInfo, cur, ne
 		return nil, nil, err
 	}
 	read := cur.Sequence
-	b := batch{updates: append([]rowUpdate{{e: next, expect: expect}}, updates...), guests: g.add, trash: trash, folded: folded, now: now, by: &me,
+	b := batch{updates: append([]rowUpdate{changeOf(cur, next, expect)}, updates...), guests: g.add, trash: trash, folded: folded, now: now, by: &me,
 		guard: &seriesGuard{id: cur.ID, sequence: &read, overrides: len(ovs)}}
+	if timeMoved(cur, next) {
+		// The mover's answers for the occurrences left at their own time,
+		// in one read, and only when there is an answer to keep.
+		k, left := keepFor(cur, guests, me, cur.ID, cur.ID, nil, &now), leftAtOwnTime(updates)
+		var own []models.InstanceAnswer
+		if k != nil && len(left) > 0 {
+			series, rids := make([]uuid.UUID, len(left)), make([]time.Time, len(left))
+			for i, o := range left {
+				series[i], rids[i] = cur.ID, *o.RecurrenceID
+			}
+			if own, err = s.store.instanceAnswers(ctx, series, rids); err != nil {
+				return nil, nil, err
+			}
+		}
+		b.keep = keptOnEvery(k, guests, me, left, own)
+	}
 	if len(g.remove) > 0 {
 		b.drop = map[uuid.UUID][]uuid.UUID{cur.ID: g.remove}
 	}
@@ -667,6 +699,91 @@ func (s *service) applySeries(ctx context.Context, who *model.UserInfo, series u
 // newOverride makes row the first override of an instance made from its
 // series. Its sequence goes on from the one the instance had (the series'),
 // so a writer who read the instance before it was changed is refused.
+// timesSetFor is times_set_at for a row written fresh from was (a first
+// override, the new series "this and following" makes): now when its time is
+// not was's (changedFields' "time"), else was's (V-816). An update's own is
+// set by its one statement (UpdateEvent).
+func timesSetFor(was, next *models.Event, now time.Time) *time.Time {
+	if timeMoved(was, next) {
+		return &now
+	}
+	return was.TimesSetAt
+}
+
+// moversKeep is the answer person's move of inst alone leaves standing
+// (keepFor), judged for inst's own time, and always kept as that instance's
+// own: their answer for it alone when they gave it one, else their series
+// answer among guests, written as its own (fromSeries), so their series
+// answer, and every other occurrence's, reads as it stood. Still one row.
+// One read, of that instance's answers, and only for a move; the move fails
+// when it fails.
+func (s *service) moversKeep(ctx context.Context, inst instance, guests []models.Attendee, person, written uuid.UUID, at *time.Time) (*keptAnswer, error) {
+	series := inst.series
+	answers, err := s.store.instanceAnswers(ctx, []uuid.UUID{series.ID}, []time.Time{*inst.rid})
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range answers {
+		if a.UserID != nil && *a.UserID == person && a.RecurrenceID.Equal(*inst.rid) {
+			given := a.RespondedAt
+			own := models.Attendee{UserID: a.UserID, Response: a.Response, RespondedAt: &given}
+			return keepFor(inst.Event, []models.Attendee{own}, person, series.ID, written, inst.rid, at), nil
+		}
+	}
+	k := keepFor(inst.Event, guests, person, series.ID, written, inst.rid, at)
+	if k != nil {
+		k.fromSeries = true
+	}
+	return k, nil
+}
+
+// keptOnEvery is k, the keep of person's series answer among guests, when
+// that answer also stands (standingAnswer) on every override in left, those
+// the move leaves at their own time, but where person answered that
+// occurrence alone (own): re-timing the series answer would bring it back
+// there for a time they never answered. nil otherwise: the mover is asked
+// again like any guest (V-816). Pure.
+func keptOnEvery(k *keptAnswer, guests []models.Attendee, person uuid.UUID, left []*models.Event, own []models.InstanceAnswer) *keptAnswer {
+	if k == nil {
+		return nil
+	}
+	mine := answerOf(guests, models.GuestKey{UserID: &person})
+	for _, o := range left {
+		answered := slices.ContainsFunc(own, func(a models.InstanceAnswer) bool {
+			return a.UserID != nil && *a.UserID == person && a.RecurrenceID.Equal(*o.RecurrenceID)
+		})
+		if !answered && standingAnswer(o, *mine).Response == responseNeedsAction {
+			return nil
+		}
+	}
+	return k
+}
+
+// leftAtOwnTime is the overrides among updates whose write keeps their time
+// (and so their times_set_at): those changed by hand, still there. Pure.
+func leftAtOwnTime(updates []rowUpdate) []*models.Event {
+	var out []*models.Event
+	for _, u := range updates {
+		if !u.moved && u.e.DeletedAt == nil && u.e.RecurrenceID != nil {
+			out = append(out, u.e)
+		}
+	}
+	return out
+}
+
+// timeMoved is the one "did the time change" verdict between two versions
+// of a row: the changed-event notice's "time" (changedFields), which every
+// write of times_set_at follows, inserts and updates alike (V-816). Pure.
+func timeMoved(was, next *models.Event) bool {
+	return slices.Contains(changedFields(was, next, false), "time")
+}
+
+// changeOf is the write of e over was, while it is at expect (any sequence
+// when nil), with its time verdict. Pure.
+func changeOf(was, e *models.Event, expect *int) rowUpdate {
+	return rowUpdate{e: e, expect: expect, moved: timeMoved(was, e)}
+}
+
 func (s *service) newOverride(row *models.Event, inst instance, now time.Time) {
 	series := inst.series
 	rid := *inst.rid
@@ -674,6 +791,7 @@ func (s *service) newOverride(row *models.Event, inst instance, now time.Time) {
 	row.CalendarID, row.CreatedBy, row.ICalUID = series.CalendarID, series.CreatedBy, series.ICalUID
 	row.RRule, row.UntilAt, row.Exdates, row.Rdates = "", nil, []time.Time{}, []time.Time{}
 	row.Source, row.Sequence, row.CreatedAt, row.GoogleEventID = sourceOneCamp, series.Sequence+1, now, ""
+	row.DAVName = "" // a CalDAV app's name stays its series' (612 holds one live row to a name)
 }
 
 // instanceWrite is a write of row for one instance: its override's update,
@@ -686,7 +804,7 @@ func instanceWrite(inst instance, row *models.Event, expect *int) (batch, error)
 			read := inst.Sequence
 			expect = &read
 		}
-		return batch{updates: []rowUpdate{{e: row, expect: expect}}}, nil
+		return batch{updates: []rowUpdate{changeOf(inst.Event, row, expect)}}, nil
 	}
 	if expect != nil && inst.series.Sequence != *expect {
 		return batch{}, models.ErrStale
@@ -727,6 +845,7 @@ func (s *service) updateThis(ctx context.Context, who *model.UserInfo, inst inst
 	if err := mayChange(roleOf(series, guests, personOf(who)), series); err != nil {
 		return nil, err
 	}
+	theirsAlone(who, series, next)
 	if next.Kind != series.Kind {
 		return nil, inputError("Change what a repeating event is for this and following events, or for all of them.")
 	}
@@ -736,23 +855,41 @@ func (s *service) updateThis(ctx context.Context, who *model.UserInfo, inst inst
 	if err := check(next); err != nil {
 		return nil, err
 	}
-	now := s.now()
+	now := s.now().Truncate(time.Microsecond)
 	next.Changed = changesOf(madeInstance(series, *inst.rid).Event, next)
 	next.UpdatedAt = now
 	if !inst.override {
 		s.newOverride(next, inst, now)
+		next.TimesSetAt = timesSetFor(inst.Event, next, now)
 	}
 	b, err := instanceWrite(inst, next, expect)
 	b.now = now
+	if timeMoved(inst.Event, next) {
+		k, kerr := s.moversKeep(ctx, inst, guests, personOf(who), next.ID, &now)
+		if kerr != nil {
+			return nil, kerr
+		}
+		b.keep = k
+	}
 	if err := s.applyInstance(ctx, who, inst, b, err); err != nil {
 		return nil, err
 	}
-	changed := changedFields(inst.Event, next, false)
-	s.announce(ctx, who, resourceEventBusiness.CalendarEventUpdated, series, guestIDs(guests), map[string]string{
-		"changed": strings.Join(changed, ","), "scope": ScopeThis, "instance": inst.ref})
-	s.tells.tell(ctx, who, telling{what: toldChanged, event: series, was: inst.Event, now: next, ref: inst.ref,
-		guestsBefore: guests, guestsAfter: guests, changed: changed})
+	s.instanceEdited(ctx, who, series, inst.Event, next, inst.ref, guests, true)
 	return next, nil
+}
+
+// instanceEdited announces and tells of one instance of series, ref, changed
+// from was to next, as an edit of one instance does: the web's (updateThis)
+// and an app's in a CalDAV PUT (davEdit). It tells only when told is set: an
+// attendee copy's edit is announced but tells no one (davOrganises).
+func (s *service) instanceEdited(ctx context.Context, who *model.UserInfo, series, was, next *models.Event, ref string, guests []models.Attendee, told bool) {
+	changed := changedFields(was, next, false)
+	s.announce(ctx, who, resourceEventBusiness.CalendarEventUpdated, series, guestIDs(guests), map[string]string{
+		"changed": strings.Join(changed, ","), "scope": ScopeThis, "instance": ref})
+	if told {
+		s.tells.tell(ctx, who, telling{what: toldChanged, event: series, was: was, now: next, ref: ref,
+			guestsBefore: guests, guestsAfter: guests, changed: changed})
+	}
 }
 
 // split is "this and following" from inst, as one batch: the series ends
@@ -773,7 +910,7 @@ func (s *service) split(ctx context.Context, who *model.UserInfo, inst instance,
 	if err != nil {
 		return batch{}, nil, err
 	}
-	now, me := s.now(), personOf(who)
+	now, me := s.now().Truncate(time.Microsecond), personOf(who)
 
 	ended := cloneEvent(series)
 	ended.UpdatedAt = now
@@ -786,7 +923,8 @@ func (s *service) split(ctx context.Context, who *model.UserInfo, inst instance,
 	fresh.ICalUID = fresh.ID.String() + "@onecamp"
 	fresh.CalendarID, fresh.CreatedBy = series.CalendarID, series.CreatedBy
 	fresh.Source, fresh.Sequence, fresh.CreatedAt, fresh.UpdatedAt, fresh.Changed = sourceOneCamp, 0, now, now, []string{}
-	fresh.DeletedAt, fresh.DeletedBy, fresh.GoogleEventID = nil, nil, ""
+	fresh.DeletedAt, fresh.DeletedBy, fresh.GoogleEventID, fresh.DAVName = nil, nil, "", "" // a new series, served at its id
+	fresh.TimesSetAt = timesSetFor(inst.Event, next, now)
 	freshStart, freshLoc, _ := seriesTime(fresh)
 	move := func(t time.Time) time.Time { return rekey(t, at, loc, freshStart, freshLoc) }
 	ended.Exdates, fresh.Exdates = splitTimes(series.Exdates, at, move)
@@ -806,8 +944,9 @@ func (s *service) split(ctx context.Context, who *model.UserInfo, inst instance,
 		return batch{}, nil, err
 	}
 	read := series.Sequence
-	b := batch{updates: []rowUpdate{{e: ended, expect: expect}}, now: now, by: &me,
+	b := batch{updates: []rowUpdate{changeOf(series, ended, expect)}, now: now, by: &me,
 		guard: &seriesGuard{id: series.ID, sequence: &read, overrides: len(ovs)}}
+	var carried []rowUpdate
 	if fresh.RRule == "" {
 		// Not repeating from here: the instance on its own. Its override, if
 		// it has one, becomes it, keeping what it changed by hand that this
@@ -823,7 +962,7 @@ func (s *service) split(ctx context.Context, who *model.UserInfo, inst instance,
 			takeChanges(fresh, own, keep)
 			fresh.ID, fresh.CreatedAt = own.ID, own.CreatedAt
 			fresh.ICalUID = fresh.ID.String() + "@onecamp"
-			b.updates = append(b.updates, rowUpdate{e: fresh})
+			b.updates = append(b.updates, changeOf(own, fresh, nil))
 		} else {
 			b.inserts = []*models.Event{fresh}
 		}
@@ -836,8 +975,9 @@ func (s *service) split(ctx context.Context, who *model.UserInfo, inst instance,
 		// The new series is written before its overrides move onto it (apply
 		// writes new rows first).
 		b.inserts = []*models.Event{fresh}
-		updates, trash := carry(ovs, fresh, at, loc, at, edit, now)
-		b.updates, b.trash = append(b.updates, updates...), trash
+		var trash []uuid.UUID
+		carried, trash = carry(ovs, fresh, at, loc, at, edit, now)
+		b.updates, b.trash = append(b.updates, carried...), trash
 	}
 	copied, err := copyGuests(guests, fresh.ID)
 	if err != nil {
@@ -846,6 +986,11 @@ func (s *service) split(ctx context.Context, who *model.UserInfo, inst instance,
 	b.guests = append(b.guests, copied...)
 	if b.files, err = s.carriedFiles(ctx, series.ID, fresh.ID); err != nil {
 		return batch{}, nil, err
+	}
+	if timeMoved(inst.Event, fresh) {
+		// The new series has no answers for one occurrence alone yet: the
+		// copied series answer is what every carried override reads.
+		b.keep = keptOnEvery(keepFor(inst.Event, guests, me, fresh.ID, fresh.ID, nil, &now), guests, me, leftAtOwnTime(carried), nil)
 	}
 	return b, fresh, nil
 }
@@ -858,6 +1003,7 @@ func (s *service) splitAt(ctx context.Context, who *model.UserInfo, inst instanc
 	if err := mayChange(roleOf(series, guests, personOf(who)), series); err != nil {
 		return nil, err
 	}
+	theirsAlone(who, series, next)
 	g, err := s.guestsFor(ctx, series, guests, wanted, s.now())
 	if err != nil {
 		return nil, err
@@ -891,7 +1037,7 @@ func (s *service) deleteThis(ctx context.Context, who *model.UserInfo, inst inst
 	default:
 		return ErrEventNotFound
 	}
-	now, me := s.now(), personOf(who)
+	now, me := s.now().Truncate(time.Microsecond), personOf(who)
 	gone := cloneEvent(inst.Event)
 	gone.Status, gone.UpdatedAt = statusCancelled, now
 	if !inst.override {
@@ -964,9 +1110,9 @@ func (s *service) restoreThis(ctx context.Context, who *model.UserInfo, series *
 	}
 	now := s.now()
 	back := cloneEvent(o)
-	back.Status, back.UpdatedAt = statusConfirmed, now
+	back.Status, back.UpdatedAt, back.DAVName = statusConfirmed, now, "" // an instance is never served at its series' name
 	seq := series.Sequence
-	b := batch{updates: []rowUpdate{{e: back}}, restore: []uuid.UUID{o.ID}, now: now,
+	b := batch{updates: []rowUpdate{changeOf(o, back, nil)}, restore: []uuid.UUID{o.ID}, now: now,
 		guard: &seriesGuard{id: series.ID, sequence: &seq, overrides: -1}}
 	if !isInstance(series, rid) {
 		back.SeriesID, back.RecurrenceID, back.Changed = nil, nil, []string{}

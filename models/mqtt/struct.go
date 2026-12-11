@@ -540,10 +540,14 @@ type MqttUserDevice struct {
 }
 
 type MqttChatComment struct {
-	Type           int8                       `json:"type"`
-	ChatUuid       string                     `json:"messaage_id,omitempty"`
-	ChatGrpId      string                     `json:"chat_grp_id,omitempty"`
-	ChatCreatedAt  *time.Time                 `json:"created_at,omitempty"`
+	Type          int8       `json:"type"`
+	ChatUuid      string     `json:"messaage_id,omitempty"`
+	ChatGrpId     string     `json:"chat_grp_id,omitempty"`
+	ChatCreatedAt *time.Time `json:"created_at,omitempty"`
+	// UpdatedAt is an edit's time; a change that is no edit (a link
+	// preview taken off, business/LinkPreview) sends none, and the web app
+	// marks the reply edited only when it is sent.
+	UpdatedAt      *time.Time                 `json:"updated_at,omitempty"`
 	HTMLText       string                     `json:"body_text,omitempty"`
 	CommentUuid    string                     `json:"comment_uuid,omitempty"`
 	UserUuid       string                     `json:"user_uuid,omitempty"`

@@ -1,0 +1,18 @@
+-- no-transaction
+-- Migration 640 (airtable-16, CODE-REVIEWER-867): one table's rows in id
+-- order. Global search writes a table's rows' entries again after a change
+-- to the table, 200 rows a read in id order (domain/DataTable
+-- TableSearchRowsAfterSQL: table_id = $3 AND id > $1 AND deleted_at IS NULL
+-- ORDER BY id). No index had that order for one table: Postgres walked the
+-- primary key over every table's rows and kept this table's, or read all
+-- of a small table's rows and sorted them, for every read; and a session's
+-- plan made for one table ran for the next. This index answers each read
+-- from its own 200 entries, whatever the table's share of the rows.
+-- CONCURRENTLY: built without blocking writes; one statement per file,
+-- outside a transaction (sqlx reads the first line). A build that fails
+-- leaves an INVALID index, which a rerun skips (IF NOT EXISTS) and records
+-- as applied, so running the migrations again never mends it: make
+-- check_indexes names it and prints its repair (REINDEX INDEX CONCURRENTLY
+-- public.idx_data_table_rows_table_id;).
+-- store-choice: an index on data_table_rows, which is Postgres (STORE-OWNERSHIP.md: data_table_rows, class J), for a read of its own rows (global search's per-table walk): no table, no column, no copy | dgraph-checked: connectDgraphDB.go types and predicates for DataTable, data_table, table_row, row: no type for tables or rows (a row's page is a Doc whose doc_host_kind/doc_host_uuid name the row by id, docs D-18; untouched)
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_data_table_rows_table_id ON data_table_rows (table_id, id) WHERE deleted_at IS NULL;

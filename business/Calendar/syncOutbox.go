@@ -132,6 +132,46 @@ func (s *service) runSyncSink(ctx context.Context, ev outboxBusiness.Event) erro
 	return errors.Join(errs...)
 }
 
+// remotesNow is where link sends each of its person's calendars now, and
+// those calendars, as the sweep would: a calendar not read whole yet is held.
+// personal is the link's person's own calendar (personalOf).
+func (s *service) remotesNow(ctx context.Context, link *models.SyncLink, personal func() (uuid.UUID, error)) (map[uuid.UUID]calendarSyncBusiness.Remote, []uuid.UUID, error) {
+	cals, err := s.ledger.calendarsOf(ctx, link.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	held := map[string]bool{} // what the sweep would hold: not read whole yet
+	for _, c := range cals {
+		held[c.RemoteID] = unread(c)
+	}
+	remotes, calendars := s.remotesOf(link, cals, held, personal)
+	return remotes, calendars, nil
+}
+
+// googleSyncSends is where a synced Google link of e's owner sends e, as
+// its push would (pushEventTo). When there is one, two-way sync alone writes
+// e at Google (F2): "Add to Google Calendar too" makes no copy of its own,
+// and a copy it made before is the sync's to keep (pushOne takes it over,
+// or deletes it once e is on another calendar there).
+func (s *service) googleSyncSends(ctx context.Context, e *models.Event) (*models.SyncLink, calendarSyncBusiness.Remote, bool) {
+	links, err := s.ledger.syncedLinksOf(ctx, e.CreatedBy)
+	if err != nil {
+		return nil, calendarSyncBusiness.Remote{}, false
+	}
+	// The person's Google link: the one-event copy writes through their one
+	// Google connection, which is that link's account.
+	i := slices.IndexFunc(links, func(l *models.SyncLink) bool { return l.Provider == "google" })
+	if i < 0 {
+		return nil, calendarSyncBusiness.Remote{}, false
+	}
+	remotes, _, err := s.remotesNow(ctx, links[i], s.personalOf(ctx, e.CreatedBy))
+	if err != nil {
+		return nil, calendarSyncBusiness.Remote{}, false
+	}
+	remote := remotes[e.CalendarID]
+	return links[i], remote, remote.ID != ""
+}
+
 // pushEventTo sends the event id to one link, if it is the link's to send
 // now (changedAmong: as the sweep's changedSince would pick it). personal
 // is the link's person's own calendar (personalOf).
@@ -147,15 +187,10 @@ func (s *service) pushEventTo(ctx context.Context, link *models.SyncLink, id uui
 		return nil // the sweep is sending this link now: it sends the change (changedSince), no attempt spent
 	}
 	defer pushing.Release(link.ID.String())
-	cals, err := s.ledger.calendarsOf(ctx, link.ID)
+	remotes, calendars, err := s.remotesNow(ctx, link, personal)
 	if err != nil {
 		return err
 	}
-	held := map[string]bool{} // what the sweep would hold: not read whole yet
-	for _, c := range cals {
-		held[c.RemoteID] = unread(c)
-	}
-	remotes, calendars := s.remotesOf(link, cals, held, personal)
 	changed, err := s.ledger.changedAmong(ctx, link.ID, link.PersonID, calendars, []uuid.UUID{id}, s.now())
 	if err != nil || len(changed) == 0 {
 		return err

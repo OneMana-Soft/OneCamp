@@ -10,11 +10,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -25,7 +23,6 @@ import (
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
 	"github.com/akashc777/OneCamp/models/taskread"
 	"github.com/akashc777/OneCamp/tests/integration"
-	"github.com/akashc777/OneCamp/tests/integration/dgfixture"
 	"github.com/google/uuid"
 )
 
@@ -340,38 +337,20 @@ func TestLinear20AOpenCutKeepsTheSoonestDueAndSaysSo(t *testing.T) {
 // headroom. deps.forecast keeps its 180 ms on the standard seed.
 const veryLargeForecastP95 = 800 * time.Millisecond
 
-// A 15k-task read feels a busy machine that the calibration's 1 ms lookup
-// doesn't: at load 47.6 it took 823 ms with the calibration at x1.00. So this
-// budget alone also scales by the load it was measured under, max(1,
-// load1/25), at most 3x; above load 75 such a scale says nothing, and the
-// timing isn't judged (main, 29 Oct 16:5x). VERIFY's quiet baseline runs it
-// unscaled, as the record.
+// A 15k-task read feels a busy or small machine that a 1 ms lookup doesn't
+// (823 ms at load 47.6 with that lookup at x1.00; over 800 ms on GitHub's
+// 2-vCPU runner at load 2.2, the load scale x1.00 too). So it is measured by
+// measureWall beside a reference read of the same project's 15,100 tasks
+// (raw DQL), and its budget scales by that reference's p95 over
+// veryLargeRefQuiet. That reference was measured once, on the SR650 (5 Dec
+// 2026): 255 ms at load 40, the forecast 939 ms there against 1,361; never
+// at load 25. Chosen: 150 ms, 255 times 25/40 (159, the step down to load 25
+// the removed load rule made), rounded down, as boardTasksQuiet. Above load
+// 75 the time isn't judged (main, 29 Oct 16:5x), as before.
 const (
-	veryLargeMeasuredLoad = 25.0
-	veryLargeMaxLoadScale = 3.0
-	veryLargeJudgedLoad   = 75.0
+	veryLargeRefQuiet   = 150 * time.Millisecond
+	veryLargeJudgedLoad = 75.0
 )
-
-// veryLargeLoadScale is the budget's load factor at load, and whether a
-// timing at that load is judged at all.
-func veryLargeLoadScale(load float64) (scale float64, judged bool) {
-	return min(max(load/veryLargeMeasuredLoad, 1), veryLargeMaxLoadScale), load <= veryLargeJudgedLoad
-}
-
-// The very-large budget's load factor: none up to the load it was measured
-// at, then with the load, at most 3x; past load 75 the timing isn't judged.
-func TestLinear20AVeryLargeBudgetScalesWithTheLoadUpToThreeTimes(t *testing.T) {
-	for _, c := range []struct {
-		load   float64
-		scale  float64
-		judged bool
-	}{{0, 1, true}, {16, 1, true}, {25, 1, true}, {47.6, 1.904, true}, {75, 3, true}, {75.1, 3, false}, {120, 3, false}} {
-		scale, judged := veryLargeLoadScale(c.load)
-		if math.Abs(scale-c.scale) > 1e-9 || judged != c.judged {
-			t.Errorf("at load %v: x%v, judged %v; want x%v, judged %v", c.load, scale, judged, c.scale, c.judged)
-		}
-	}
-}
 
 // Open tasks alone over the plan read's limit, at its real limit (main, 29 Oct
 // 15:3x and 16:1x): with 10,000 open tasks, all dated and 200 of them in a
@@ -416,40 +395,33 @@ func TestLinear20ATenThousandOpenTasksAreCutAndSaidWithinTheBudget(t *testing.T)
 		}
 	}
 
-	run := func(ctx context.Context, _ *dgfixture.Fixture) (int, error) {
-		got, err := taskBusiness.Forecast(ctx, w.p, time.Now(), time.UTC, ana)
-		if err != nil {
-			return 0, err
+	// The work, counted: the forecast of 15,100 tasks makes the round trips
+	// deps.forecast's line says it makes for the standard seed's 369 (the plan
+	// read, then the graph's counts), and counts every open task.
+	trips := countingClient(t, w.dg.Endpoint)
+	var forecastTrips int
+	for _, b := range dgraphBudgets {
+		if b.Query == "deps.forecast" {
+			forecastTrips = b.Trips
 		}
-		return int(got.Open), nil
 	}
-	// As the budget table does (TestDgraphQueryBudgets), a read over its budget
-	// is measured once more before it fails: a burst on a busy machine passes,
-	// a read that got slower doesn't.
-	var p95, allowed time.Duration
-	var load float64
-	var judged bool
-	for attempt := 1; ; attempt++ {
-		scale, cal := calibrate(ctx, t, ana.Uuid)
-		var err error
-		_, p95, _, _, err = measure(ctx, nil, run, &roundTrips{})
-		if err != nil {
-			t.Fatalf("the forecast of %d open tasks cut at %d: %v", open, limit, err)
-		}
-		load, _ = strconv.ParseFloat(load1(), 64)
-		var byLoad float64
-		byLoad, judged = veryLargeLoadScale(load)
-		allowed = time.Duration(float64(veryLargeForecastP95) * scale * byLoad)
-		t.Logf("the forecast at %d open (links count %d) and %d finished, measure %d: p95 %v, budget %v (x%.2f by the calibration %v, x%.2f by the load %.2f)", open, limit, done, attempt, p95, allowed, scale, cal, byLoad, load)
-		if !judged || p95 <= allowed || attempt == 2 {
-			break
-		}
+	forecast := wallRead{Name: "forecast.15k", Budget: veryLargeForecastP95, NotJudgedAbove: veryLargeJudgedLoad,
+		Run: func(ctx context.Context) (int, error) {
+			got, err := taskBusiness.Forecast(ctx, w.p, time.Now(), time.UTC, ana)
+			if err != nil {
+				return 0, err
+			}
+			return int(got.Open), nil
+		}}
+	r := measureWall(ctx, t, "l20", forecast, projectTasksRef(w.p, open+done, veryLargeRefQuiet), trips, false)
+	if forecastTrips == 0 || r.Trips != forecastTrips || r.Items != open {
+		t.Errorf("the forecast of %d open tasks cut at %d makes %d Dgraph round trips and counts %d open; want deps.forecast's %d and %d", open, limit, r.Trips, r.Items, forecastTrips, open)
 	}
 	switch {
-	case !judged:
-		t.Logf("the forecast's timing isn't judged: at load %.2f (over %.0f) even a %.0fx budget says nothing", load, veryLargeJudgedLoad, veryLargeMaxLoadScale)
-	case p95 > allowed:
-		t.Errorf("the forecast of %d open tasks cut at %d: p95 %v over its budget %v, twice", open, limit, p95, allowed)
+	case r.Status == "NOT JUDGED":
+		t.Logf("the forecast's timing isn't judged: at load %s (over %.0f) its time says nothing", r.Load1, veryLargeJudgedLoad)
+	case r.Over():
+		t.Errorf("the forecast of %d open tasks cut at %d: p95 %.2f ms over its budget %.2f ms (%v x%.2f by the reference read), twice", open, limit, r.P95ms, r.BudgetMS, veryLargeForecastP95, r.Scale)
 	}
 }
 

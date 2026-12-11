@@ -76,9 +76,18 @@ func TestAWindowAtAPlaceIsTheRowsThere(t *testing.T) {
 		return got
 	}
 	// check jumps along every row of the view, all (the windows in order),
-	// and past its last; the cursor after a jump is kind's.
-	check := func(name string, spec query.Spec, all []string, kind string) {
+	// and past its last. A jump goes on as its view's first window does: a
+	// view a walk answers has its ladder made by its counted first window
+	// and its jumps walk from a rung (ladder.go, airtable-16); the one
+	// query's and the evaluator's jump from their place.
+	check := func(name string, spec query.Spec, all []string) {
 		t.Helper()
+		first, err := query.Queries.Run(rowQuery.WithCount(ctx), who, spec, query.Page{Size: windowSize})
+		if err != nil {
+			t.Fatalf("%s: its first window: %v", name, err)
+		}
+		rowQuery.WaitForLadders()
+		kind := cursorKindOf(t, first.Next)
 		for _, at := range []int{1, 3*windowSize + 7, len(all) / 2, len(all) - windowSize/2, len(all) - 1} {
 			res := jump(name, spec, at)
 			l.same(fmt.Sprintf("%s: the window at %d", name, at), res.IDs, all[at:min(at+windowSize, len(all))])
@@ -109,9 +118,7 @@ func TestAWindowAtAPlaceIsTheRowsThere(t *testing.T) {
 		if len(all) < 10*windowSize {
 			t.Fatalf("%s: %d rows, too few to jump in", s.name, len(all))
 		}
-		// A jump is the one query's from its place: a walk or a list would
-		// read every row before it to get there.
-		check(s.name, s.spec, all, "sql")
+		check(s.name, s.spec, all)
 	}
 
 	// Past what a count reaches, no place is known: a bad page.
@@ -154,5 +161,5 @@ func TestAWindowAtAPlaceIsTheRowsThere(t *testing.T) {
 	if len(all) != smallRows {
 		t.Fatalf("the evaluator's read: %d rows, want %d", len(all), smallRows)
 	}
-	check("the evaluator's read", spec, all, "worked")
+	check("the evaluator's read", spec, all)
 }

@@ -231,15 +231,17 @@ func TestSendingAFormAddsItsRowAsItsOwner(t *testing.T) {
 	var cells map[string]any
 	outside := false
 	saved := struct {
-		write  func(context.Context, rowLedger.By, uuid.UUID, []rowLedger.RowInput, rowLedger.Position) ([]*tableModel.Row, error)
-		record func(context.Context, uuid.UUID, *uuid.UUID, *uuid.UUID, []byte) (uuid.UUID, error)
-		count  func(context.Context, uuid.UUID, time.Time) (int, error)
-		tell   func(context.Context, map[string]interface{})
-	}{writeRows, recordSubmission, countSince, tellRules}
+		write func(context.Context, rowLedger.By, uuid.UUID, []rowLedger.RowInput, rowLedger.Position) ([]*tableModel.Row, error)
+		claim func(context.Context, uuid.UUID, time.Time, int, []byte) (uuid.UUID, bool, error)
+		keep  func(context.Context, uuid.UUID, *uuid.UUID, *uuid.UUID, []byte) error
+		tell  func(context.Context, map[string]interface{})
+	}{writeRows, claimSubmission, keepSubmission, tellRules}
 	t.Cleanup(func() {
-		writeRows, recordSubmission, countSince, tellRules = saved.write, saved.record, saved.count, saved.tell
+		writeRows, claimSubmission, keepSubmission, tellRules = saved.write, saved.claim, saved.keep, saved.tell
 	})
-	countSince = func(context.Context, uuid.UUID, time.Time) (int, error) { return 0, nil }
+	claimSubmission = func(context.Context, uuid.UUID, time.Time, int, []byte) (uuid.UUID, bool, error) {
+		return uuid.New(), true, nil
+	}
 	writeRows = func(ctx context.Context, b rowLedger.By, id uuid.UUID, rows []rowLedger.RowInput, _ rowLedger.Position) ([]*tableModel.Row, error) {
 		by, cells, outside = b, rows[0].Cells, helpers.IsPublicSubmission(ctx)
 		if id != table {
@@ -248,12 +250,12 @@ func TestSendingAFormAddsItsRowAsItsOwner(t *testing.T) {
 		return []*tableModel.Row{{Id: row, TableId: table}}, nil
 	}
 	var kept *uuid.UUID
-	recordSubmission = func(_ context.Context, _ uuid.UUID, task, r *uuid.UUID, _ []byte) (uuid.UUID, error) {
+	keepSubmission = func(_ context.Context, _ uuid.UUID, task, r *uuid.UUID, _ []byte) error {
 		if task != nil {
 			t.Error("a row's submission names a task")
 		}
 		kept = r
-		return uuid.New(), nil
+		return nil
 	}
 	told := false
 	tellRules = func(context.Context, map[string]interface{}) { told = true }
@@ -285,7 +287,28 @@ func TestSendingAFormAddsItsRowAsItsOwner(t *testing.T) {
 	var fe *FormError
 	err := Submit(context.Background(), l.form.Token, map[string]any{"name": "Acme"}, formula.NumberSigns{}, "", "", time.Now())
 	if !errors.As(err, &fe) || strings.Contains(fe.Error(), "Phone") {
-		t.Errorf("a row the table refuses: %v, want a FormError that doesn't name the table's columns", err)
+		t.Fatalf("a row the table refuses: %v, want a FormError that doesn't name the table's columns", err)
+	}
+	plain := fe.Error()
+
+	// The table's edit rules refusing the row (a column locked to named
+	// members) is told the same way: whoever answers may not see the table,
+	// so the form never says that a rule exists, nor whom it names.
+	writeRows = func(context.Context, rowLedger.By, uuid.UUID, []rowLedger.RowInput, rowLedger.Position) ([]*tableModel.Row, error) {
+		return nil, &tableAccess.Refusal{Words: tableAccess.ColumnLocked("Tier", []string{"Ana Silva"}, "Ben Okafor")}
+	}
+	fe = nil
+	err = Submit(context.Background(), l.form.Token, map[string]any{"name": "Acme"}, formula.NumberSigns{}, "", "", time.Now())
+	if !errors.As(err, &fe) {
+		t.Fatalf("a row the edit rules refuse: %v, want a FormError", err)
+	}
+	for _, said := range []string{"Ana", "Ben", "Tier", "lock", "rule"} {
+		if strings.Contains(strings.ToLower(fe.Error()), strings.ToLower(said)) {
+			t.Errorf("a row the edit rules refuse tells whoever answers %q (it says %q)", said, fe.Error())
+		}
+	}
+	if fe.Error() != plain {
+		t.Errorf("a row the edit rules refuse: %q, want the form's ordinary answer %q", fe.Error(), plain)
 	}
 }
 

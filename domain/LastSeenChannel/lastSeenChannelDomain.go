@@ -63,8 +63,3 @@ func BulkUpdateLastSeenChannelForUser(ctx context.Context, userID uuid.UUID, cha
 func GetLastSeenChannel(ctx context.Context, userID, channelID uuid.UUID) (time.Time, bool, error) {
 	return models.GetLastSeenChannel(ctx, userID, channelID)
 }
-
-// GetAllLastSeenChannelsForUser returns channel_id → last-seen for the user.
-func GetAllLastSeenChannelsForUser(ctx context.Context, userID uuid.UUID) (map[string]time.Time, error) {
-	return models.GetAllLastSeenChannelsForUser(ctx, userID)
-}

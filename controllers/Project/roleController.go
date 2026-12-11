@@ -14,6 +14,7 @@ import (
 	business "github.com/akashc777/OneCamp/business/Project"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	workAccess "github.com/akashc777/OneCamp/business/WorkAccess"
+	workRoleBusiness "github.com/akashc777/OneCamp/business/WorkRole"
 	projectaccess "github.com/akashc777/OneCamp/controllers/ProjectAccess"
 	"github.com/akashc777/OneCamp/helpers"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
@@ -22,9 +23,10 @@ import (
 )
 
 // SetMemberRole gives someone in the project a role: admin, member,
-// commenter or viewer. POST /project/{project_uuid}/members/{user_uuid}/role
-// {role}. For the project's admins and its team's admins; its creator stays
-// one of its admins.
+// commenter or viewer, or one of the workspace's own as "custom:<id>"
+// (jira-14). POST /project/{project_uuid}/members/{user_uuid}/role {role}.
+// For the project's admins and its team's admins; its creator stays one of
+// its admins.
 func SetMemberRole(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	me, _ := ctx.Value(helpers.UserInfoContextKey).(userModels.UserInfo)
@@ -35,9 +37,9 @@ func SetMemberRole(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "That request couldn't be read."})
 		return
 	}
-	to, ok := workAccess.ParseRole(strings.TrimSpace(in.Role))
+	to, custom, ok := parseRoleChoice(strings.TrimSpace(in.Role))
 	if !ok {
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "A role is admin, member, commenter or viewer."})
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "A role is admin, member, commenter, viewer or one of the workspace's own."})
 		return
 	}
 	projectID, err := uuid.Parse(chi.URLParam(r, "project_uuid"))
@@ -72,18 +74,54 @@ func SetMemberRole(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "A guest can't have a role here. Share the project with them instead."})
 		return
 	}
-	if err := business.SetRole(ctx, me.UserPostgresInfo.Id, projectID, p.Uid, target, len(p.Admins) > 0, to); err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/SetMemberRole err: %+v", err)
-		helpers.WriteRetryLater(w, "Couldn't change their role.")
+	data := map[string]string{"user_uuid": target.Uuid}
+	if custom != uuid.Nil {
+		role, err := workRoleBusiness.Get(ctx, custom)
+		if errors.Is(err, workRoleBusiness.ErrNotFound) {
+			helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": err.Error()})
+			return
+		}
+		if err != nil {
+			helpers.WriteReadFailure(w, r, err, "role", "controllers/SetMemberRole")
+			return
+		}
+		to = workAccess.FloorOf(role.Adds)
+		err = business.SetCustomRole(ctx, me.UserPostgresInfo.Id, projectID, p.Uid, target, len(p.Admins) > 0, role)
+		if errors.Is(err, workRoleBusiness.ErrNotFound) { // removed since the read above: nothing changed
+			helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": err.Error()})
+			return
+		}
+		if err != nil {
+			helpers.WriteWriteFailure(w, r, err, "Couldn't change their role.", "controllers/SetMemberRole")
+			return
+		}
+		data["custom_role_id"], data["custom_role_name"] = role.ID.String(), role.Name
+	} else if err := business.SetRole(ctx, me.UserPostgresInfo.Id, projectID, p.Uid, target, len(p.Admins) > 0, to); err != nil {
+		helpers.WriteWriteFailure(w, r, err, "Couldn't change their role.", "controllers/SetMemberRole")
 		return
 	}
 	business.RecordMemberChange(r, resourceEventBusiness.ProjectChanged, "project.member.role", "Changed what someone can do in a project", p.Uuid, target.Uuid, to)
-	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": doneWords[changeRole], "data": map[string]string{"user_uuid": target.Uuid, "role": string(to)}})
+	data["role"] = string(to)
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": doneWords[changeRole], "data": data})
+}
+
+// parseRoleChoice reads a role as SetMemberRole takes it: a built-in role, or
+// "custom:<id>" for one of the workspace's own (custom is uuid.Nil for a
+// built-in one). Pure.
+func parseRoleChoice(s string) (workAccess.Role, uuid.UUID, bool) {
+	if id, ok := strings.CutPrefix(s, "custom:"); ok {
+		custom, err := uuid.Parse(id)
+		return workAccess.RoleNone, custom, err == nil && custom != uuid.Nil
+	}
+	to, ok := workAccess.ParseRole(s)
+	return to, uuid.Nil, ok
 }
 
 // projectPolicyKeys are the policies a project can set for itself, in the
 // order its settings show them.
-var projectPolicyKeys = []string{policyBusiness.ProjectsEditWho.Key, policyBusiness.ProjectsTriage.Key, policyBusiness.ProjectsTriagePriority.Key}
+var projectPolicyKeys = []string{policyBusiness.ProjectsEditWho.Key, policyBusiness.ProjectsTriage.Key, policyBusiness.ProjectsTriagePriority.Key,
+	policyBusiness.ProjectsFieldsStatusWho.Key, policyBusiness.ProjectsFieldsDatesWho.Key, policyBusiness.ProjectsFieldsAssigneeWho.Key,
+	policyBusiness.ProjectsFieldsValuesWho.Key, policyBusiness.ProjectsFieldsPlanningWho.Key, policyBusiness.ProjectsFieldsContentWho.Key}
 
 // ProjectPolicies is the policies a project can set for itself, as they stand
 // for it: "Who can change tasks" and triage. GET /project/{project_uuid}/policies.

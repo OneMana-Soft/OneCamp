@@ -26,7 +26,7 @@ import (
 // app's own functions as the token's member, so a call sees and changes
 // exactly what that member can in the app (condition c).
 func APIOps() []v1api.Op {
-	return append([]v1api.Op{{
+	ops := append([]v1api.Op{{
 		Name:    "tables.rows.query",
 		Summary: "A table's rows, filtered, sorted and searched as a view does, a page at a time",
 		Method:  http.MethodPost, Path: "/tables/{id}/rows/query", Scope: apiTokenBusiness.ScopeTablesRead,
@@ -63,6 +63,11 @@ func APIOps() []v1api.Op {
 		Reach:     tableReach,
 		Serve:     serveRowUpdate,
 	}}, slices.Concat(rowOps(), schemaOps(), commentOps(), tableOps())...)
+	// Every op's refusals are the API's one refusal (refusing).
+	for i := range ops {
+		ops[i].Serve = refusing(ops[i].Serve).Serve
+	}
+	return ops
 }
 
 // tableReach is the table a call names: an app's token is held to the tables
@@ -125,12 +130,12 @@ func serveRowUpdate(ctx context.Context, call v1api.Call) (any, error) {
 	}
 	values, _ := call.Args["values"].(map[string]any)
 	// The row ledger's one write path: no version is PatchRow, a version is a
-	// batch of one that refuses a row changed since. A table the member can't
-	// open is one that isn't there, as the query answers it (unseen): a 403
-	// would tell the token it exists.
+	// batch of one that refuses a row changed since. A refusal is said by what
+	// the member may know of the table (refusing): one they can't open is one
+	// that isn't there, one they only view refuses the write.
 	done, set, err := ledgerWriter{}.patch(ctx, apiBy(ctx, actor), table, []rowLedger.RowPatch{{Row: row, Cells: values, Version: int64Of(call.Args["version"])}})
 	if err != nil {
-		return nil, apiErr(unseen(err))
+		return nil, apiErr(err)
 	}
 	if len(done) != 1 {
 		return nil, apiErr(errRowNotFound)
@@ -166,7 +171,7 @@ func idArg(args map[string]any, name string) (uuid.UUID, error) {
 	s, _ := args[name].(string)
 	id, err := uuid.Parse(s)
 	if err != nil {
-		return uuid.Nil, v1api.Errorf(http.StatusNotFound, "not_found", "", "there is no %s %q", name, s)
+		return uuid.Nil, v1api.Refuse(v1api.Unseen, "")
 	}
 	return id, nil
 }
@@ -192,7 +197,9 @@ const retryRows = 5
 // marker from another query) is the caller's to fix: a 400 in the query's own
 // words (business/RowQuery Refusal), as the app's view says it. Rows still
 // being worked out, or that couldn't be read just now, are the server's: a
-// 503 that says when to ask again. Anything else stays the API's 500.
+// 503 that says when to ask again. A refusal (isRefusal) goes out as it is,
+// for the op's one pass (refusing) to say by what the caller may know.
+// Anything else stays the API's 500.
 func apiErr(err error) error {
 	var re model.RowErrors
 	if errors.As(err, &re) && len(re) == 1 {
@@ -233,18 +240,12 @@ func apiErr(err error) error {
 		return v1api.ErrVersion
 	case errors.As(err, &bad):
 		return v1api.Errorf(http.StatusBadRequest, "invalid_argument", "", "%s", bad.msg)
-	case IsForbidden(err):
-		return v1api.Errorf(http.StatusForbidden, "forbidden", "", tableAccess.AnswerForbidden)
-	case IsNotFound(err):
-		return v1api.Errorf(http.StatusNotFound, "not_found", "", tableAccess.AnswerUnseen)
-	case IsRowNotFound(err):
-		return v1api.Errorf(http.StatusNotFound, "not_found", "", "there is no such row")
-	case errors.Is(err, errFieldNotFound):
-		return v1api.Errorf(http.StatusNotFound, "not_found", "", "there is no such field")
-	case IsViewNotFound(err):
-		return v1api.Errorf(http.StatusNotFound, "not_found", "", "there is no such view")
 	case errors.Is(err, errViewLocked):
 		return v1api.Errorf(http.StatusConflict, "locked", "a manager of the table unlocks it", "%s", errViewLocked.Error())
+	// A restore whose base was deleted: the caller's to fix by naming a base,
+	// in the app's words (BaseDeletedWords).
+	case IsBaseDeleted(err):
+		return v1api.Errorf(http.StatusBadRequest, "invalid_argument", "", "%s", BaseDeletedWords)
 	}
 	return err
 }

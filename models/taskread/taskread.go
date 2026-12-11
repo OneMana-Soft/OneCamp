@@ -25,6 +25,7 @@ package taskread
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"sort"
 	"strings"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/akashc777/OneCamp/helpers"
 	dgraphStruct "github.com/akashc777/OneCamp/models/dgraph"
+	"github.com/akashc777/OneCamp/models/pgexec"
 	restrictionModel "github.com/akashc777/OneCamp/models/postgres/TaskRestriction"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
 	"github.com/akashc777/OneCamp/models/taskread/generation"
@@ -53,6 +55,12 @@ var Decide func(ctx context.Context, reader string) (map[string]bool, error)
 // them by id. business/Triage sets it as it loads; until it does, nothing
 // waits.
 var Waiting func(ctx context.Context) (map[string]bool, error)
+
+// Plan is the Postgres reads Decide makes for reader, planned for a request
+// to send beside reads of its own in one round trip (pgexec.Together), and
+// what they read (ahead), which Decide then takes from Ahead instead of
+// reading again. business/WorkAccess sets it with Decide; nil plans nothing.
+var Plan func(ctx context.Context, reader string) (ahead any, reads pgexec.Planned)
 
 // everyRestricted is every restricted task, by uuid: what is hidden while
 // nothing decides (Decide unset). A seam for tests.
@@ -95,6 +103,52 @@ const (
 type holder struct {
 	mu   sync.Mutex
 	byID map[string]*decision
+	// ahead is what Planned read ahead for a reader's decision (Plan).
+	ahead map[string]any
+	kept  map[string]*keptAnswer
+}
+
+type keptAnswer struct {
+	once sync.Once
+	at   int64 // generation.Bumps() when it was made
+	v    any
+	err  error
+}
+
+// Keep is fill's answer for key in ctx's request, worked out once where
+// Install left a place and the request only reads (generation.IsCacheable):
+// the rows one read of a page decided by are the rows the rest of it decides
+// by, until this process commits a change to the rows (generation.Bumps
+// moves), after which fill works it out again: a request never keeps rows
+// older than a change made beside it. A write, or a ctx with no place, calls
+// fill each time: writes read fresh. A key asked for as another type than it
+// was kept as is an error, never a zero answer.
+func Keep[T any](ctx context.Context, key string, fill func() (T, error)) (T, error) {
+	h, ok := ctx.Value(holderKey).(*holder)
+	if !ok || h == nil || !generation.IsCacheable(ctx) {
+		return fill()
+	}
+	h.mu.Lock()
+	if h.kept == nil {
+		h.kept = map[string]*keptAnswer{}
+	}
+	at := generation.Bumps()
+	k, ok := h.kept[key]
+	if !ok || k.at != at {
+		k = &keptAnswer{at: at}
+		h.kept[key] = k
+	}
+	h.mu.Unlock()
+	k.once.Do(func() { k.v, k.err = fill() })
+	var zero T
+	if k.v == nil {
+		return zero, k.err
+	}
+	v, ok := k.v.(T)
+	if !ok {
+		return zero, fmt.Errorf("taskread: %q was kept as %T, asked for as %v", key, k.v, reflect.TypeOf(&zero).Elem())
+	}
+	return v, k.err
 }
 
 type decision struct {
@@ -221,6 +275,47 @@ func From(ctx context.Context) (Filter, error) {
 		return d.f, d.err
 	}
 	return decide(ctx, reader)
+}
+
+// Planned is the reads From makes for ctx's reader (Plan), for a request
+// with reads of its own to send first: it sends them in one round trip
+// (pgexec.Together), and its reader's decision takes what they read (Ahead)
+// instead of reading it again. It lives on the request's place (Install), as
+// the decision does, so work Detached from a read decides from the rows.
+// Nothing is planned for a system read, with no place to keep it, once the
+// request has asked for its reader's filter, or while nothing plans.
+func Planned(ctx context.Context) pgexec.Planned {
+	h, ok := ctx.Value(holderKey).(*holder)
+	if !ok || h == nil || System(ctx) || Decide == nil || Plan == nil {
+		return pgexec.Planned{}
+	}
+	reader := ReaderOf(ctx)
+	h.mu.Lock()
+	_, asked := h.byID[reader]
+	h.mu.Unlock()
+	if asked {
+		return pgexec.Planned{}
+	}
+	ahead, reads := Plan(ctx, reader)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.ahead == nil {
+		h.ahead = map[string]any{}
+	}
+	h.ahead[reader] = ahead
+	return reads
+}
+
+// Ahead is what Planned read ahead for ctx's reader on this request (Plan's
+// ahead), or nil.
+func Ahead(ctx context.Context) any {
+	h, ok := ctx.Value(holderKey).(*holder)
+	if !ok || h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.ahead[ReaderOf(ctx)]
 }
 
 // For is the filter for one person by user uuid, whoever is reading ctx: what

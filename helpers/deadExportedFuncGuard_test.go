@@ -399,6 +399,18 @@ var exemptFromDeadExportedCheck = map[string]string{
 	"ObservePushesForTest": "shows the integration test every push a path asks for, so whom a " +
 		"guest's message, reply or doc comment reaches is checked against real stores. The harness " +
 		"has no Firebase project, and without one MultiCastPush sends nothing there is to look at.",
+	"FieldRulesForTest": "gives every project a set of field rules (business/WorkAccess, asana-14) " +
+		"without a policy store, so business/Task's unit tests prove each task write door outside " +
+		"WorkAccess (the doc to-do, the thread, bulk) is shut by the rule through the one check, " +
+		"and not by a copy of it.",
+	"ObserveRefusalsForTest": "shows business/Task's unit tests the refusal rows a field rule " +
+		"records (business/WorkAccess recordRefusals) in place of writing them to the audit log, with " +
+		"the throttle's window emptied, so a bulk change is proven to record one row per project, " +
+		"not one per task.",
+	"FailAdminReadsForTest": "makes the read of whether an MCP server's creator is an admin fail " +
+		"(business/AIMCP creatorIsAdmin), so tests/integration mcp_admin_read_test.go proves a save " +
+		"or a test whose read failed is a 500 that saves and sends nothing, against real stores. " +
+		"The real read only fails when the store does; it exists only in the integration build.",
 
 	"HoldRunsForTest": "keeps an import run's lease after its run returns, as if the orchestrator " +
 		"were still cleaning up after writing its last status, so the integration test can prove a " +
@@ -493,6 +505,14 @@ var exemptFromDeadExportedCheck = map[string]string{
 		"and maxRoomOccurrences), so the integration test can prove a write past either is refused " +
 		"(rooms_too_many) with a few bookings, not 5,000; it exists only in the integration build.",
 
+	"SetSyncSettleForTest": "sets how far a CalDAV sync token's watermark stays behind the read " +
+		"(business/Calendar's syncSettle, five minutes), so the integration test's sync legs sleep a " +
+		"second, not five minutes; it exists only in the integration build.",
+
+	"SetEventFilesMovePageForTest": "sets the rows one page of the event files' move reads (business/" +
+		"Calendar's eventFilesMovePage, 100), so the integration test's few rows cross pages and the " +
+		"move's cursor is proven (store audit D3); it exists only in the integration build.",
+
 	"SwapGoogleEventsFetchForTest": "stands in for the read of a person's Google calendar in the " +
 		"event list, so the integration test can hand back a task's Google copy and prove it is " +
 		"listed once. No test can reach Google. It is built only with the integration tag.",
@@ -500,6 +520,15 @@ var exemptFromDeadExportedCheck = map[string]string{
 		"so the integration test of a copy Google says is gone can answer \"gone\" only after a " +
 		"newer edit has landed, and prove the forgetting keeps that edit. No test can reach " +
 		"Google, and nothing else orders the two edits. It is built only with the integration tag.",
+	"SwapGoogleEventCopyForTest": "stands in for the one-event copy at Google that \"Add to Google " +
+		"Calendar too\" makes, so the integration test can count every event made at Google for a " +
+		"person with two-way sync and prove it is one. No test can reach Google. It is built only " +
+		"with the integration tag.",
+
+	"SwapGoogleCopyWritesForTest": "stands in for the one-event copy's later writes at Google (an " +
+		"edit, a delete, a guest leaving), so the integration test can prove each change reaches the " +
+		"one Google event once, for a person with two-way sync and without it. No test can reach " +
+		"Google. It is built only with the integration tag.",
 
 	"SetClockForTest": "pins helpers.Now, the clock a handler hands its business function, so " +
 		"the integration test of plan my week asks over HTTP at the week's last hour and on a " +

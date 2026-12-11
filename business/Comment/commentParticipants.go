@@ -58,6 +58,20 @@ var errNoReadRule = errors.New("comment: no read rule for docs yet")
 // does when it starts.
 func RegisterDocReaders(readers DocReaders) { docReaders = readers }
 
+// TaskFollower follows a task for whoever took part in it, modes being each
+// person's follow mode by user uuid (business/Follow AutoFollowTask: only
+// those who may read it now, never over a kept unfollow).
+type TaskFollower func(ctx context.Context, taskUUID string, modes map[string]string)
+
+// taskFollower is auto-follow. business/Follow imports this package (through
+// business/Access), so it hands it over when it starts (RegisterTaskFollower);
+// until it has, a comment follows nothing.
+var taskFollower TaskFollower
+
+// RegisterTaskFollower hands a task comment its auto-follow; business/Follow
+// does when it starts.
+func RegisterTaskFollower(follow TaskFollower) { taskFollower = follow }
+
 // Seams for tests: who follows a doc, and where its inbox notices go.
 var (
 	docCommentFollows = func(ctx context.Context, docUUID string) (map[string]string, error) {

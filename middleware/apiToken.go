@@ -24,12 +24,25 @@ const apiTokenRateMax = 120
 // uuidNil returns the zero UUID for the active-user sentinel check.
 func uuidNil() uuid.UUID { return uuid.UUID{} }
 
+// validateToken is apiTokenBusiness.Validate; a seam for tests.
+var validateToken = apiTokenBusiness.Validate
+
 // VerifyApiToken authenticates a request to the public /v1 surface using a
 // bearer API token ("Authorization: Bearer oc_..."). On success it injects the
 // token owner's UserInfo (so existing business functions run AS that user) plus
 // the token's granted scopes, then defers per-route scope checks to
 // RequireScope. Failures answer 401 uniformly (no token-existence oracle).
-func VerifyApiToken(next http.Handler) http.Handler {
+func VerifyApiToken(next http.Handler) http.Handler { return verifyToken(next, unauthorizedJSON) }
+
+// VerifyCalDAVToken is VerifyApiToken for a calendar app on /caldav (gcal-8
+// H5a): the same check of the same token (expiry, revocation, the agent kill
+// switch, the member it acts as), which DropBasicAuth handed on from the
+// app's Basic password. Only its refusal differs: a Basic challenge, which a
+// calendar app answers by asking for the password.
+func VerifyCalDAVToken(next http.Handler) http.Handler { return verifyToken(next, unauthorizedBasic) }
+
+// verifyToken is the one token check, refusing in refuse's words.
+func verifyToken(next http.Handler, refuse func(http.ResponseWriter, string)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
 			next.ServeHTTP(w, r)
@@ -39,18 +52,24 @@ func VerifyApiToken(next http.Handler) http.Handler {
 
 		token := bearerToken(r)
 		if token == "" {
-			unauthorizedJSON(w, "missing or malformed Authorization header")
+			refuse(w, "missing or malformed Authorization header")
 			return
 		}
 
-		auth, err := apiTokenBusiness.Validate(ctx, token)
+		auth, err := validateToken(ctx, token)
 		if err != nil {
 			helpers.LogErrorWithContext(ctx, "middleware/VerifyApiToken validate err: %+v", err)
-			unauthorizedJSON(w, "could not validate token")
+			refuse(w, "could not validate token")
 			return
 		}
 		if auth == nil {
-			unauthorizedJSON(w, "invalid or expired token")
+			refuse(w, "invalid or expired token")
+			return
+		}
+		// A token bound to an agent: the AI edition checks the bound agent
+		// (BoundAgent); this edition has no agents, so such a token is refused.
+		if auth.AgentID != nil {
+			refuse(w, "the acting agent may not act")
 			return
 		}
 
@@ -66,12 +85,12 @@ func VerifyApiToken(next http.Handler) http.Handler {
 		// credential a bot holds still acts for nobody.
 		appsOwn := auth.AppID != nil && auth.AppBotUserID != nil && *auth.AppBotUserID == auth.UserID
 		if err != nil || userDBInfo == nil || userDBInfo.Id == emptyUUID || !(userDBInfo.IsMember() || appsOwn) {
-			unauthorizedJSON(w, "token owner is not an active user")
+			refuse(w, "token owner is not an active user")
 			return
 		}
 		dgraphUserInfo, err := domain.GetActiveDgraphUserInfoByUUID(ctx, auth.UserID.String())
 		if err != nil || dgraphUserInfo == nil {
-			unauthorizedJSON(w, "token owner is not an active user")
+			refuse(w, "token owner is not an active user")
 			return
 		}
 		dgraphUserInfo.IsAdmin = userDBInfo.IsAdmin
@@ -83,9 +102,6 @@ func VerifyApiToken(next http.Handler) http.Handler {
 		ctx = context.WithValue(ctx, helpers.UserInfoContextKey, userInfo)
 		ctx = context.WithValue(ctx, helpers.ApiScopesContextKey, auth.Scopes)
 		ctx = context.WithValue(ctx, helpers.ApiTokenIDContextKey, auth.TokenID.String())
-		if auth.AgentID != nil {
-			ctx = context.WithValue(ctx, helpers.ApiAgentIDContextKey, auth.AgentID.String())
-		}
 		// An app's credential (business/App): the app it acts for, beside the
 		// token mark set above, so the app is only ever narrowed (R1).
 		if auth.AppID != nil {
@@ -157,6 +173,12 @@ func bearerToken(r *http.Request) string {
 		return strings.TrimSpace(h[len(p):])
 	}
 	return ""
+}
+
+// unauthorizedBasic is CalDAV's refusal: a calendar app asks for a password.
+func unauthorizedBasic(w http.ResponseWriter, msg string) {
+	w.Header().Set("WWW-Authenticate", `Basic realm="OneCamp"`)
+	helpers.WriteJSON(w, http.StatusUnauthorized, services.JsonResponse{Error: true, Message: msg})
 }
 
 func unauthorizedJSON(w http.ResponseWriter, msg string) {

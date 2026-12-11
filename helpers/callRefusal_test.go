@@ -105,3 +105,40 @@ func TestRefusedUnlessSplitsAFailedReadFromANo(t *testing.T) {
 		}
 	}
 }
+
+// A check whose read failed is told from a refusal by IsCheckFailed, through
+// any wrapping, and WriteCheckFailed answers only it: 500 in our words, never
+// the refusal's words nor the cause (V-1285, V-1286).
+func TestAFailedCheckIsAnsweredAsOurs(t *testing.T) {
+	ctx := context.Background()
+	refusal := &Refusal{Status: http.StatusBadRequest, Msg: "choose a channel you can read"}
+	withCapturedLogger(t)
+	failed := RefusedUnless(ctx, "business/Test check", false, errors.New("graph unreachable"), refusal)
+	for _, c := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"a check that failed", failed, true},
+		{"one wrapped on its way up", fmt.Errorf("saving: %w", failed), true},
+		{"the refusal", refusal, false},
+		{"a read's own error", errors.New("graph unreachable"), false},
+		{"nothing", nil, false},
+	} {
+		if got := IsCheckFailed(c.err); got != c.want {
+			t.Errorf("IsCheckFailed(%s) = %v, want %v", c.name, got, c.want)
+		}
+		w := httptest.NewRecorder()
+		if got := WriteCheckFailed(w, c.err, "rule"); got != c.want {
+			t.Errorf("WriteCheckFailed(%s) = %v, want %v", c.name, got, c.want)
+		}
+		if !c.want {
+			continue
+		}
+		var body map[string]string
+		_ = json.Unmarshal(w.Body.Bytes(), &body)
+		if w.Code != http.StatusInternalServerError || body["msg"] != "Couldn't save the rule. Please try again." {
+			t.Errorf("%s: answered %d %q, want 500 in our words", c.name, w.Code, w.Body.String())
+		}
+	}
+}

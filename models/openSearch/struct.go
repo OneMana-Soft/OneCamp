@@ -332,6 +332,46 @@ type OpenSearchTranscript struct {
 	DeletedBy     *string `json:"deleted_by,omitempty"`
 }
 
+// OpenSearchTable is a table's entry in global search, written whole from
+// the tables' store (business/DataTable searchEntries.go), and marked
+// deleted (by "table") while it is in the trash. Who finds it is its creator, an admin, and everyone while it
+// is shown to the workspace (TablePublic), as the tables list shows them.
+type OpenSearchTable struct {
+	Uuid        string  `json:"table_uuid,omitempty"`
+	Name        string  `json:"table_name,omitempty"`
+	Description string  `json:"table_description,omitempty"`
+	Icon        string  `json:"table_icon,omitempty"`
+	TablePublic bool    `json:"table_public"`
+	CreatedBy   string  `json:"table_created_by,omitempty"`
+	CreatedAt   int64   `json:"created_date,omitempty"`
+	UpdatedAt   int64   `json:"updated_date,omitempty"`
+	DeletedAt   *int64  `json:"deleted_date,omitempty"`
+	DeletedBy   *string `json:"deleted_by,omitempty"`
+}
+
+// OpenSearchTableRow is a table row's entry in global search, written whole
+// from the tables' store on every change the row ledger hears; none for a row
+// in the trash, and marked deleted (by "table") while its table is in the
+// trash. Title is its naming field's text (the primary field), Text the rest
+// of its own cells as text. Who finds it is its table's (TablePublic,
+// TableCreatedBy), kept in step with the table by update-by-query.
+// TableName is never stored: search names the table as it is now on each
+// page it returns (business/GlobalSearch readableTables.go).
+type OpenSearchTableRow struct {
+	Uuid           string  `json:"row_uuid,omitempty"`
+	TableUuid      string  `json:"row_table_id,omitempty"`
+	Title          string  `json:"row_title,omitempty"`
+	Text           string  `json:"row_text,omitempty"`
+	TablePublic    bool    `json:"row_table_public"`
+	TableCreatedBy string  `json:"row_table_created_by,omitempty"`
+	CreatedBy      string  `json:"row_created_by_user_id,omitempty"`
+	CreatedAt      int64   `json:"created_date,omitempty"`
+	UpdatedAt      int64   `json:"updated_date,omitempty"`
+	DeletedAt      *int64  `json:"deleted_date,omitempty"`
+	DeletedBy      *string `json:"deleted_by,omitempty"`
+	TableName      string  `json:"row_table_name,omitempty"`
+}
+
 type GlobalSearchOpenSearchResp struct {
 	Type       string                `json:"type,omitempty"`
 	Comment    *OpenSearchComment    `json:"comment,omitempty"`
@@ -347,6 +387,8 @@ type GlobalSearchOpenSearchResp struct {
 	Team       *OpenSearchTeam       `json:"team,omitempty"`
 	Channel    *OpenSearchChannel    `json:"channel,omitempty"`
 	Transcript *OpenSearchTranscript `json:"transcript,omitempty"`
+	Table      *OpenSearchTable      `json:"table,omitempty"`
+	Row        *OpenSearchTableRow   `json:"row,omitempty"`
 	Highlight  map[string][]string   `json:"highlight,omitempty"`
 	// Sort is where the hit sorts (its score, then its time), for the cursor
 	// of the page after it. Kept here, never sent.
@@ -380,6 +422,13 @@ const (
 	CHANNEL_TYPE     = "channel"
 	TRANSCRIPT_INDEX = "transcripts"
 	TRANSCRIPT_TYPE  = "transcript"
+	TABLE_INDEX      = "tables"
+	TABLE_TYPE       = "table"
+	TABLE_ROW_INDEX  = "table_rows"
+	TABLE_ROW_TYPE   = "row"
+	// TABLE_ROW_TABLE_FIELD is the field a row's entry names its table by: the
+	// table's trash, restore and purge reach its rows' entries through it.
+	TABLE_ROW_TABLE_FIELD = "row_table_id"
 	// TRANSCRIPT_RECORDING_FIELD is the field a transcript entry names its
 	// home by (the recording's egress id or the call session's key): a
 	// home's delete, restore and purge reach its entries through it.

@@ -3,6 +3,7 @@ package business
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -10,7 +11,9 @@ import (
 
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
 	dataTableBusiness "github.com/akashc777/OneCamp/business/DataTable"
+	followBusiness "github.com/akashc777/OneCamp/business/Follow"
 	notificationBusiness "github.com/akashc777/OneCamp/business/Notification"
+	notifylevel "github.com/akashc777/OneCamp/business/NotifyLevel"
 	resourceEventBusiness "github.com/akashc777/OneCamp/business/ResourceEvent"
 	threadBusiness "github.com/akashc777/OneCamp/business/Thread"
 	"github.com/akashc777/OneCamp/initializers/firebaseInit"
@@ -82,6 +85,10 @@ type notifyWorld struct {
 	body    string
 	deleted bool
 	told    []told
+	// follows is each row's followers of all of it; followReads counts the
+	// reads of them.
+	follows     map[string][]string
+	followReads int
 }
 
 type told struct {
@@ -95,15 +102,29 @@ func (w *notifyWorld) install(t *testing.T) {
 		titles   func(context.Context, []uuid.UUID) (map[uuid.UUID]dataTableBusiness.RowTitle, error)
 		people   func(context.Context, []string) (map[string]*dgraphStruct.DgraphUser, error)
 		account  func(context.Context, uuid.UUID) (*userModels.User, error)
-		decide   func(context.Context, accessBusiness.Subject, accessBusiness.Resource) (accessBusiness.Decision, error)
+		readers  func(context.Context, map[string][]string) (map[string]map[string]bool, error)
 		comment  func(context.Context, uuid.UUID) (*threadModels.Comment, error)
 		mentions func(context.Context, []string) ([]*dgraphStruct.DgraphUser, error)
 		tell     func(context.Context, notificationBusiness.Notice, []notificationBusiness.NoticeRecipient) []string
-	}{notifyTitles, notifyPeople, notifyAccount, notifyDecide, notifyComment, notifyMentions, tell}
+		follows  func(context.Context, string, []string, string) (map[string][]string, error)
+	}{notifyTitles, notifyPeople, notifyAccount, notifyReaders, notifyComment, notifyMentions, tell, followersOf}
 	t.Cleanup(func() {
-		notifyTitles, notifyPeople, notifyAccount, notifyDecide, notifyComment, notifyMentions, tell =
-			old.titles, old.people, old.account, old.decide, old.comment, old.mentions, old.tell
+		notifyTitles, notifyPeople, notifyAccount, notifyReaders, notifyComment, notifyMentions, tell, followersOf =
+			old.titles, old.people, old.account, old.readers, old.comment, old.mentions, old.tell, old.follows
 	})
+	followersOf = func(_ context.Context, kind string, ids []string, mode string) (map[string][]string, error) {
+		w.followReads++
+		if kind != Kind || mode != followBusiness.ModeAll {
+			t.Errorf("followers read as %q, %q", kind, mode)
+		}
+		out := map[string][]string{}
+		for _, id := range ids {
+			if f, ok := w.follows[id]; ok {
+				out[id] = f
+			}
+		}
+		return out, nil
+	}
 	names := map[string]string{maya: "Maya", bo: "Bo", sam: "Sam", gone: "Gil"}
 	notifyTitles = func(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]dataTableBusiness.RowTitle, error) {
 		out := map[uuid.UUID]dataTableBusiness.RowTitle{}
@@ -127,8 +148,25 @@ func (w *notifyWorld) install(t *testing.T) {
 		}
 		return &userModels.User{Id: id}, nil
 	}
-	notifyDecide = func(_ context.Context, who accessBusiness.Subject, _ accessBusiness.Resource) (accessBusiness.Decision, error) {
-		return accessBusiness.Decision{Level: w.levels[who.UserUUID]}, nil
+	// Who may open the row: each at their level, and nobody deactivated (Gil).
+	notifyReaders = func(_ context.Context, people map[string][]string) (map[string]map[string]bool, error) {
+		out := map[string]map[string]bool{}
+		for row, ids := range people {
+			out[row] = map[string]bool{}
+			for _, id := range ids {
+				if id != gone && w.levels[id] >= accessBusiness.LevelView {
+					out[row][id] = true
+				}
+			}
+		}
+		return out, nil
+	}
+	// A deleted row's followers, by what they had before the trash: the same
+	// levels here.
+	oldWere := notifyReadersWere
+	t.Cleanup(func() { notifyReadersWere = oldWere })
+	notifyReadersWere = func(ctx context.Context, people map[string][]string) (map[string]map[string]bool, error) {
+		return notifyReaders(ctx, people)
 	}
 	notifyComment = func(context.Context, uuid.UUID) (*threadModels.Comment, error) {
 		return &threadModels.Comment{Body: w.body}, nil
@@ -204,6 +242,11 @@ func TestAMentionOnARowTellsOnlyWhoMayOpenIt(t *testing.T) {
 	if n.Data["table_id"] != table.String() || n.Data["thread_id"] != "t1" || n.Data["comment_id"] != c1 {
 		t.Errorf("its ids %v", n.Data)
 	}
+	// Asked again at the send as the row, by whom it mentions (the row's read
+	// rule), with the comment it quotes still there.
+	if want := (&notificationBusiness.About{Kind: notificationBusiness.AboutTable, Item: row, Reply: c1, Heard: notifylevel.Named}); !reflect.DeepEqual(n.About, want) {
+		t.Errorf("the mention is asked again at the send as %+v, want %+v", n.About, want)
+	}
 	asks := w.of(KindMentionUnshared)
 	var asked []string
 	for _, x := range asks {
@@ -245,6 +288,11 @@ func TestAReplyOnARowTellsTheThreadsPeople(t *testing.T) {
 	}
 	if m := w.of(KindMentioned); len(m) != 1 || strings.Join(recipients(m[0]), ",") != bo+":mention" {
 		t.Errorf("the mention in the reply told %+v", m)
+	} else if want := (&notificationBusiness.About{Kind: notificationBusiness.AboutTable, Item: row, Reply: c2, Heard: notifylevel.Named}); !reflect.DeepEqual(m[0].n.About, want) {
+		t.Errorf("the mention in the reply is asked again at the send as %+v, want %+v", m[0].n.About, want)
+	}
+	if want := (&notificationBusiness.About{Kind: notificationBusiness.AboutTable, Item: row, Reply: c2, Heard: notifylevel.Thread}); !reflect.DeepEqual(replies[0].n.About, want) {
+		t.Errorf("the reply is asked again at the send as %+v, want %+v", replies[0].n.About, want)
 	}
 }
 

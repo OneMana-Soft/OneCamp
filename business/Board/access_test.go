@@ -55,3 +55,40 @@ func TestReadableBoardAnswersOnlyAsTheBoardAskedFor(t *testing.T) {
 		}
 	}
 }
+
+// A board's sharing is its editors' to read: one the person can't open, never
+// on it or no longer, is no board (a 404, as for one that isn't there); one
+// they may only read is ErrSharingRefused (a 403); the graph's own failure
+// stays its own (a 503), neither of the two.
+func TestBoardSharingAnswersOnlyItsEditors(t *testing.T) {
+	old := readBasicBoard
+	t.Cleanup(func() { readBasicBoard = old })
+	asked := uuid.NewString()
+	private, open := true, false
+	down := errors.New("dgraph is down")
+	var answer *dgraphStruct.DgraphBoard
+	var answerErr error
+	readBasicBoard = func(context.Context, string, string) (*dgraphStruct.DgraphBoard, error) { return answer, answerErr }
+	for _, c := range []struct {
+		name  string
+		board *dgraphStruct.DgraphBoard
+		err   error
+		want  error
+	}{
+		{"a private board the person has no role on", &dgraphStruct.DgraphBoard{Uuid: asked, IsPrivate: &private}, nil, helpers.ErrNotFound},
+		{"a board the graph hasn't got", nil, helpers.ErrNotFound, helpers.ErrNotFound},
+		{"a private board the person views", &dgraphStruct.DgraphBoard{Uuid: asked, IsPrivate: &private, HasReadAccess: 1}, nil, ErrSharingRefused},
+		{"an open board the person isn't on", &dgraphStruct.DgraphBoard{Uuid: asked, IsPrivate: &open}, nil, ErrSharingRefused},
+		{"the graph's own error", nil, down, down},
+	} {
+		answer, answerErr = c.board, c.err
+		got, err := GetBoardPermissions(context.Background(), asked, "0x9", "person")
+		if got != nil || !errors.Is(err, c.want) {
+			t.Errorf("%s: %v, %v; want %v", c.name, got, err, c.want)
+		}
+		var refusal *helpers.Refusal
+		if refused := errors.As(err, &refusal); refused != (c.want == ErrSharingRefused) || (c.want != helpers.ErrNotFound && errors.Is(err, helpers.ErrNotFound)) {
+			t.Errorf("%s: %v answers as the wrong kind (refusal %v)", c.name, err, refused)
+		}
+	}
+}

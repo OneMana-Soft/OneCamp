@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/akashc777/OneCamp/business/Access/level"
+	followDomain "github.com/akashc777/OneCamp/domain/Follow"
 )
 
 // Level is how much someone may do (business/Access/level).
@@ -45,6 +46,10 @@ const (
 
 // KindDoc is a doc.
 const KindDoc = "doc"
+
+// KindTask is a task: followed (business/Follow), read by domain/Task's
+// read rule.
+const KindTask = followDomain.KindTask
 
 // Resource is what a decision is about.
 type Resource struct {

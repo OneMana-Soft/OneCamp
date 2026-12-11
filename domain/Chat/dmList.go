@@ -26,7 +26,6 @@ const dmListFields = `						dm_grouping_id
 							user_full_name
 							user_profile_object_key
 							is_bot
-							user_device_connected
 							user_status
 						}
 						dm_chats @filter(not gt(chat_deleted_at, "1970-01-01T00:00:00Z")) (orderdesc:chat_created_at, first: 1) @cascade( chat_from){
@@ -42,7 +41,6 @@ const dmListFields = `						dm_grouping_id
 								user_full_name
 								user_profile_object_key
 								is_bot
-								user_device_connected
 								user_status
 							}
 							

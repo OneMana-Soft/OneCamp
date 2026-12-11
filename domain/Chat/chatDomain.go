@@ -140,7 +140,7 @@ func GetLatestChatMessageCountByUserID(ctx context.Context, userID uuid.UUID) (c
 		WHERE lsc.user_id = $1
 		GROUP BY lsc.grp_id;
 	`
-	chatMessageCount, err = models.GetLatestChatMessageCountByUserID(query, userID)
+	chatMessageCount, err = models.GetLatestChatMessageCountByUserID(ctx, query, userID)
 
 	if err != nil {
 		helpers.LogErrorWithContext(ctx,
@@ -404,11 +404,11 @@ func GetUserListWithLatestChatWithUserIdAndSearchText(ctx context.Context, userU
 							}
 						}
 						dm_participants @filter(regexp(user_name,  /.*%s.*/i) AND (`+dmParticipantVisible+`)) {
+							user_uuid
 							user_name
 							user_full_name
 							user_profile_object_key
 							is_bot
-							user_device_connected
 							user_status
 						}
 					}
@@ -685,6 +685,7 @@ func GetDgraphDmRecordingListFromDgraph(ctx context.Context, userId string, grou
 						recording_transcript_only
 						recording_status
 						recording_started_by {
+							user_uuid
 							user_name
 						}
 					}

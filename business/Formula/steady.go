@@ -12,6 +12,16 @@ var pure = map[string]bool{
 	"ABS": true, "SQRT": true, "MOD": true, "POWER": true,
 	"CONCATENATE": true, "CONCAT": true, "LEN": true, "UPPER": true, "LOWER": true, "TRIM": true,
 	"LEFT": true, "RIGHT": true, "MID": true, "FIND": true, "SUBSTITUTE": true, "REPT": true,
+	"MEDIAN": true,
+	// Google Sheets' (claude-sheets-03) that give one kind and read no clock:
+	// statistics, trigonometry, whole numbers and text.
+	"PRODUCT": true, "SUMSQ": true, "MODE": true, "STDEV": true, "STDEVP": true, "VAR": true, "VARP": true,
+	"LARGE": true, "SMALL": true, "PERCENTILE": true, "QUARTILE": true, "RANK": true, "SUMPRODUCT": true, "COUNTUNIQUE": true,
+	"SIN": true, "COS": true, "TAN": true, "ASIN": true, "ACOS": true, "ATAN": true, "ATAN2": true,
+	"SINH": true, "COSH": true, "TANH": true, "DEGREES": true, "RADIANS": true, "LOG10": true,
+	"TRUNC": true, "QUOTIENT": true, "MROUND": true, "FACT": true, "GCD": true, "LCM": true, "ISEVEN": true, "ISODD": true,
+	"PROPER": true, "EXACT": true, "CHAR": true, "CODE": true, "CLEAN": true, "TEXTJOIN": true,
+	"ISNUMBER": true, "ISTEXT": true, "ISLOGICAL": true,
 }
 
 // Steady is whether formula id gives the same value whoever reads it and
@@ -62,6 +72,9 @@ func (p *Program) steady(id string, steadyField func(string) bool, seen map[stri
 		}
 		switch n := n.(type) {
 		case *fieldRef:
+			if _, total := TotalOf(n.id); total {
+				return false // every row's value moves with any row's cell
+			}
 			if isFormula(n.id) {
 				return p.steady(n.id, steadyField, seen)
 			}

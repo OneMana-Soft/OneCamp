@@ -97,14 +97,16 @@ func EnsureCallSessionNode(ctx context.Context, sessionKey, roomName string) err
 }
 
 // EndCallSession stamps a finished call's transcript (when it has one) as
-// over, from when the room began to now, so it is listed with the
+// over, from when the room began to when it ended, so it is listed with the
 // conversation's recordings, its people can delete it, and the retention
-// policy reaches it.
-func EndCallSession(ctx context.Context, sessionKey string, began time.Time) {
+// policy reaches it. room_finished ends it as the room closes, and the
+// reconcile sweep when that webhook never came (business/CallControl): a
+// transcript ended already is left as it is (EndCallSessionNode).
+func EndCallSession(ctx context.Context, sessionKey string, began, ended time.Time) {
 	if !helpers.IsCallSessionKey(sessionKey) {
 		return
 	}
-	if err := recordingDomain.EndCallSessionNode(ctx, sessionKey, began, time.Now()); err != nil {
+	if err := recordingDomain.EndCallSessionNode(ctx, sessionKey, began, ended); err != nil {
 		helpers.LogErrorWithContext(ctx, "business/EndCallSession could not end the call's transcript: %+v", err)
 	}
 	linkedSessions.Delete(sessionKey)

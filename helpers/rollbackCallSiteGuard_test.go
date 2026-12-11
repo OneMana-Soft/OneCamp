@@ -72,6 +72,7 @@ var rollbackCallSites = map[string]string{
 	"business/Post/durable.go CreatePostDurably uses business/Post takeBack":                                                                              "rollback: CompensateOnFailure for a durable post whose node wasn't written",
 	"business/Chat/durable.go CreateDMDurably uses business/Chat takeBackUnwritten":                                                                       "rollback: a durable direct message whose node wasn't written",
 	"business/Chat/durable.go CreateGroupMessageDurably uses business/Chat takeBackUnwritten":                                                             "rollback: a durable group message whose node wasn't written",
+	"models/postgres/Form/formModel.go Unclaim uses domain/Form UnclaimSubmission":                                                                        "rollback: gives back only its own caller's unfinished claim (no task, no row), never seen by a person",
 }
 
 // rollbackTarget is a function a "rollback:" entry names: its package directory,

@@ -260,7 +260,16 @@ func CountMany(ctx context.Context, mine map[uuid.UUID]uuid.UUID) (map[uuid.UUID
 	return out, nil
 }
 
+// VoterLockKey names the transaction lock one voter's choices in one poll are
+// replaced under.
+func VoterLockKey(pollID, userID uuid.UUID) string {
+	return "poll_votes:" + pollID.String() + ":" + userID.String()
+}
+
 // ReplaceVotes sets userID's choices to optionIDs (none retracts the vote).
+// The delete and the inserts hold the voter's lock: two votes at once by one
+// voter, each deleting before the other's insert is seen, would otherwise
+// both stay, two choices in a single-choice poll.
 func ReplaceVotes(ctx context.Context, pollID, userID uuid.UUID, optionIDs []string) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
@@ -269,6 +278,9 @@ func ReplaceVotes(ctx context.Context, pollID, userID uuid.UUID, optionIDs []str
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := pgexec.LockXact(pgexec.WithTx(ctx, tx), VoterLockKey(pollID, userID)); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM poll_votes WHERE poll_id = $1 AND user_id = $2`, pollID, userID); err != nil {
 		return err
 	}

@@ -214,12 +214,33 @@ func (router) Retract(ctx context.Context, messageID string) {
 // Activity and email go to those people). A plan that can't be made tells
 // nobody and is logged; nothing fails the change that caused it.
 func Tell(ctx context.Context, ev Event) []Decision {
+	told, _ := TellPlanned(ctx, ev)
+	return told
+}
+
+// TellLoud is Tell that also answers whom ev's push reaches now by its plan
+// (Pushed of the plan, the rule a DM's ring again reads in business/Chat
+// loudNow), not by what Deliver newly wrote: a call's ring is loud for them,
+// though its push went once, with the call's first ring (CR-586 F1). One
+// plan, one delivery.
+func TellLoud(ctx context.Context, ev Event) (told []Decision, loud []string) {
+	told, planned := TellPlanned(ctx, ev)
+	return told, Pushed(planned)
+}
+
+// TellPlanned is Tell that also answers ev's plan: everyone it tells, not
+// only those Deliver newly wrote. An outbox sink's retry of ev is newly told
+// nobody (each delivery is written once), yet the Activity item and email it
+// gave back must go again: it sends them to the plan, and its claims
+// (business/Outbox Notices) let through only those not told yet. Push and
+// desktop notices stay Deliver's, to the newly told. One plan, one delivery.
+func TellPlanned(ctx context.Context, ev Event) (told, planned []Decision) {
 	ds, err := Notices.Plan(ctx, ev)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "business/Notify Tell %s: could not plan, telling nobody: %+v", ev.ID, err)
-		return nil
+		return nil, nil
 	}
-	return Notices.Deliver(ctx, ev, ds)
+	return Notices.Deliver(ctx, ev, ds), ds
 }
 
 // TellAddedMentions tells whom a save of a message's words where (s: who its
@@ -252,6 +273,25 @@ func TellAddedMentions(ctx context.Context, where Place, n notificationBusiness.
 // heard by those it names alone, nobody else (Plan's CauseMention). Pure.
 func mentionAdded(where Place, actor string, mentions []string) Event {
 	return Event{Cause: CauseMention, Actor: actor, Mentions: mentions, Place: where}
+}
+
+// WhomTold is whom the event eventID told, by lower-case user id: everyone
+// its plan decided to tell, as its deliveries were recorded (sent, held or
+// waiting). One read.
+func WhomTold(ctx context.Context, eventID string) ([]string, error) {
+	return deliveryModels.Told(ctx, eventID)
+}
+
+// Pushed is who of ds the event's push reaches now (not held), in order:
+// whom a call's ring is loud for. Pure.
+func Pushed(ds []Decision) []string {
+	var out []string
+	for _, d := range ds {
+		if slices.Contains(d.To, ToPush) {
+			out = append(out, d.UserID)
+		}
+	}
+	return out
 }
 
 // Told is who of ds hears of the event at all, now or after their hold or

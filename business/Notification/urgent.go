@@ -6,6 +6,7 @@ package notification
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -24,29 +25,46 @@ import (
 )
 
 // HeldStatus is whether someone's notifications are held right now, until
-// when, and why ("paused", "focus" or "quiet_hours"). Empty Reason: not held.
+// when, and why ("paused", "away", "focus" or "quiet_hours"). Empty Reason:
+// not held. For time off, Back is the day the person is back, and the only
+// part of it that leaves: its JSON never carries Until (MarshalJSON), so no
+// one learns when a timed day off ends, nor anything else the event says.
 type HeldStatus struct {
 	Until  *time.Time `json:"until,omitempty"`
 	Reason string     `json:"reason,omitempty"`
+	Back   string     `json:"back,omitempty"`
+}
+
+// MarshalJSON is the status as it may leave: time off as its day back alone.
+func (s HeldStatus) MarshalJSON() ([]byte, error) {
+	type shown HeldStatus
+	if s.Reason == "away" {
+		s.Until = nil
+	}
+	return json.Marshal(shown(s))
 }
 
 // HeldFor reads a preference row as a status at now: the same rules the push
 // gate and the email dispatcher hold by, so what a teammate sees is what
-// happens. A pause or the focus time the person is in, whichever lasts longer
-// (QuietUntil), then quiet hours. Focus time was left out: during it pushes
-// were held, but the sender saw no bar and Notify anyway said "not paused". Pure.
+// happens. A pause, the focus time or the time off the person is in,
+// whichever lasts longest (QuietUntil), then quiet hours. Focus time was left
+// out: during it pushes were held, but the sender saw no bar and Notify
+// anyway said "not paused". Pure.
 func HeldFor(p *prefModels.UserNotificationPreference, now time.Time) HeldStatus {
 	if p == nil {
 		return HeldStatus{}
 	}
 	if until := p.QuietUntil(now); until != nil {
-		// Named for whichever lasts to that time: the pause when it does.
-		reason := "focus"
-		if p.NotificationsPausedUntil != nil && !p.NotificationsPausedUntil.Before(*until) {
-			reason = "paused"
-		}
+		// Named for whichever lasts to that time: the pause when it does;
+		// else time off over focus time, the longer absence, with its day back.
 		at := *until
-		return HeldStatus{Until: &at, Reason: reason}
+		switch {
+		case p.NotificationsPausedUntil != nil && !p.NotificationsPausedUntil.Before(at):
+			return HeldStatus{Until: &at, Reason: "paused"}
+		case p.AwayUntil != nil && p.AwayUntil.After(now):
+			return HeldStatus{Until: &at, Reason: "away", Back: p.AwayBack}
+		}
+		return HeldStatus{Until: &at, Reason: "focus"}
 	}
 	// The person's hours (a schedule, or the daily window): only until when
 	// is told, never the hours themselves.
@@ -57,21 +75,43 @@ func HeldFor(p *prefModels.UserNotificationPreference, now time.Time) HeldStatus
 }
 
 // HeldStatusOf is a teammate's status, read without creating a row for them.
+// Time off is in it: for what the app decides (Notify anyway), never shown
+// as it is (HeldStatusFor).
 func HeldStatusOf(userID uuid.UUID, now time.Time) (HeldStatus, error) {
+	return HeldFor(heldPrefsOf(userID), now), nil
+}
+
+// HeldStatusFor is userID's status as viewer, on ctx, may see it: time off,
+// as its day back, only when viewer ActsAsPerson (as AwayBackFor); anyone
+// else sees what was shown before time off held anything (a pause, focus
+// time, quiet hours), never "away" nor its day.
+func HeldStatusFor(ctx context.Context, viewer *userModels.UserInfo, userID uuid.UUID, now time.Time) HeldStatus {
+	p := heldPrefsOf(userID)
+	if p != nil && !ActsAsPerson(ctx, viewer) {
+		p.AwayUntil, p.AwayBack = nil, ""
+	}
+	return HeldFor(p, now)
+}
+
+// heldPrefsOf is what holds userID's notifications, read without creating a
+// row for them; nil when it can't be read (nothing is held then).
+func heldPrefsOf(userID uuid.UUID) *prefModels.UserNotificationPreference {
 	p, err := prefModels.GetByUserID(userID)
 	if err != nil {
-		// No row is no preferences, but focus time is an event in their
-		// calendar, and their schedule a preference of their own, which the
-		// push gate holds by all the same.
+		// No row is no preferences, but focus time and time off are events in
+		// their calendar, and their schedule a preference of their own, which
+		// the push gate holds by all the same.
 		p = &prefModels.UserNotificationPreference{UserID: userID}
-		if p.FocusUntil, err = prefModels.FocusUntilOf(userID); err != nil {
-			return HeldStatus{}, nil
+		h, err := prefModels.CalendarHoldOf(context.Background(), userID)
+		if err != nil {
+			return nil
 		}
+		p.FocusUntil, p.AwayUntil, p.AwayBack = h.FocusUntil, h.AwayUntil, h.AwayBack
 		if p.Schedule, err = prefModels.ScheduleOf(context.Background(), userID); err != nil {
-			return HeldStatus{}, nil
+			return nil
 		}
 	}
-	return HeldFor(p, now), nil
+	return p
 }
 
 // UrgentError is a ping that can't be sent; its text is written for people.
@@ -97,24 +137,70 @@ const errNotAPerson = "Only a person can notify someone through a pause or quiet
 // API token, and work an agent run or a schedule started (the context then
 // says what initiated it, business/AdminAudit).
 func senderRefused(ctx context.Context, sender *userModels.UserInfo) *UrgentError {
-	refuse := &UrgentError{errNotAPerson}
-	if sender == nil {
-		return refuse
-	}
-	pg, dg := sender.UserPostgresInfo, sender.UserDgraphInfo
-	if !pg.IsMember() || dg.IsBot || dg.IsExternal ||
-		strings.HasSuffix(helpers.NormalizeEmail(pg.EmailID), helpers.BotEmailDomain) {
-		return refuse
-	}
-	if ctx != nil {
-		if ctx.Value(helpers.ApiTokenIDContextKey) != nil {
-			return refuse
-		}
-		if _, set := auditBusiness.InitiatorFromCtx(ctx); set {
-			return refuse
-		}
+	if !ActsAsPerson(ctx, sender) {
+		return &UrgentError{errNotAPerson}
 	}
 	return nil
+}
+
+// ActsAsPerson is whether who, on ctx, is a workspace member at the keyboard:
+// a member (not a bot, nor an external account: a guest, a connected org's
+// person), in the app, not through an API token (nor work one queued), nor
+// in an agent run or a schedule (the context then says what initiated it,
+// business/AdminAudit). What only a teammate may do or see asks it: Notify
+// anyway, and the day a teammate's time off ends (AwayBackFor).
+func ActsAsPerson(ctx context.Context, who *userModels.UserInfo) bool {
+	if who == nil {
+		return false
+	}
+	pg, dg := who.UserPostgresInfo, who.UserDgraphInfo
+	if !pg.IsMember() || dg.IsBot || dg.IsExternal ||
+		strings.HasSuffix(helpers.NormalizeEmail(pg.EmailID), helpers.BotEmailDomain) {
+		return false
+	}
+	if ctx != nil {
+		if ctx.Value(helpers.ApiTokenIDContextKey) != nil || helpers.ActsThroughToken(ctx) {
+			return false
+		}
+		if _, set := auditBusiness.InitiatorFromCtx(ctx); set {
+			return false
+		}
+	}
+	return true
+}
+
+// awayHoldOf is person's calendar hold now (prefModels CalendarHoldOf), the
+// one read AwayFor answers from; a seam for tests.
+var awayHoldOf = prefModels.CalendarHoldOf
+
+// AwayFor is the time off person is in now as viewer may know of it: only
+// when viewer ActsAsPerson (with no read for one who doesn't), and then
+// nothing of the event but the day they're back and the instant it ends,
+// which names the span (business/Conversation answers a DM once per span).
+// "" and a zero time when none runs, for a refused viewer, when the read
+// fails (no time off known is never an error, so a profile still reads), and
+// for a day back with no end: a time off that names no span is none (the
+// store fills both from the same events, or neither).
+func AwayFor(ctx context.Context, viewer *userModels.UserInfo, person uuid.UUID) (back string, until time.Time) {
+	if !ActsAsPerson(ctx, viewer) {
+		return "", time.Time{}
+	}
+	h, err := awayHoldOf(ctx, person)
+	if err != nil {
+		helpers.LogErrorWithContext(ctx, "business/Notification AwayFor %s: %+v", person, err)
+		return "", time.Time{}
+	}
+	if h.AwayUntil == nil || h.AwayBack == "" {
+		return "", time.Time{}
+	}
+	return h.AwayBack, *h.AwayUntil
+}
+
+// AwayBackFor is the day person is back from the time off they are in now
+// ("YYYY-MM-DD"), as viewer may see it: AwayFor's day, by AwayFor's rule.
+func AwayBackFor(ctx context.Context, viewer *userModels.UserInfo, person uuid.UUID) string {
+	back, _ := AwayFor(ctx, viewer, person)
+	return back
 }
 
 // NotifyAnyway sends one urgent ping from sender to a teammate they have a DM

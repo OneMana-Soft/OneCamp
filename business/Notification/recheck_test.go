@@ -73,7 +73,7 @@ func TestAnEmailWhoseReCheckCantBeReadWaitsUnsent(t *testing.T) {
 		}
 		return nil
 	}
-	settle(context.Background(), []*emailQueueModels.QueueItem{chat})
+	settle(context.Background(), []*emailQueueModels.QueueItem{chat}, nil)
 	if sends != 0 || !reflect.DeepEqual(retried, map[uuid.UUID]string{chat.ID: "what it is about couldn't be read"}) {
 		t.Errorf("the worker sent %d emails and left %v waiting, want none sent and the chat row waiting", sends, retried)
 	}
@@ -110,26 +110,55 @@ func TestAnEmailAboutManyItemsHoldsOnlyWhileEachDoes(t *testing.T) {
 	}
 }
 
-// A batch of doc emails asks the doc read rule once, for every doc and
-// person in it, however many rows and docs there are.
-func TestDocEmailsAskTheReadRuleOnceABatch(t *testing.T) {
-	was := docReaders
-	t.Cleanup(func() { docReaders = was })
-	var calls []map[string][]string
-	RegisterDocReaders(func(_ context.Context, people map[string][]string) (map[string]map[string]bool, error) {
-		calls = append(calls, people)
-		return map[string]map[string]bool{"d1": {"u1": true}, "d2": {"u3": true}}, nil
-	})
-	holds, err := docStillHolds(context.Background(), []asked{
-		{user: "u1", about: About{Kind: AboutDoc, Item: "d1"}},
-		{user: "u2", about: About{Kind: AboutDoc, Item: "d1"}},
-		{user: "u3", about: About{Kind: AboutDoc, Item: "d2"}},
-	})
-	if err != nil || !reflect.DeepEqual(holds, []bool{true, false, true}) {
-		t.Errorf("holds %v err %v, want [true false true]", holds, err)
-	}
-	if want := []map[string][]string{{"d1": {"u1", "u2"}, "d2": {"u3"}}}; !reflect.DeepEqual(calls, want) {
-		t.Errorf("the read rule was asked %v, want once: %v", calls, want)
+// A batch of doc emails, or of table emails, asks its kind's read rule once,
+// for every item and person in it, however many rows and items there are;
+// a rule never handed over leaves them for later.
+func TestEmailsAskTheirKindsReadRuleOnceABatch(t *testing.T) {
+	for _, kind := range []string{AboutDoc, AboutTable, AboutEvent} {
+		if recheckers[kind] == nil {
+			t.Errorf("%s: nothing asks its emails again", kind)
+			continue
+		}
+		was, had := readRules[kind]
+		t.Cleanup(func() {
+			if had {
+				readRules[kind] = was
+			} else {
+				delete(readRules, kind)
+			}
+		})
+		var calls []map[string][]string
+		RegisterReaders(kind, func(_ context.Context, people map[string][]string) (map[string]map[string]bool, error) {
+			calls = append(calls, people)
+			return map[string]map[string]bool{"i1": {"u1": true}, "i2": {"u3": true}}, nil
+		})
+		holds, err := recheckers[kind](context.Background(), []asked{
+			{user: "u1", about: About{Kind: kind, Item: "i1"}},
+			{user: "u2", about: About{Kind: kind, Item: "i1"}},
+			{user: "u3", about: About{Kind: kind, Item: "i2"}},
+		})
+		if err != nil || !reflect.DeepEqual(holds, []bool{true, false, true}) {
+			t.Errorf("%s: holds %v err %v, want [true false true]", kind, holds, err)
+		}
+		if want := []map[string][]string{{"i1": {"u1", "u2"}, "i2": {"u3"}}}; !reflect.DeepEqual(calls, want) {
+			t.Errorf("%s: the read rule was asked %v, want once: %v", kind, calls, want)
+		}
+		// A rule that can't be read says nothing holds: the batch waits to be
+		// asked again, never sent on a guess.
+		RegisterReaders(kind, func(context.Context, map[string][]string) (map[string]map[string]bool, error) {
+			return nil, errors.New("the database is away")
+		})
+		if holds, err := recheckers[kind](context.Background(), []asked{{user: "u1", about: About{Kind: kind, Item: "i1"}}}); err == nil {
+			t.Errorf("%s: when the read rule fails the re-check answers %v and no error, want the error", kind, holds)
+		}
+		queued := queuedAbout(t, About{Kind: kind, Item: "i1", Heard: notifylevel.Named})
+		if v := verdicts(context.Background(), []*emailQueueModels.QueueItem{queued}); v[queued.ID] != askLater {
+			t.Errorf("%s: when the read rule fails the queued email's verdict is %d, want askLater %d", kind, v[queued.ID], askLater)
+		}
+		delete(readRules, kind)
+		if _, err := recheckers[kind](context.Background(), []asked{{user: "u1", about: About{Kind: kind, Item: "i1"}}}); !errors.Is(err, errNoReadRule) {
+			t.Errorf("%s: with no rule handed over the re-check says %v, want it can't be said", kind, err)
+		}
 	}
 }
 
@@ -154,5 +183,41 @@ func TestProjectEmailsReadTheMembersOnceABatch(t *testing.T) {
 	}
 	if want := []map[string][]string{{"p1": {"u1", "u2"}, "p2": {"u3"}}}; !reflect.DeepEqual(calls, want) {
 		t.Errorf("the members were read %v, want once: %v", calls, want)
+	}
+}
+
+// Every kind a queued email is asked again as has its re-checker (a kind with
+// none is sent as it was queued), and that re-checker's "no" suppresses the
+// email: a check-in's is its question's post in its channel, as someone it
+// asks (DispatchCheckIn), and a comment on a table's row is the row, with the
+// comment it quotes.
+func TestEveryKindAnEmailIsAskedAgainAsHasItsReChecker(t *testing.T) {
+	for _, c := range []struct {
+		what  string
+		about About
+	}{
+		{"a message in a DM", About{Kind: AboutChat, Item: "m1", Place: "g1", Heard: notifylevel.Named}},
+		{"a check-in", About{Kind: AboutChannel, Item: "post1", Place: "ch1", Heard: notifylevel.Named}},
+		{"a task", About{Kind: AboutTask, Item: "t1", Heard: notifylevel.Named}},
+		{"a doc's comment", About{Kind: AboutDoc, Item: "d1", Reply: "c1", Heard: notifylevel.Thread}},
+		{"a project's update", About{Kind: AboutProject, Item: "up1", Place: "p1", Heard: notifylevel.Plain}},
+		{"a mention on a table's row", About{Kind: AboutTable, Item: "r1", Reply: "c1", Heard: notifylevel.Named}},
+		{"a reply on a table's row", About{Kind: AboutTable, Item: "r1", Reply: "c2", Heard: notifylevel.Thread}},
+		{"an invitation or a change to an event", About{Kind: AboutEvent, Item: "e1"}},
+		{"a guest's answer, to the organiser", About{Kind: AboutEvent, Item: "e1_20261120T090000Z"}},
+		{"a call in a channel", About{Kind: AboutChannel, Place: "ch1", Heard: notifylevel.Plain}},
+	} {
+		if recheckers[c.about.Kind] == nil {
+			t.Errorf("%s (%q) is sent as it was queued: nothing asks it again", c.what, c.about.Kind)
+			continue
+		}
+		calls := stubRechecker(t, c.about.Kind, func(asks []asked) ([]bool, error) { return make([]bool, len(asks)), nil })
+		it := queuedAbout(t, c.about)
+		if v := verdicts(context.Background(), []*emailQueueModels.QueueItem{it}); v[it.ID] != noLongerTold {
+			t.Errorf("%s no longer told is %v, want suppressed", c.what, v[it.ID])
+		}
+		if len(*calls) != 1 || len((*calls)[0]) != 1 || !reflect.DeepEqual((*calls)[0][0].about, c.about) {
+			t.Errorf("%s was asked %+v, want once, as %+v", c.what, *calls, c.about)
+		}
 	}
 }

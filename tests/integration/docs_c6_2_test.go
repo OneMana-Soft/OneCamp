@@ -28,6 +28,7 @@ import (
 
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
 	departedBusiness "github.com/akashc777/OneCamp/business/Departed"
+	principalBusiness "github.com/akashc777/OneCamp/business/Principal"
 	docDomain "github.com/akashc777/OneCamp/domain/Doc"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	departedModel "github.com/akashc777/OneCamp/models/postgres/Departed"
@@ -174,7 +175,7 @@ func TestDepartedLinksMoveOrStop(t *testing.T) {
 	if still, _ := departedModel.Departed(ctx, people["maya"]); still != nil {
 		t.Fatal("Maya hasn't left")
 	}
-	if ok, _, err := departedModel.ActiveMember(ctx, people["dana"]); err != nil || ok {
+	if ok, err := principalBusiness.OnlyMembers(ctx, []string{people["dana"].String()}); err != nil || ok {
 		t.Fatalf("someone who left is no one to hand to: %v %v", ok, err)
 	}
 	// Dana's personal room: standing, at her name.

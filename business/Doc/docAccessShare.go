@@ -236,6 +236,18 @@ type SharingChange struct {
 	Replace bool
 }
 
+// Given is the people a change gives a level to, by uuid: not those it takes
+// access from (None), whom the doc share guard (MembersOnly) never asks about. Pure.
+func (c SharingChange) Given() []string {
+	var out []string
+	for id, l := range c.People {
+		if l != level.None {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // With is the sharing as it would be after the change. Pure.
 func (s *Sharing) With(c SharingChange) *Sharing {
 	out := *s

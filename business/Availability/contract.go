@@ -67,7 +67,7 @@ func (todaysEngine) Explain(ctx context.Context, askerUUID, personUUID string, s
 	if len(seen) == 0 {
 		return "", ErrPrivate
 	}
-	b, err := busyFor(ctx, personUUID, slot.Start, slot.End)
+	b, err := busyFor(ctx, personUUID, slot.Start, slot.End, calendarBusiness.BusyOptions{})
 	if err != nil {
 		return "", err
 	}
@@ -76,8 +76,11 @@ func (todaysEngine) Explain(ctx context.Context, askerUUID, personUUID string, s
 		return "", err
 	}
 	var h *calendarBusiness.WorkingHours
-	if kept, ok := hours[id]; ok {
-		h = &kept
+	// Hours saved in a zone this server can't load are none here, as they
+	// were before the engine searched them in the request's (there is no
+	// request's zone in one person's account of one slot).
+	if kept, ok := hours[id]; ok && !kept.NoZone() {
+		h = &kept.Hours
 	}
 	return explain(b, h, slot, b.GoogleUnread), nil
 }

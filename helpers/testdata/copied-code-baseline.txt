@@ -1,7 +1,7 @@
 # Copied code in production Go: per file, how many tokens sit in a run of 100 that is
 # also somewhere else (helpers/copiedCodeGuard_test.go). A line is debt: lift the copy into
 # one shared function and lower the line (WRITE_COPIED_CODE_BASELINE=1 rewrites this file).
-business/Board/boardSnapshot.go 127
+business/Board/boardSnapshot.go 125
 business/BotPost/botPost.go 101
 business/BotPost/stream_comment.go 101
 business/Chat/chatBusiness.go 104
@@ -10,7 +10,7 @@ business/Connector/connectorOAuth.go 152
 business/DataSource/aggregate.go 149
 business/DataSource/dataSourceBusiness.go 248
 business/DataSource/queryplan.go 149
-business/Doc/docSnapshot.go 127
+business/Doc/docSnapshot.go 125
 business/GitHub/githubBusiness.go 1004
 business/GitHub/githubSync.go 744
 business/Import/cleanup.go 108
@@ -28,7 +28,6 @@ business/Import/providers/trello/provider.go 109
 business/Import/user_resolver.go 107
 business/Post/postBusiness.go 104
 business/Post/postReactions.go 101
-business/SavedItem/savedItem.go 244
 business/SlackImport/cleanup.go 108
 business/SlackImport/orchestrator.go 381
 business/SlackImport/user_resolver.go 107
@@ -41,11 +40,10 @@ controllers/DataTable/dataTableController.go 230
 controllers/Doc/docController.go 646
 controllers/EntityLink/entityLinkController.go 526
 controllers/GitHub/githubController.go 323
-controllers/Import/importController.go 419
+controllers/Import/importController.go 316
 controllers/Post/postController.go 246
-controllers/Project/projectController.go 206
-controllers/SlackImport/slackImportController.go 419
-controllers/Task/taskController.go 425
+controllers/SlackImport/slackImportController.go 316
+controllers/Task/taskController.go 337
 controllers/Task/taskRecurrenceController.go 236
 controllers/User/userController.go 450
 controllers/Webhook/webhookController.go 222

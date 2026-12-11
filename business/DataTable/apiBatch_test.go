@@ -114,7 +114,12 @@ func (b *batchRun) run(rec batchRecord) (any, error) {
 		b.trail = append(b.trail, "commit "+item)
 		return nil
 	}
-	says := func(err error) error { return schemaErr(context.Background(), uuid.Nil, Actor{}, err) }
+	says := func(err error) error {
+		if isRefusal(err) {
+			return refusalBy(err, func() (v1api.Sight, error) { return v1api.Seen, nil })
+		}
+		return schemaErr(err)
+	}
 	return runSteps(context.Background(), rec, b.steps, audit, says)
 }
 
@@ -174,7 +179,7 @@ func TestABatchIsCheckedWholeBeforeAnyItemIsApplied(t *testing.T) {
 	refused, _ := e.Details.([]batchItem)
 	if e.Status != http.StatusBadRequest || e.Code != "invalid_argument" || len(refused) != 2 ||
 		refused[0].List != "update" || refused[0].Message != "this field is named twice in the batch: name each once" ||
-		refused[1].List != "delete" || refused[1].Message != "there is no such field" || refused[1].ID == "" {
+		refused[1].List != "delete" || refused[1].Message != nothingHere || refused[1].ID == "" {
 		t.Errorf("a batch with two bad items answered %d %s %+v; want 400 naming both, in the API's words", e.Status, e.Code, e.Details)
 	}
 	if got := b.did(""); !slices.Equal(got, []string{"check create[0]", "check update[0]", "check delete[0]"}) || len(rec.marked) != 0 {

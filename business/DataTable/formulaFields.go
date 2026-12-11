@@ -525,6 +525,13 @@ func PreviewFormula(ctx context.Context, tableID, fieldID uuid.UUID, src string,
 		return &FormulaPreview{Result: formula.KindText.Name(), Error: err.Error(), Values: []interface{}{}}, nil
 	}
 	inputs := withLinked(formulaInputs(fields), fields, linkedFieldsFor(ctx, actor))
+	return previewOn(ctx, tableID, fieldID, src, actor, fields, inputs)
+}
+
+// previewOn is PreviewFormula once the table is known to be the actor's to
+// manage and its fields are read: the AI's formula (formulaAssist.go) is
+// previewed on the same read it was checked against.
+func previewOn(ctx context.Context, tableID, fieldID uuid.UUID, src string, actor Actor, fields []*model.Field, inputs []formula.Field) (*FormulaPreview, error) {
 	kind, err := formula.Check(src, inputs, draftID(fieldID))
 	if err != nil {
 		return &FormulaPreview{Result: kind.Name(), Error: err.Error(), Values: []interface{}{}}, nil
@@ -534,7 +541,7 @@ func PreviewFormula(ctx context.Context, tableID, fieldID uuid.UUID, src string,
 		return &FormulaPreview{Result: kind.Name(), Error: err.Error(), Values: []interface{}{}}, nil
 	}
 	// The draft stands in for the field, and runs on the first rows.
-	draft := &model.Field{Id: uuid.New(), Name: "", Type: model.FieldFormula}
+	draft := &model.Field{Id: uuid.New(), TableId: tableID, Name: "", Type: model.FieldFormula}
 	if fieldID != uuid.Nil {
 		draft.Id = fieldID
 	}

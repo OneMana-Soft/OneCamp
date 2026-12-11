@@ -15,6 +15,7 @@ import (
 
 	adminAuditBusiness "github.com/akashc777/OneCamp/business/AdminAudit"
 	business "github.com/akashc777/OneCamp/business/DataTable"
+	tableAccess "github.com/akashc777/OneCamp/business/TableAccess"
 	"github.com/akashc777/OneCamp/helpers"
 	model "github.com/akashc777/OneCamp/models/postgres/DataTable"
 	userModels "github.com/akashc777/OneCamp/models/postgres/User"
@@ -43,11 +44,19 @@ func readerCtx(r *http.Request) context.Context {
 // through it too (WriteErr), after their own batch and conflict answers, so a
 // status changes here once for every table route.
 func writeErr(w http.ResponseWriter, err error) {
+	if words, locked := tableAccess.RefusalWords(err); locked {
+		// An edit rule refused it: its words say what is locked and who
+		// can change that (business/DataTable editRules.go).
+		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": words, "locked": true})
+		return
+	}
 	switch {
 	case business.IsReadOnly(err):
 		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": business.ReadOnlyWords, "read_only": true})
 	case business.IsEditingUnrecorded(err):
 		helpers.WriteRetryLater(w, err.Error())
+	case business.IsBaseNotFound(err):
+		helpers.WriteJSON(w, http.StatusNotFound, helpers.Envolope{"msg": "base not found"})
 	case business.IsForbidden(err):
 		helpers.WriteJSON(w, http.StatusForbidden, helpers.Envolope{"msg": "you don't have access to this table"})
 	case business.IsNotFound(err):
@@ -62,7 +71,8 @@ func writeErr(w http.ResponseWriter, err error) {
 		helpers.WriteRetryLater(w, "Couldn't reach the table's views.")
 	// The store's failure is the server's, never the person's: nothing of the
 	// write was written, and the web keeps the edit and offers Retry (V-583).
-	case business.IsStoreFailed(err):
+	// So is a check whose read failed (V-1286): logged where it is.
+	case business.IsStoreFailed(err), helpers.IsCheckFailed(err):
 		helpers.WriteRetryLater(w, "The table couldn't be read or changed just now.")
 	default:
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": err.Error()})
@@ -193,6 +203,45 @@ func SetTableEditing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": access, "changed": changed})
+}
+
+// GetTableEditRules GET /tables/{id}/edit-rules: the table's column and row
+// edit rules, for its managers.
+func GetTableEditRules(w http.ResponseWriter, r *http.Request) {
+	id, ok := idParam(r, "id")
+	if !ok {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "invalid table id"})
+		return
+	}
+	rules, err := business.GetEditRules(readerCtx(r), id, actorFrom(r))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": rules})
+}
+
+// SetTableEditRules PUT /tables/{id}/edit-rules {rows_by: "anyone" |
+// "owner_or_assignee", assignee_field?: field id, columns: {field id:
+// [member id]}}: a manager sets the table's edit rules, whole. Each change
+// that changes something is in the audit log.
+func SetTableEditRules(w http.ResponseWriter, r *http.Request) {
+	id, ok := idParam(r, "id")
+	if !ok {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "invalid table id"})
+		return
+	}
+	var in model.EditRules
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "invalid request body"})
+		return
+	}
+	rules, changed, err := business.SetEditRules(readerCtx(r), id, in, actorFrom(r))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": rules, "changed": changed})
 }
 
 // DeleteTable DELETE /tables/{id}
@@ -628,35 +677,62 @@ func LockView(w http.ResponseWriter, r *http.Request) {
 // it: what it gives, its values in the first rows, or why it can't be read.
 // field_id is the formula field being edited; leave it out for a new one.
 func PreviewFormula(w http.ResponseWriter, r *http.Request) {
-	ctx := readerCtx(r)
-	id, ok := idParam(r, "id")
+	id, fieldID, body, ok := readFormulaDraft(w, r)
 	if !ok {
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "invalid table id"})
 		return
 	}
-	var body struct {
-		Formula string `json:"formula"`
-		FieldID string `json:"field_id"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "invalid request body"})
-		return
-	}
-	fieldID := uuid.Nil
-	if body.FieldID != "" {
-		parsed, err := uuid.Parse(body.FieldID)
-		if err != nil {
-			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "invalid field id"})
-			return
-		}
-		fieldID = parsed
-	}
-	out, err := business.PreviewFormula(ctx, id, fieldID, body.Formula, actorFrom(r))
+	out, err := business.PreviewFormula(readerCtx(r), id, fieldID, body.Formula, actorFrom(r))
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"data": out})
+}
+
+// formulaDraft is the body of a request about a formula being written: the
+// formula, the formula field it's for (field_id; none for a new one) and,
+// for the AI, what it's asked to write.
+type formulaDraft struct {
+	Ask     string `json:"ask"`
+	Formula string `json:"formula"`
+	FieldID string `json:"field_id"`
+}
+
+// readFormulaDraft reads a request about a formula being written
+// (PreviewFormula's, AssistFormula's): the table, the formula field it's for
+// (uuid.Nil for a new one) and its body, or false once it has answered 400.
+func readFormulaDraft(w http.ResponseWriter, r *http.Request) (table, field uuid.UUID, body formulaDraft, ok bool) {
+	if table, ok = idParam(r, "id"); !ok {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "invalid table id"})
+		return table, field, body, false
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "invalid request body"})
+		return table, field, body, false
+	}
+	if field, ok = draftFieldID(body.FieldID); !ok {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "invalid field id"})
+	}
+	return table, field, body, ok
+}
+
+// draftFieldID is the formula field a draft is for: uuid.Nil for a new one
+// (no id), or false for an id that isn't one.
+func draftFieldID(s string) (uuid.UUID, bool) {
+	if s == "" {
+		return uuid.Nil, true
+	}
+	id, err := uuid.Parse(s)
+	return id, err == nil
+}
+
+// AssistFormula POST /tables/{id}/formula/assist {ask, formula, field_id} —
+// the AI writes a formula from the ask, or fixes the formula when it doesn't
+// read, for a table's manager: the formula, why, and its preview, checked
+// against the table's fields and never saved. The edition without AI answers
+// 501 here, as GenerateTable does.
+func AssistFormula(w http.ResponseWriter, r *http.Request) {
+	helpers.WriteJSON(w, http.StatusNotImplemented, helpers.Envolope{"msg": "AI features are not supported on this build"})
 }
 
 // ListFields GET /tables/{id}/fields: a table's fields, for choosing what a

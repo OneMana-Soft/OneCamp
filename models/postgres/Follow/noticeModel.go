@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	followDomain "github.com/akashc777/OneCamp/domain/Follow"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	"github.com/akashc777/OneCamp/models/pgexec"
@@ -26,6 +27,9 @@ type Notice struct {
 	Data         map[string]string `json:"data,omitempty"`
 	DedupKey     string            `json:"-"`
 	CreatedAt    time.Time         `json:"created_at"`
+	// ReadAt is when its person opened what it is about since it came
+	// (domain/Activity ReadNotices); nil while it is unread.
+	ReadAt *time.Time `json:"-"`
 }
 
 // ReasonListed is a notice kept only so a person is told once: their feed
@@ -161,19 +165,19 @@ func uuidOrEmpty(s string) string {
 }
 
 // NoticesFor is the person's notices from before `before`, newest first, at
-// most limit of them.
-func NoticesFor(ctx context.Context, userUUID uuid.UUID, before time.Time, limit int) ([]*Notice, error) {
+// most limit of them; with unreadOnly, only those they haven't read (the
+// badge's page, which its unread-only bound CountNoticesSince must agree with).
+func NoticesFor(ctx context.Context, userUUID uuid.UUID, before time.Time, limit int, unreadOnly bool) ([]*Notice, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
+	q := followDomain.NoticePage
+	if unreadOnly {
+		q = followDomain.UnreadNoticePage
+	}
 	c, cancel := context.WithTimeout(ctx, postgresInit.DBConn.DBTimeout)
 	defer cancel()
-	rows, err := postgresInit.DBConn.SqlDB.QueryContext(c,
-		`SELECT id, user_uuid, kind, resource_kind, resource_uuid, COALESCE(actor_uuid::text, ''), COALESCE(agent_uuid::text, ''),
-		        reason, data, created_at
-		   FROM resource_notices WHERE user_uuid = $1 AND created_at < $2 AND reason <> ALL($4)
-		  ORDER BY created_at DESC LIMIT $3`,
-		userUUID, before, limit, hidden)
+	rows, err := postgresInit.DBConn.SqlDB.QueryContext(c, q, userUUID, before, hidden, limit)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "models/Follow NoticesFor err: %+v", err)
 		return nil, err
@@ -184,7 +188,7 @@ func NoticesFor(ctx context.Context, userUUID uuid.UUID, before time.Time, limit
 		var n Notice
 		var raw []byte
 		if err := rows.Scan(&n.ID, &n.UserUUID, &n.Kind, &n.ResourceKind, &n.ResourceUUID, &n.ActorUUID, &n.AgentUUID,
-			&n.Reason, &raw, &n.CreatedAt); err != nil {
+			&n.Reason, &raw, &n.CreatedAt, &n.ReadAt); err != nil {
 			return nil, err
 		}
 		if len(raw) > 0 {
@@ -195,13 +199,14 @@ func NoticesFor(ctx context.Context, userUUID uuid.UUID, before time.Time, limit
 	return out, rows.Err()
 }
 
-// CountNoticesSince is how many notices the person was given after since.
+// CountNoticesSince is how many notices the person was given after since and
+// hasn't read (domain/Activity ReadNotices).
 func CountNoticesSince(ctx context.Context, userUUID uuid.UUID, since time.Time) (uint64, error) {
 	c, cancel := context.WithTimeout(ctx, postgresInit.DBConn.DBTimeout)
 	defer cancel()
 	var n uint64
 	err := postgresInit.DBConn.SqlDB.QueryRowContext(c,
-		`SELECT COUNT(*) FROM resource_notices WHERE user_uuid = $1 AND created_at > $2 AND reason <> ALL($3)`, userUUID, since, hidden).Scan(&n)
+		`SELECT COUNT(*) FROM resource_notices WHERE user_uuid = $1 AND created_at > $2 AND reason <> ALL($3) AND read_at IS NULL`, userUUID, since, hidden).Scan(&n)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "models/Follow CountNoticesSince err: %+v", err)
 	}
@@ -222,4 +227,18 @@ func DeleteNoticesBefore(ctx context.Context, before time.Time, batch int) (int6
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// UnreadReturned makes user's own notices ids unread again, as their snooze
+// came back (domain UnreadReturned), in one statement. It answers how many
+// were read.
+func UnreadReturned(ctx context.Context, user uuid.UUID, ids []uuid.UUID) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	s := make([]string, len(ids))
+	for i, id := range ids {
+		s[i] = id.String()
+	}
+	return pgexec.Exec(ctx, followDomain.UnreadReturned, user, pq.Array(s))
 }

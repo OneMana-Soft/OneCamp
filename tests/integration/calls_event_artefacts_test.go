@@ -72,7 +72,7 @@ func TestAnEventsCallKeepsItsTranscriptOnTheEvent(t *testing.T) {
 	if uid, linked, err := recordingDomain.FindCallSessionNode(ctx, key); err != nil || uid == "" || !linked {
 		t.Fatalf("the call's transcript node = %q linked %v, %v; want one filed under the event", uid, linked, err)
 	}
-	liveKitBusiness.EndCallSession(ctx, key, time.Now().Add(-20*time.Minute))
+	liveKitBusiness.EndCallSession(ctx, key, time.Now().Add(-20*time.Minute), time.Now())
 
 	type artefact struct {
 		Key       string     `json:"key"`

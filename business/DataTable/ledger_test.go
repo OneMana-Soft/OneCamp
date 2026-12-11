@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -136,6 +137,33 @@ func TestATablesEventSaysWhereItsChangeCameFromAndWho(t *testing.T) {
 	}
 }
 
+// A webhook's "source" keeps the values it has always had (claude-sheets-02):
+// an edit OneCamp's AI made in the app for the person who asked is recorded
+// as "ai", but its event still says "agent", as it did before the ledger told
+// the two apart, so a consumer that matches on source sees no new value. The
+// detail goes out in source_detail, a key of its own, and only for the AI;
+// every other kind sends source as it is and no source_detail.
+func TestATablesEventKeepsItsSourceForTheAIsEdit(t *testing.T) {
+	table := &model.DataTable{Id: uuid.New(), Name: "Vendors"}
+	asker, row := uuid.New(), uuid.New()
+	cs := &model.ChangeSet{ID: uuid.New(), TableID: table.Id, Kind: string(rowLedger.ChangeEdit), Actor: asker, ActorKind: string(rowLedger.ActorAI),
+		Changes: []model.Change{cellChange(row, "status", `"Open"`, `"Paid"`)}}
+	got := rowsChanged(table, cs)
+	if got["source"] != "agent" || got["source_detail"] != "ai" || got["actor_id"] != asker.String() {
+		t.Errorf("the AI's edit says source %v, source_detail %v, actor %v; want agent, ai, the asker", got["source"], got["source_detail"], got["actor_id"])
+	}
+	for _, kind := range []rowLedger.ActorKind{rowLedger.ActorPerson, rowLedger.ActorAgent, rowLedger.ActorAutomation, rowLedger.ActorImport, rowLedger.ActorAPI, rowLedger.ActorForm, rowLedger.ActorSystem} {
+		cs.ActorKind = string(kind)
+		got = rowsChanged(table, cs)
+		if got["source"] != string(kind) {
+			t.Errorf("a %s change says source %v", kind, got["source"])
+		}
+		if v, ok := got["source_detail"]; ok {
+			t.Errorf("a %s change says source_detail %v, which only the AI's says", kind, v)
+		}
+	}
+}
+
 // A field's change may rewrite every row: its event names at most a batch's
 // worth, and says how many it changed.
 func TestAFieldsChangeNamesAtMostABatchOfRows(t *testing.T) {
@@ -192,7 +220,7 @@ func TestARowsLiveMessageNamesTheCellsItChanged(t *testing.T) {
 		cellChange(row, "amount", `1`, `2`), cellChange(row, "note", `"a"`, ""), cellChange(row, "amount", `2`, `3`),
 		cellChange(uuid.New(), "other", `1`, `2`),
 	}}
-	want := map[string]interface{}{"action": "updated", "row_id": row.String(), "fields": []string{"amount", "note"}}
+	want := map[string]interface{}{"action": "updated", "row_id": row.String(), "fields": []string{"amount", "note"}, "change_set": cs.ID.String()}
 	if msg := rowMessage("updated", r, cs); !reflect.DeepEqual(msg, want) {
 		t.Errorf("a cell edit's message is %v, want %v", msg, want)
 	}
@@ -281,6 +309,30 @@ func TestTheCellsAChangeSetChanged(t *testing.T) {
 	}}
 	if got := changedIn(cs, row); !reflect.DeepEqual(got, map[string]bool{"status": true}) {
 		t.Errorf("the row's changed cells are %v", got)
+	}
+}
+
+// V-1532: a row a change set made has every cell it was made with written,
+// as CreateRow has its new row's (changedCells from no cells), so a batch's
+// autofill fills a new row's AI columns as CreateRow's does; the AI columns'
+// marks are no cell, and a row deleted or brought back wrote none. A batch
+// named only its patched cells: a pasted or imported row's AI columns were
+// left empty.
+func TestTheCellsARowWasMadeWithAreWritten(t *testing.T) {
+	row, deleted, restored, empty := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	values := `{"notes":"x","n":null,"_ai_kept":["s"]}`
+	cs := &model.ChangeSet{Changes: []model.Change{
+		cellChange(row, model.WholeRow, "", `{"values":`+values+`,"key":"a0","version":1}`),
+		gone(deleted), back(restored), cellChange(empty, model.WholeRow, "", `{"values":{},"key":"a1","version":1}`),
+	}}
+	want := changedCells("{}", values)
+	if got := changedIn(cs, row); len(want) != 2 || !reflect.DeepEqual(got, want) {
+		t.Errorf("the new row's written cells are %v; want %v, as CreateRow has them", got, want)
+	}
+	for _, r := range []uuid.UUID{deleted, restored, empty} {
+		if got := changedIn(cs, r); len(got) != 0 {
+			t.Errorf("a row deleted, brought back or made with no cells wrote the cells %v; want none", got)
+		}
 	}
 }
 
@@ -374,5 +426,52 @@ func TestAColumnLinkingTwoTablesIsntPutBackByAnUndo(t *testing.T) {
 		if got := columnUndoProblem(c.changes); got != c.want {
 			t.Errorf("%s: %v, want %v", name, got, c.want)
 		}
+	}
+}
+
+// liveKeys is every key a table's live message may hold: ids, what
+// happened, and when (notion-db-16). A value never rides the topic, which
+// every reader of the table hears whatever they may see of it; a reader
+// reads the rows named again with its own access (ListRows by id).
+var liveKeys = map[string]bool{
+	"action": true, "row_id": true, "change_set": true, "fields": true, "created": true, "updated": true,
+	"deleted": true, "restored": true, "more": true, "moved": true, "by": true, "at": true,
+}
+
+// A row's, a delete's and a change set's live messages name ids alone: no
+// cell's value, before or after, and no key past liveKeys (notion-db-16's
+// guard; the event carrying values is its mutant).
+func TestALiveMessageCarriesIdsAlone(t *testing.T) {
+	const secret = "nd16-secret-cell"
+	row, other := uuid.New(), uuid.New()
+	r := &model.Row{Id: row, Values: `{"amount":"` + secret + `-row"}`}
+	cs := &model.ChangeSet{ID: uuid.New(), At: time.Now(), Actor: uuid.New(), Changes: []model.Change{
+		cellChange(row, "amount", `"`+secret+`-before"`, `"`+secret+`-after"`), made(other),
+		cellChange(other, "note", "", `"`+secret+`-new"`), gone(uuid.New()),
+		cellChange(row, model.FieldPosition, `"a0"`, `"a1"`),
+	}}
+	for name, msg := range map[string]map[string]interface{}{
+		"a cell edit": rowMessage("updated", r, cs), "a row made": rowMessage("created", r, cs),
+		"a row deleted": deletedMessage(row, cs), "a change set": liveChanged(cs),
+	} {
+		raw, err := json.Marshal(msg)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Contains(string(raw), secret) {
+			t.Errorf("%s's live message carries a value: %s", name, raw)
+		}
+		for k := range msg {
+			if !liveKeys[k] {
+				t.Errorf("%s's live message has %q, not an id: %s", name, k, raw)
+			}
+		}
+		if msg["change_set"] != cs.ID.String() {
+			t.Errorf("%s's live message names change set %v, want %s", name, msg["change_set"], cs.ID)
+		}
+	}
+	// A write that changed nothing stored no change set, and names none.
+	if msg := rowMessage("updated", r, &model.ChangeSet{ID: uuid.New()}); msg["change_set"] != nil {
+		t.Errorf("a write that changed nothing names a change set: %v", msg)
 	}
 }

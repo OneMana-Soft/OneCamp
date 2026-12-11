@@ -92,7 +92,9 @@ func subjectOf(u *model.UserInfo) accessBusiness.Subject {
 	return accessBusiness.Subject{UserUID: u.UserDgraphInfo.Uid, UserUUID: u.UserDgraphInfo.Uuid}
 }
 
-// markTaskDone is a task done (or open again) as someone, by the task's rule.
+// markTaskDone is a task done (or open again) as someone, by the task's rule
+// for a status change (NeedSetStatus: its assignee's own-task right included,
+// P1-A).
 func markTaskDone(ctx context.Context, user *model.UserInfo, taskUUID string, done bool) error {
 	info, err := readTask(ctx, taskUUID, user.UserDgraphInfo.Uid)
 	if err != nil {
@@ -108,7 +110,7 @@ func markTaskDone(ctx context.Context, user *model.UserInfo, taskUUID string, do
 	if err != nil {
 		return err
 	}
-	if err := s.CheckTask(workAccess.NeedEditTask, f); err != nil {
+	if err := s.CheckTaskOn(ctx, workAccess.NeedSetStatus, f, info.Uuid); err != nil {
 		return err
 	}
 	status := dgraphStruct.TASK_STATUS_TODO

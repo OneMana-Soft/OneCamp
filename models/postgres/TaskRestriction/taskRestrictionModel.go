@@ -44,6 +44,9 @@ type Candidate struct {
 	Via uuid.UUID
 	// LetIn is whether its rows let the reader in; never for nobody.
 	LetIn bool
+	// Granted is whether they are let in by name (granted on it, or on the
+	// task it is restricted with); never for nobody.
+	Granted bool
 }
 
 // Candidates are every restricted task, each saying whether its rows let
@@ -56,21 +59,36 @@ func Candidates(ctx context.Context, reader uuid.UUID) ([]Candidate, error) {
 	if !connected() {
 		return nil, nil
 	}
-	return pgexec.Query(ctx, `
+	return pgexec.Query(ctx, candidatesSQL, scanCandidate, reader)
+}
+
+// CandidatesRead is Candidates planned: one read of the same text onto *out,
+// for a caller's round trip (pgexec.Together). nil before Postgres is
+// connected, when there are none.
+func CandidatesRead(reader uuid.UUID, out *[]Candidate) *pgexec.Read {
+	if !connected() {
+		return nil
+	}
+	return pgexec.Rows(out, scanCandidate, candidatesSQL, reader)
+}
+
+// candidatesSQL is Candidates' one text: $1 the reader.
+var candidatesSQL = `
 		SELECT r.task_id, r.project_id, r.via_task_id,
-		       NOT ($1::uuid = '00000000-0000-0000-0000-000000000000'::uuid OR (`+restrictionDomain.KeptOut("$1::uuid")+`)) AS let_in
+		       NOT ($1::uuid = '00000000-0000-0000-0000-000000000000'::uuid OR (` + restrictionDomain.KeptOut("$1::uuid") + `)) AS let_in,
+		       ` + restrictionDomain.NamedIn("$1::uuid") + ` AS granted
 		FROM task_restrictions r
-		`+restrictionDomain.Over+`
-		WHERE `+softDelete.Live("r"),
-		func(r pgexec.Row) (Candidate, error) {
-			var (
-				x   Candidate
-				via uuid.NullUUID
-			)
-			err := r.Scan(&x.TaskID, &x.ProjectID, &via, &x.LetIn)
-			x.Via = via.UUID
-			return x, err
-		}, reader)
+		` + restrictionDomain.Over + `
+		WHERE ` + softDelete.Live("r")
+
+func scanCandidate(r pgexec.Row) (Candidate, error) {
+	var (
+		x   Candidate
+		via uuid.NullUUID
+	)
+	err := r.Scan(&x.TaskID, &x.ProjectID, &via, &x.LetIn, &x.Granted)
+	x.Via = via.UUID
+	return x, err
 }
 
 // CandidatesAmong is Candidates for each of readers (people; nobody has none
@@ -91,7 +109,8 @@ func CandidatesAmong(ctx context.Context, readers []uuid.UUID) (map[uuid.UUID][]
 	}
 	rows, err := pgexec.Query(ctx, `
 		SELECT rd.id, r.task_id, r.project_id, r.via_task_id,
-		       NOT (rd.id = '00000000-0000-0000-0000-000000000000'::uuid OR (`+restrictionDomain.KeptOut("rd.id")+`)) AS let_in
+		       NOT (rd.id = '00000000-0000-0000-0000-000000000000'::uuid OR (`+restrictionDomain.KeptOut("rd.id")+`)) AS let_in,
+		       `+restrictionDomain.NamedIn("rd.id")+` AS granted
 		FROM unnest($1::uuid[]) AS rd(id)
 		CROSS JOIN task_restrictions r
 		`+restrictionDomain.Over+`
@@ -101,7 +120,7 @@ func CandidatesAmong(ctx context.Context, readers []uuid.UUID) (map[uuid.UUID][]
 				x   row
 				via uuid.NullUUID
 			)
-			err := r.Scan(&x.reader, &x.c.TaskID, &x.c.ProjectID, &via, &x.c.LetIn)
+			err := r.Scan(&x.reader, &x.c.TaskID, &x.c.ProjectID, &via, &x.c.LetIn, &x.c.Granted)
 			x.c.Via = via.UUID
 			return x, err
 		}, pq.Array(ids))

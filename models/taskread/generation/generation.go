@@ -52,6 +52,10 @@ const maxKeys = 10_000
 // bumps counts this process's committed writes to the rows.
 var bumps atomic.Int64
 
+// Bumps is how many writes to the rows this process has committed: what is
+// kept at one count is read again at another (taskread.Keep, Cache).
+func Bumps() int64 { return bumps.Load() }
+
 // heldAt, when set, is the time entries age by instead of the clock's: only
 // HoldClockForTest, in the integration build, sets it.
 var heldAt atomic.Pointer[time.Time]
@@ -137,18 +141,64 @@ func (c *Cache[T]) Get(ctx context.Context, key string, load func(context.Contex
 		return load(ctx)
 	}
 	at := bumps.Load()
-	if e, ok := c.entries.Get(key); ok && e.gen == g.n && e.bumps == at && e.db == db {
-		return e.v, nil
+	if v, ok := c.kept(g, at, db, key); ok {
+		return v, nil
 	}
 	v, err := load(ctx)
 	if err != nil {
 		return v, err
 	}
+	c.set(g, at, db, key, v)
+	return v, nil
+}
+
+// KeepAt keeps v, read for ctx's request, as Get keeps what its load reads:
+// at is Bumps() taken before v was read. A change committed while v was
+// being read moves the count past at, so v is never served. A caller that
+// read v with others (Kept, then a planned read: pgexec.Together) keeps it
+// this way, at the count it took when it planned the read.
+func (c *Cache[T]) KeepAt(ctx context.Context, key string, at int64, v T) {
+	g, onRequest := ctx.Value(ctxKey{}).(read)
+	db := database()
+	if !onRequest || !IsCacheable(ctx) || db == nil {
+		return
+	}
+	if !g.ok {
+		c.entries.Purge()
+		return
+	}
+	c.set(g, at, db, key, v)
+}
+
+// set keeps v by key, read at generation g and bumps at through db.
+func (c *Cache[T]) set(g read, at int64, db *sql.DB, key string, v T) {
 	if c.entries.Len() >= maxKeys {
 		c.entries.Purge()
 	}
 	c.entries.Set(key, entry[T]{gen: g.n, bumps: at, db: db, v: v})
-	return v, nil
+}
+
+// Kept is key's value when Get would serve it from the Cache, without a
+// read: a caller that plans the read with others (pgexec.Together) asks
+// first, and keeps what it read with KeepAt after.
+func (c *Cache[T]) Kept(ctx context.Context, key string) (T, bool) {
+	g, onRequest := ctx.Value(ctxKey{}).(read)
+	db := database()
+	if !onRequest || !IsCacheable(ctx) || db == nil || !g.ok {
+		var none T
+		return none, false
+	}
+	return c.kept(g, bumps.Load(), db, key)
+}
+
+// kept is key's entry when it was kept at generation g and bumps at, read
+// through db.
+func (c *Cache[T]) kept(g read, at int64, db *sql.DB, key string) (T, bool) {
+	if e, ok := c.entries.Get(key); ok && e.gen == g.n && e.bumps == at && e.db == db {
+		return e.v, true
+	}
+	var none T
+	return none, false
 }
 
 // database is the connection the rows are read through: an entry read

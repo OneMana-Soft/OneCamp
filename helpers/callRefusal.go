@@ -19,6 +19,12 @@ type Refusal struct {
 	// Status is what it is answered with: 403 when unset. A refusal that
 	// passes (the call couldn't be checked just now) is a 503 to try again.
 	Status int
+	// Name is the name a refusal is about (a name that's taken), answered as
+	// "name" when set, so the client can show it without parsing the words.
+	Name string
+	// Cause is the error it stands for, if any (Postgres refusing a duplicate),
+	// so a caller that asks errors.As/Is about the cause still finds it.
+	Cause error
 }
 
 // CallRefusal is a call that won't let someone in: a Refusal. Every endpoint
@@ -27,6 +33,13 @@ type Refusal struct {
 type CallRefusal = Refusal
 
 func (e *Refusal) Error() string { return e.Msg }
+
+// Unwrap is the error the refusal stands for, so helpers.IsUniqueViolation
+// still holds for a duplicate answered as a refusal.
+func (e *Refusal) Unwrap() error { return e.Cause }
+
+// Forbids says the refusal is answered 403: Status unset or 403, as WriteRefusal answers it.
+func (e *Refusal) Forbids() bool { return e.Status == 0 || e.Status == http.StatusForbidden }
 
 // WriteRefusal answers a request that ran into a Refusal with its status
 // (403 unless it says otherwise), carrying its code and words, and reports
@@ -40,7 +53,11 @@ func WriteRefusal(w http.ResponseWriter, err error) bool {
 	if status == 0 {
 		status = http.StatusForbidden
 	}
-	WriteJSON(w, status, Envolope{"code": e.Code, "msg": e.Msg})
+	body := Envolope{"code": e.Code, "msg": e.Msg}
+	if e.Name != "" {
+		body["name"] = e.Name
+	}
+	WriteJSON(w, status, body)
 	return true
 }
 
@@ -75,3 +92,22 @@ func RefusedUnless(ctx context.Context, where string, ok bool, err error, refusa
 type checkFailed struct{ words string }
 
 func (e *checkFailed) Error() string { return e.words }
+
+// IsCheckFailed is whether err is a check whose read failed (RefusedUnless):
+// ours, not the person's, so an endpoint answers it as its own failure, never
+// in the refusal's words with a 4xx (V-1285, V-1286).
+func IsCheckFailed(err error) bool {
+	var e *checkFailed
+	return errors.As(err, &e)
+}
+
+// WriteCheckFailed answers a request whose check couldn't read (IsCheckFailed)
+// 500 in words, "Couldn't save the <what>. Please try again.", and reports
+// whether it did. The cause was logged where the check is (RefusedUnless).
+func WriteCheckFailed(w http.ResponseWriter, err error, what string) bool {
+	if !IsCheckFailed(err) {
+		return false
+	}
+	WriteJSON(w, http.StatusInternalServerError, Envolope{"msg": "Couldn't save the " + what + ". Please try again."})
+	return true
+}

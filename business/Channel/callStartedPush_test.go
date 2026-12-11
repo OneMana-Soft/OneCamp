@@ -22,3 +22,14 @@ func TestAChannelCallIsAnnouncedWhenItReallyStarts(t *testing.T) {
 		}
 	}
 }
+
+// A channel call's invite says who rings (CR-586 NOTE 1): its starter
+// "started call"; anyone else in it invites you to a huddle.
+func TestACallInvitesPushSaysWhoRings(t *testing.T) {
+	if got := callInviteBody(true); got != "started call" {
+		t.Errorf("the starter's invite: %q, want \"started call\"", got)
+	}
+	if got := callInviteBody(false); got != "invites you to a huddle" {
+		t.Errorf("another's invite: %q, want \"invites you to a huddle\"", got)
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	bookingDomain "github.com/akashc777/OneCamp/domain/Booking"
+	userDomain "github.com/akashc777/OneCamp/domain/User"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	"github.com/akashc777/OneCamp/models/pgexec"
 	auditModel "github.com/akashc777/OneCamp/models/postgres/AdminAudit"
@@ -23,6 +24,7 @@ import (
 	docFileModels "github.com/akashc777/OneCamp/models/postgres/DocFile"
 	goalModel "github.com/akashc777/OneCamp/models/postgres/Goal"
 	milestoneModel "github.com/akashc777/OneCamp/models/postgres/Milestone"
+	pollModel "github.com/akashc777/OneCamp/models/postgres/Poll"
 	releaseModel "github.com/akashc777/OneCamp/models/postgres/Release"
 	slaModel "github.com/akashc777/OneCamp/models/postgres/SLA"
 	softDelete "github.com/akashc777/OneCamp/models/postgres/SoftDelete"
@@ -129,6 +131,15 @@ func TestLockXactKeysAreTheLocksTheyReplaced(t *testing.T) {
 			[]oldLock{{`hashtext('booking:' || $1::text)`, []any{id}}}},
 		{"models/postgres/Booking/bookingModel.go", "HoldPage's page", lockXactTakes(bookingDomain.PageLockKey(id)),
 			[]oldLock{{`hashtext('booking:' || $1::text)`, []any{id}}}},
+		// New locks (BH1-C5a, one claim per store): the last release took none at
+		// these sites, so there is no old statement to keep waiting on.
+		{"models/postgres/Booking/bookingModel.go", "Reserve's host", lockXactTakes(bookingDomain.HostLockKey(id)), nil},
+		{"models/postgres/Booking/bookingModel.go", "HoldPage's host", lockXactTakes(bookingDomain.HostLockKey(id)), nil},
+		{"domain/User/userDomian.go", "ClaimInvitationAddress's address", lockXactTakes(userDomain.InvitationLockKey("Ada@Example.com")), nil},
+		// Custom emoji is new in this release; Add's key is its site's unexported
+		// lockKey, so its value is written here.
+		{"domain/CustomEmoji/emojiDomain.go", "Add's emoji names", lockXactTakes("custom_emoji.names"), nil},
+		{"models/postgres/Poll/pollModel.go", "ReplaceVotes' voter", lockXactTakes(pollModel.VoterLockKey(id, other)), nil},
 		{"models/postgres/SLA/slaModel.go", "a project's SLA rules", lockXactTakes(slaModel.RulesLockKey(project)),
 			[]oldLock{{`hashtext('sla_rules:' || $1::text)`, []any{project}}}},
 		{"models/postgres/SoftDelete/softDelete.go", "Restore's bounds (an SLA rule's)",

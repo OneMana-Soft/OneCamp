@@ -23,6 +23,7 @@ import (
 	"fmt"
 
 	"github.com/akashc777/OneCamp/helpers"
+	emailService "github.com/akashc777/OneCamp/services/Email"
 )
 
 func init() {
@@ -43,16 +44,21 @@ func init() {
 						"password reset is being sent; this is what a changed encryption key looks like. " +
 						"Re-enter the key in admin email settings")
 				}
-				return nil
 			}
 
-			if !EmailEnabled() {
+			if !emailService.IsEmailEnabled() {
 				// Not an error. Plenty of installs never send mail, and a check
 				// that goes red for a deliberate choice is a check people learn
 				// to ignore. It is reported as a note instead, because an admin
 				// who is about to invite their team needs to know now.
 				return helpers.SystemCheckNote("no email key is set, so invitations and password resets are " +
 					"silently not sent. Set one in admin email settings before inviting anyone")
+			}
+			// A key is set, but the one send rule still says no: the public
+			// demo sends no email whatever key is set (V-1261).
+			if !emailService.EssentialEmailEnabled() {
+				return helpers.SystemCheckNote("this is the public demo, which sends no email whatever key is set: " +
+					"invitations and password resets are not sent")
 			}
 			return nil
 		},

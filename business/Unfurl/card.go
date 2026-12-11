@@ -50,6 +50,10 @@ type Card struct {
 const (
 	// ReasonBlocked: the address is inside the network, or not a web page's.
 	ReasonBlocked = "blocked"
+	// ReasonPort: the link is to a port other than the web's own, 80 and 443.
+	ReasonPort = "port"
+	// ReasonRedirects: the link redirects more times than are followed.
+	ReasonRedirects = "redirects"
 	// ReasonUnreachable: the site couldn't be reached from this server.
 	ReasonUnreachable = "unreachable"
 	// ReasonTimeout: the site took too long.
@@ -60,6 +64,9 @@ const (
 	ReasonBadStatus = "bad_status"
 	// ReasonSignIn: the page is behind a sign-in.
 	ReasonSignIn = "sign_in"
+	// ReasonOff: an admin switched link previews in messages off
+	// (chat.link_previews), so nothing was fetched.
+	ReasonOff = "off"
 )
 
 // ErrInvalidURL is a link that isn't an http or https address.

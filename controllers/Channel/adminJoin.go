@@ -9,6 +9,7 @@ import (
 
 	accessBusiness "github.com/akashc777/OneCamp/business/Access"
 	auditBusiness "github.com/akashc777/OneCamp/business/AdminAudit"
+	business "github.com/akashc777/OneCamp/business/Channel"
 )
 
 // Seams for tests: whether the asker acts as a workspace admin, and the
@@ -24,9 +25,7 @@ var (
 // joinRecorded runs join, an asker joining the channel channelUUID, named
 // name; for a workspace admin, under one audit row written first.
 func joinRecorded(r *http.Request, channelUUID, name string, join func() error) error {
-	if !actingAdmin(r) {
-		return join()
-	}
-	return recordedJoin(r, "channel.admin.join", auditBusiness.CategorySecurity, "Joined a channel as a workspace admin",
-		map[string]interface{}{"channel_uuid": channelUUID, "channel_name": name}, join)
+	return business.JoinAudited(actingAdmin(r), func(action, category, summary string, metadata map[string]interface{}, change func() error) error {
+		return recordedJoin(r, action, category, summary, metadata, change)
+	}, channelUUID, name, join)
 }

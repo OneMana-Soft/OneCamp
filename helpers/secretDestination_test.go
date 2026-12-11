@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 // The cases the web runs too (lib/utils/secretDestination.test.ts reads its
@@ -84,3 +86,21 @@ func TestTheReentryRefusalIsA400WithItsCode(t *testing.T) {
 		t.Errorf("another 400 must not carry the code: %s", w.Body.String())
 	}
 }
+
+func TestOnlyTheCreatorOrAnAdminManages(t *testing.T) {
+	owner := mustUUID("11111111-1111-1111-1111-111111111111")
+	other := mustUUID("22222222-2222-2222-2222-222222222222")
+	if !OwnerOrAdmin(&owner, owner, false) || !OwnerOrAdmin(&owner, other, true) {
+		t.Error("the creator and an admin manage it")
+	}
+	if OwnerOrAdmin(&owner, other, false) {
+		t.Error("another member must not")
+	}
+	if OwnerOrAdmin(nil, other, false) || OwnerOrAdmin(&nilUUID, nilUUID, false) {
+		t.Error("no creator recorded is the admins' alone")
+	}
+}
+
+var nilUUID = mustUUID("00000000-0000-0000-0000-000000000000")
+
+func mustUUID(s string) uuid.UUID { return uuid.MustParse(s) }

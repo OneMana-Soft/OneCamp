@@ -327,10 +327,9 @@ func TestACallsTranscriptIsExportedAndCorrectedByTheRule(t *testing.T) {
 
 	// M10: through the public API's own chain. A read-only token exports and
 	// can't correct; a write token corrects; an agent switched off does neither.
-	agent := uuid.New()
-	if _, err := env.PG.Exec(`INSERT INTO ai_agents (id, name, created_by) VALUES ($1, 'Scribe', $2)`, agent, sam.UserPostgresInfo.Id); err != nil {
-		t.Fatal(err)
-	}
+	// A token bound to an agent is the AI edition's: without AI, CreateToken
+	// refuses an agent, so the agent's legs (the Scribe) run with AI only.
+	ai := helpers.FeatureRegistered(helpers.FeatureNameAI)
 	token := func(name string, agentID *uuid.UUID, scopes ...string) string {
 		t.Helper()
 		tk, err := apiTokenBusiness.CreateToken(ctx, name, scopes, 30, sam.UserPostgresInfo.Id, agentID, false)
@@ -341,7 +340,13 @@ func TestACallsTranscriptIsExportedAndCorrectedByTheRule(t *testing.T) {
 	}
 	reader := token("reader", nil, apiTokenBusiness.ScopeMessagesRead)
 	writer := token("writer", nil, apiTokenBusiness.ScopeMessagesRead, apiTokenBusiness.ScopeMessagesWrite)
-	bound := token("scribe", &agent, apiTokenBusiness.ScopeMessagesRead, apiTokenBusiness.ScopeMessagesWrite)
+	agent, bound := uuid.New(), ""
+	if ai {
+		if _, err := env.PG.Exec(`INSERT INTO ai_agents (id, name, created_by) VALUES ($1, 'Scribe', $2)`, agent, sam.UserPostgresInfo.Id); err != nil {
+			t.Fatal(err)
+		}
+		bound = token("scribe", &agent, apiTokenBusiness.ScopeMessagesRead, apiTokenBusiness.ScopeMessagesWrite)
+	}
 	api := chi.NewRouter()
 	api.Use(customMiddleware.VerifyApiToken)
 	v1api.Mount(api, v1api.Middleware{RequireScope: customMiddleware.RequireScope})
@@ -368,16 +373,18 @@ func TestACallsTranscriptIsExportedAndCorrectedByTheRule(t *testing.T) {
 	if w := v1(writer, http.MethodPatch, linePath, map[string]string{"text": "by token", "was": "the launch budget is ninety-one thousand"}); w.Code != http.StatusOK {
 		t.Fatalf("M10 a write token's correction (Sam said it): %d %s", w.Code, w.Body)
 	}
-	if _, err := env.PG.Exec(`UPDATE ai_agents SET is_active = false WHERE id = $1`, agent); err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range []struct{ method, path string }{{http.MethodGet, exportPath}, {http.MethodPatch, linePath}} {
-		if w := v1(bound, c.method, c.path, map[string]string{"text": "agent", "was": "by token"}); w.Code != http.StatusUnauthorized || strings.Contains(w.Body.String(), "by token") {
-			t.Fatalf("M10 a switched-off agent's %s: %d %s", c.method, w.Code, w.Body)
+	if ai {
+		if _, err := env.PG.Exec(`UPDATE ai_agents SET is_active = false WHERE id = $1`, agent); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []struct{ method, path string }{{http.MethodGet, exportPath}, {http.MethodPatch, linePath}} {
+			if w := v1(bound, c.method, c.path, map[string]string{"text": "agent", "was": "by token"}); w.Code != http.StatusUnauthorized || strings.Contains(w.Body.String(), "by token") {
+				t.Fatalf("M10 a switched-off agent's %s: %d %s", c.method, w.Code, w.Body)
+			}
 		}
 	}
 	if s := stored(); s.Text != "by token" {
-		t.Fatalf("M10 the switched-off agent changed the line: %+v", s)
+		t.Fatalf("M10 the line isn't the write token's correction (or a switched-off agent changed it): %+v", s)
 	}
 
 	// A call's transcript reads follow the one live-call rule: while

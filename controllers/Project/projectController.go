@@ -73,14 +73,7 @@ func CreateProject(w http.ResponseWriter, r *http.Request) {
 	dgraphTeam, mayMake, err := business.MayMakeProjectIn(ctx, createProjectInfo.TeamUuid, &userInfo)
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/CreateProject Failed to team dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't create the project. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "team", "controllers/CreateProject")
 		return
 	}
 
@@ -134,17 +127,11 @@ func CreateProject(w http.ResponseWriter, r *http.Request) {
 		helpers.LogErrorWithContext(ctx,
 			"controllers/CreateProject Failed to create project err: %+v",
 			err)
-		// A duplicate name is the one failure here the user can act on, so it gets its own
-		// status and a message naming the project. The client renders msg verbatim.
-		//
-		// A project's name is unique within its team (migration 320): another team's
-		// project of the same name doesn't collide, so a collision is in this team, and
-		// the message says nothing about what other teams call theirs.
-		if helpers.IsUniqueViolation(err) {
-			helpers.WriteJSON(w, http.StatusConflict, helpers.Envolope{
-				"msg":    "This team already has a project named \"" + createProjectInfo.Name + "\".",
-				"status": "failed",
-			})
+		// A duplicate name is the one failure here the user can act on: a 409
+		// name_taken naming the project (business/Project nameTaken.go). A
+		// project's name is unique among the team's live projects (migration
+		// 619), so a deleted one doesn't collide, nor does another team's.
+		if helpers.WriteRefusal(w, err) {
 			return
 		}
 
@@ -178,17 +165,8 @@ func GetDgraphProjectListByAdminDgraphUID(w http.ResponseWriter, r *http.Request
 	dgraphProject, err := business.GetDgraphProjectListByAdminDgraphUID(ctx, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/GetDgraphProjectListByAdminDgraphUID Failed to get dgraph project err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to get project info req",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "projects", "controllers/GetDgraphProjectListByAdminDgraphUID")
 		return
-
 	}
 
 	// Each with its key, so a new task's address can name its project by it.
@@ -210,6 +188,8 @@ func ProjectsForNewTask(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteReadFailure(w, r, err, "projects", "controllers/ProjectsForNewTask")
 		return
 	}
+	// Which take triage, so a message can be sent to one (the chat door).
+	triageBusiness.LayTakes(r.Context(), projects)
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "ok", "data": projects})
 }
 
@@ -243,33 +223,15 @@ func RemoveAttachmentFromProject(w http.ResponseWriter, r *http.Request) {
 	attachmentInfo, err := attachmentBusiness.GetAttachmentByObjUUID(ctx, removeProjectAttachmentInputInfo.AttachmentObjKey, postgressStruct.ATTACHMENT_SRC_PROJECT)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/RemoveAttachmentFromProject Failed to get attachment info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to get attachment info",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "file", "controllers/RemoveAttachmentFromProject")
 		return
-
 	}
 
 	dgraphProjectInfo, err := business.GetBasicDgraphProjectInfo(ctx, attachmentInfo.SrcValue, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/RemoveAttachmentFromTask Failed to get project dgraph info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't remove the file. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "project", "controllers/RemoveAttachmentFromProject")
 		return
-
 	}
 
 	if _, ok := projectaccess.Allow(w, r, dgraphProjectInfo, workAccess.NeedManage, "Only the project's admins remove its files."); !ok {
@@ -279,17 +241,8 @@ func RemoveAttachmentFromProject(w http.ResponseWriter, r *http.Request) {
 	err = business.RemoveAttachmentFromProject(ctx, attachmentInfo.Uuid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/RemoveAttachmentFromTask Failed to delete attachment from project err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't remove the file. Try again.",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't remove the file.", "controllers/RemoveAttachmentFromProject")
 		return
-
 	}
 
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"status": "success", "data": attachmentInfo.Uuid})
@@ -332,13 +285,7 @@ func AddAttachmentToProjectDgraph(w http.ResponseWriter, r *http.Request) {
 
 	dgraphProject, err := business.GetBasicDgraphProjectInfo(ctx, updateProjectInfo.Uuid, userInfo.UserDgraphInfo.Uid)
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/AddAttachmentToProjectDgraph Failed to get project info err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to get project info",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "project", "controllers/AddAttachmentToProjectDgraph")
 		return
 	}
 
@@ -352,17 +299,8 @@ func AddAttachmentToProjectDgraph(w http.ResponseWriter, r *http.Request) {
 
 	err = business.AddAttachmentToProjectDgraph(ctx, projectUUID, &updateProjectInfo, &userInfo.UserDgraphInfo)
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/AddAttachmentToProjectDgraph Failed to add attachmentss to project err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to add attachmentss to project",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't attach the files.", "controllers/AddAttachmentToProjectDgraph")
 		return
-
 	}
 
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Added attachment to project!"})
@@ -679,15 +617,7 @@ func UpdateProjectName(w http.ResponseWriter, r *http.Request) {
 	dgraphProject, err := business.GetBasicDgraphProjectInfo(ctx, updateProjectInfo.Uuid, userInfo.UserDgraphInfo.Uid)
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateProjectName Failed to get dgraph project err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't rename the project. Try again.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "project", "controllers/UpdateProjectName")
 		return
 	}
 
@@ -710,14 +640,11 @@ func UpdateProjectName(w http.ResponseWriter, r *http.Request) {
 
 	err = business.UpdateProjectName(ctx, updateProjectInfo.Name, projectUUID)
 
+	if helpers.WriteRefusal(w, err) {
+		return
+	}
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UpdateProjectName Failed to update project name err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to update project name",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't rename the project.", "controllers/UpdateProjectName")
 		return
 	}
 
@@ -773,9 +700,10 @@ func AddMemberToProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := business.AddMemberToProject(ctx, projectUUID, dgraphProject.Team.Members[0].Uid, dgraphProject.Team.Members[0].Uuid); err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/AddMemberToProject Failed to add member to project err: %+v", err)
-		helpers.WriteRetryLater(w, "Couldn't add them to the project.")
+	if err := business.AddLiveMemberToProject(ctx, projectUUID, dgraphProject.Team.Members[0]); err != nil {
+		// Someone deactivated is answered 409 and a bot 400, in words that
+		// say why (principalBusiness.MayBeGiven).
+		helpers.WriteWriteFailure(w, r, err, "Couldn't add them to the project.", "controllers/AddMemberToProject")
 		return
 	}
 
@@ -846,8 +774,7 @@ func AddAdminMemberToProject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := business.SetRole(ctx, userInfo.UserPostgresInfo.Id, projectUUID, dgraphProject.Uid, dgraphProject.Members[0], len(dgraphProject.Admins) > 0, workAccess.RoleAdmin); err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/AddAdminMemberToProject Failed to add admin member to project err: %+v", err)
-		helpers.WriteRetryLater(w, "Couldn't make them an admin.")
+		helpers.WriteWriteFailure(w, r, err, "Couldn't make them an admin.", "controllers/AddAdminMemberToProject")
 		return
 	}
 
@@ -875,53 +802,10 @@ func managesPeople(w http.ResponseWriter, r *http.Request, p *dgraphStruct.Dgrap
 
 func ArchiveProject(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-
 	userInfo := ctx.Value(helpers.UserInfoContextKey).(userModels.UserInfo)
 
-	var addProjectInputInfo adapter.AddOrRemoveProjectInput
-	err := json.NewDecoder(r.Body).Decode(&addProjectInputInfo)
-
-	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/ArchiveProject Failed to parse the body of the req err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to parse the body of the req",
-			"err": err,
-		})
-		return
-
-	}
-
-	projectUUID, err := uuid.Parse(addProjectInputInfo.ProjectUuid)
-
-	if err != nil {
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to parse project string to uuid",
-			"err": err,
-		})
-		return
-	}
-
-	dgraphProjectInfo, err := business.GetDgraphProjectInfoAndTeamAdminFlag(ctx, addProjectInputInfo.ProjectUuid, userInfo.UserDgraphInfo.Uid)
-
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/ArchiveProject Failed to get dgraph project info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't archive the project. Try again.",
-			"err": err,
-		})
-		return
-	}
-
-	// Its admins, and its team's admins (Work Access).
-	if _, ok := projectaccess.Allow(w, r, dgraphProjectInfo, workAccess.NeedArchive, ""); !ok {
+	projectUUID, dgraphProjectInfo, ok := archiveTarget(w, r, "controllers/ArchiveProject")
+	if !ok {
 		return
 	}
 
@@ -931,16 +815,10 @@ func ArchiveProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = business.ArchiveProjectByProjectUUID(ctx, projectUUID, dgraphProjectInfo)
+	err := business.ArchiveProjectByProjectUUID(ctx, projectUUID, dgraphProjectInfo)
 
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/ArchiveProject Failed to archive project err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to archive project",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't archive the project.", "controllers/ArchiveProject")
 		return
 	}
 
@@ -948,68 +826,52 @@ func ArchiveProject(w http.ResponseWriter, r *http.Request) {
 
 }
 
+// archiveTarget reads the project an archive or a restore names, for one who
+// may archive it (its admins and its team's admins, Work Access), and answers
+// when there is none: a body or an id that isn't one (400), nothing by that id
+// (404), a read that failed (503), or the refusal. ok is false once it has
+// answered; where names the handler in the log.
+func archiveTarget(w http.ResponseWriter, r *http.Request, where string) (projectUUID uuid.UUID, project *dgraphStruct.DgraphProject, ok bool) {
+	ctx := r.Context()
+	userInfo := ctx.Value(helpers.UserInfoContextKey).(userModels.UserInfo)
+
+	var in adapter.AddOrRemoveProjectInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		helpers.LogErrorWithContext(ctx, "%s Failed to parse the body of the req err: %+v", where, err)
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Failed to parse the body of the req"})
+		return uuid.Nil, nil, false
+	}
+	projectUUID, err := uuid.Parse(in.ProjectUuid)
+	if err != nil {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Failed to parse project string to uuid"})
+		return uuid.Nil, nil, false
+	}
+	project, err = business.GetDgraphProjectInfoAndTeamAdminFlag(ctx, in.ProjectUuid, userInfo.UserDgraphInfo.Uid)
+	if err != nil {
+		helpers.WriteReadFailure(w, r, err, "project", where)
+		return uuid.Nil, nil, false
+	}
+	if _, ok := projectaccess.Allow(w, r, project, workAccess.NeedArchive, ""); !ok {
+		return uuid.Nil, nil, false
+	}
+	return projectUUID, project, true
+}
+
 func UnArchiveProject(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	userInfo := ctx.Value(helpers.UserInfoContextKey).(userModels.UserInfo)
-
-	var addProjectInputInfo adapter.AddOrRemoveProjectInput
-	err := json.NewDecoder(r.Body).Decode(&addProjectInputInfo)
-
-	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UnArchiveProject Failed to parse the body of the req err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to parse the body of the req",
-			"err": err,
-		})
-		return
-
-	}
-
-	projectUUID, err := uuid.Parse(addProjectInputInfo.ProjectUuid)
-
-	if err != nil {
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to parse project string to uuid",
-			"err": err,
-		})
+	projectUUID, dgraphProjectInfo, ok := archiveTarget(w, r, "controllers/UnArchiveProject")
+	if !ok {
 		return
 	}
 
-	dgraphProjectInfo, err := business.GetDgraphProjectInfoAndTeamAdminFlag(ctx, addProjectInputInfo.ProjectUuid, userInfo.UserDgraphInfo.Uid)
+	err := business.UnArchiveProjectUUID(ctx, projectUUID, dgraphProjectInfo)
 
-	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UnArchiveProject Failed to get dgraph project info err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't restore the project. Try again.",
-			"err": err,
-		})
+	if helpers.WriteRefusal(w, err) {
 		return
 	}
-
-	// Its admins, and its team's admins (Work Access).
-	if _, ok := projectaccess.Allow(w, r, dgraphProjectInfo, workAccess.NeedArchive, ""); !ok {
-		return
-	}
-
-	err = business.UnArchiveProjectUUID(ctx, projectUUID, dgraphProjectInfo)
-
 	if err != nil {
-		helpers.LogErrorWithContext(ctx,
-			"controllers/UnArchiveProject Failed to archive project err: %+v",
-			err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Failed to un-archive project",
-			"err": err,
-		})
+		helpers.WriteWriteFailure(w, r, err, "Couldn't restore the project.", "controllers/UnArchiveProject")
 		return
 	}
 
@@ -1079,13 +941,7 @@ func GetProjectTaskList(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			helpers.LogErrorWithContext(ctx,
-				"controllers/GetProjectTaskList Failed to get dgraph user task err: %+v",
-				err)
-			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-				"msg": "Couldn't load the project's tasks.",
-				"err": err,
-			})
+			helpers.WriteReadFailure(w, r, err, "project's tasks", "controllers/GetProjectTaskList")
 			return
 		}
 	}
@@ -1096,11 +952,19 @@ func GetProjectTaskList(w http.ResponseWriter, r *http.Request) {
 	}
 	decorate(ctx, &userInfo, dgraphProjectWithTasks)
 
-	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{
+	answer := helpers.Envolope{
 		"msg":       "Sucessful got task list",
 		"data":      dgraphProjectWithTasks,
 		"pageCount": pageCount,
-	})
+	}
+	// The project's default view rides with the first page (linear-30): the
+	// list opens on it without reading its views, and a plain open never
+	// reads them. A failed read leaves it out; the list still answers. It is
+	// read in the page's own batch (business: DefaultView), only on page 0.
+	if dgraphProjectWithTasks != nil && dgraphProjectWithTasks.DefaultView != "" {
+		answer["default_view"] = dgraphProjectWithTasks.DefaultView
+	}
+	helpers.WriteJSON(w, http.StatusOK, answer)
 }
 
 // taskListAsked is what a task list request asks for, as graph clauses and a
@@ -1245,17 +1109,8 @@ func GetProjectTaskListForKanban(w http.ResponseWriter, r *http.Request) {
 	dgraphProjectWithTasks, err := business.BoardWithFields(helpers.WithZone(ctx, r.URL.Query().Get("tz")), projectUUIDString, userInfo.UserDgraphInfo.Uid, filterQuery, helpers.OpenLimit(r.URL.Query()), helpers.ClosedLimit(r.URL.Query()))
 
 	if err != nil {
-
-		helpers.LogErrorWithContext(ctx,
-			"controllers/GetProjectTaskListForKanban Failed to get dgraph user task err: %+v",
-			err)
-
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{
-			"msg": "Couldn't load the project's board.",
-			"err": err,
-		})
+		helpers.WriteReadFailure(w, r, err, "project's board", "controllers/GetProjectTaskListForKanban")
 		return
-
 	}
 
 	// Overlay ephemeral GitHub metadata from PostgreSQL onto Dgraph tasks for all kanban columns
@@ -1337,17 +1192,12 @@ func listParams(in []adapter.FilterParam) []taskDomain.TaskListParam {
 	return params
 }
 
-// decorate sets what the reader may do in the project they read
-// (project_access, Work Access), for a list or a board to offer only that.
-// Without it the app keeps to the project's admins changing its tasks, so a
-// failed read of roles is said in the log and the list still shows.
+// decorate readies a list or board page for the reader (business/Project
+// DecoratePage): what they may do in the project and with each of its tasks
+// (project_access and task_access, Work Access) and which rows fall due while
+// their assignee is away (B37B), over the page's tasks gathered once.
 func decorate(ctx context.Context, u *userModels.UserInfo, p *dgraphStruct.DgraphProject) {
-	if p == nil {
-		return
-	}
-	if err := workAccess.Decorate(ctx, u.UserDgraphInfo.Uuid, p); err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/Project couldn't read what the reader may do in project %s err: %+v", p.Uuid, err)
-	}
+	business.DecoratePage(ctx, u, p)
 }
 
 // GetProjectBoardColumn answers GET /project/boardColumn/{project_uuid}

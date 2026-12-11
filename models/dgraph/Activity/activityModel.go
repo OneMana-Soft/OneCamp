@@ -375,6 +375,13 @@ type UnifiedActivityItem struct {
 	// themselves: it scored high, is under a week old, and reads normal;
 	// putting it back makes it Priority again.
 	Dismissed bool `json:"dismissed"`
+	// PriorityWhy is why a notice about one of the person's open tasks is
+	// Priority now (business/Activity raiseStanding): "due" (due by the end
+	// of their today, or overdue), "blocks" (someone else's open task waits
+	// on it) or "blocked" (an open task they can see holds it up). Live, not
+	// an ask: it holds while the task stands so, never past it, and names no
+	// other task.
+	PriorityWhy string `json:"priority_why,omitempty"`
 }
 
 // NoticeItem is an inbox item from business/Follow's notices: what happened to
@@ -394,6 +401,10 @@ type NoticeItem struct {
 	Agent        *dgraphStruct.DgraphUser `json:"agent,omitempty"`
 	Data         map[string]string        `json:"data,omitempty"`
 	CreatedAt    string                   `json:"created_at"`
+	// Read is that its person has opened what it is about since it came
+	// (resource_notices.read_at): the Inbox's rule counts it read, as an
+	// item read in its conversation or thread. The item's Unread says it.
+	Read bool `json:"-"`
 }
 
 type UnifiedActivityPagination struct {

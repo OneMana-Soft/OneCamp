@@ -11,6 +11,7 @@ import (
 	postAdapter "github.com/akashc777/OneCamp/adapter/Post"
 	chatBusiness "github.com/akashc777/OneCamp/business/Chat"
 	commentBusiness "github.com/akashc777/OneCamp/business/Comment"
+	emojiBusiness "github.com/akashc777/OneCamp/business/Emoji"
 	postBusiness "github.com/akashc777/OneCamp/business/Post"
 	userBusiness "github.com/akashc777/OneCamp/business/User"
 	"github.com/akashc777/OneCamp/helpers"
@@ -30,8 +31,9 @@ import (
 // one node. MQTT and notices are off (helpers.IsBulkImport): history tells
 // nobody.
 //
-// A Slack emoji name becomes a OneCamp emoji by slack_emoji_map (a miss is
-// noted, CUSTOM_EMOJI_UNSUPPORTED), a reactor the person they came across as
+// A Slack emoji name becomes a OneCamp emoji by slack_emoji_map, or else the
+// workspace's own emoji by that name or alias (chat B25b; a miss is noted,
+// CUSTOM_EMOJI_UNSUPPORTED), a reactor the person they came across as
 // (a miss is skipped), and a message what it became (a miss is a message that
 // wasn't brought across, such as a filtered system message). A write that
 // fails is noted (REACTION_IMPORT_FAILED): it used to be only logged.
@@ -273,7 +275,7 @@ func (s *reactionState) applyReactions(ctx context.Context, m *SlackMessage, put
 			tally.skippedEmoji += len(r.Users)
 			notes = append(notes, importModels.ImportError{
 				EntityType: entity, SourceID: m.Ts, Severity: importModels.SeverityWarning, Code: "CUSTOM_EMOJI_UNSUPPORTED",
-				Message: "emoji " + r.Name + " not in slack_emoji_map; its reactions were skipped",
+				Message: "emoji " + r.Name + " is neither in slack_emoji_map nor a custom emoji here; its reactions were skipped",
 			})
 			continue
 		}
@@ -403,11 +405,28 @@ func (s *reactionState) emoji(ctx context.Context, name string) (string, error) 
 	if id, ok := s.emojis[name]; ok {
 		return id, nil
 	}
-	id, err := importModels.LookupSlackEmoji(ctx, name)
+	id, err := lookupSlackEmoji(ctx, name)
+	if err == nil && id == "" {
+		// Not a standard emoji's Slack name: the workspace's own emoji by
+		// that name or alias, when someone added it here (chat B25b), so a
+		// Slack custom emoji's reactions come across as it.
+		id, err = customEmoji(ctx, name)
+	}
 	if err == nil {
 		s.emojis[name] = id
 	}
 	return id, err
+}
+
+// lookupSlackEmoji is slack_emoji_map's read, a seam for tests.
+var lookupSlackEmoji = importModels.LookupSlackEmoji
+
+// customEmoji is the name of this workspace's live custom emoji that a Slack
+// emoji name names, "" when there's none: business/Emoji's Resolve, a seam
+// for tests.
+var customEmoji = func(ctx context.Context, name string) (string, error) {
+	n, _, err := emojiBusiness.Resolve(ctx, name)
+	return n, err
 }
 
 func newReactionState(importId uuid.UUID) *reactionState {

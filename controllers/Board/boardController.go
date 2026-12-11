@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"github.com/akashc777/OneCamp/controllers/httpx"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -103,6 +106,11 @@ func UpdateBoard(w http.ResponseWriter, r *http.Request) {
 	// editors-may-share switch its owner's and co-owners' (miro-32).
 	if err := business.SettingsRefusal(boardDgraph, userInfo.UserDgraphInfo.Uuid, input); err != nil {
 		helpers.WriteForbidden(w, err.Error())
+		return
+	}
+	// Who can open one of the demo's own boards stays as it is for its shared
+	// visitor, as with its docs (httpx.RefuseDemoSharing); its title doesn't.
+	if (input.IsPrivate != nil || input.EditorsShare != nil) && httpx.RefuseDemoSharing(w, userInfo, func() *time.Time { return boardDgraph.CreatedAt }) {
 		return
 	}
 
@@ -303,6 +311,27 @@ func ClusterBoard(w http.ResponseWriter, r *http.Request) {
 	helpers.WriteJSON(w, http.StatusNotImplemented, helpers.Envolope{"msg": "AI features are not supported on this build"})
 }
 
+// AskBoard POST /board/aiAsk - Ask about this (an answer read only from the
+// items sent, with the ids it cites) or What's missing? (steps a flow lacks,
+// for the client to list as drafts). Nothing is stored and the canvas is not
+// modified. Editors and owners only, exactly as ClusterBoard.
+func AskBoard(w http.ResponseWriter, r *http.Request) {
+	helpers.WriteJSON(w, http.StatusNotImplemented, helpers.Envolope{"msg": "AI features are not supported on this build"})
+}
+
+// WriteUpBoard POST /board/aiWriteUp: the outline of a board, a frame or a
+// selection, read from the board's own scene by the workspace's model (the AI
+// edition; controllers/AI there).
+func WriteUpBoard(w http.ResponseWriter, r *http.Request) {
+	helpers.WriteJSON(w, http.StatusNotImplemented, helpers.Envolope{"msg": "AI features are not supported on this build"})
+}
+
+// WriteUpBoardDoc POST /board/aiWriteUpDoc: the outline the person kept,
+// written into one doc (the AI edition; controllers/AI there).
+func WriteUpBoardDoc(w http.ResponseWriter, r *http.Request) {
+	helpers.WriteJSON(w, http.StatusNotImplemented, helpers.Envolope{"msg": "AI features are not supported on this build"})
+}
+
 // as Tailwind-styled HTML for the design studio. Requires edit access (or
 // ownership), same as diagram generation.
 func GenerateBoardUI(w http.ResponseWriter, r *http.Request) {
@@ -332,8 +361,19 @@ func UpdateBoardPermissions(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Failed to parse boardUUID", "err": err})
 		return
 	}
-	if !helpers.AllCanonicalUUIDs(input.AddEditors, input.RemoveEditors, input.AddViewers, input.RemoveViewers, input.AddCommenters, input.RemoveCommenters, input.AddCoOwners, input.RemoveCoOwners) {
+	if !helpers.AllCanonicalUUIDs(input.AddEditors, input.RemoveEditors, input.AddViewers, input.RemoveViewers, input.AddCommenters, input.RemoveCommenters, input.AddCoOwners, input.RemoveCoOwners,
+		slices.Collect(maps.Keys(input.Until))) {
 		helpers.WriteBadRequest(w, "Share the board with people by their ids.")
+		return
+	}
+	// Who can open one of the demo's own boards stays as it is for its shared
+	// visitor, as with its docs: the board is read for the visitor alone.
+	if httpx.RefuseDemoSharing(w, userInfo, func() *time.Time {
+		if b, err := business.GetBasicBoardByUUID(ctx, input.BoardId, userInfo.UserDgraphInfo.Uid); err == nil && b != nil {
+			return b.CreatedAt
+		}
+		return nil
+	}) {
 		return
 	}
 
@@ -342,6 +382,10 @@ func UpdateBoardPermissions(w http.ResponseWriter, r *http.Request) {
 		var refused business.Refusal
 		if errors.As(err, &refused) {
 			helpers.WriteForbidden(w, refused.Error())
+			return
+		}
+		// An end that isn't to come, or for someone with no role: 400 in words.
+		if helpers.WriteRefusal(w, err) {
 			return
 		}
 		// A role taken away is made only once it's recorded (no record, no action).
@@ -428,7 +472,10 @@ func ProtectBoardElements(w http.ResponseWriter, r *http.Request) {
 }
 
 // GetBoardPermissions GET /board/getBoardPermissions?board_uuid= - returns
-// collaborators for the sharing UI. Requires edit access or ownership.
+// collaborators for the sharing UI, and under "until" when each person's
+// access ends (business.Ends; people whose access lasts aren't in it).
+// Requires edit access or ownership: a board the person can't open is a 404
+// like no board, one they may only read a 403 (business.ErrSharingRefused).
 func GetBoardPermissions(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	userInfo := ctx.Value(helpers.UserInfoContextKey).(userModels.UserInfo)
@@ -439,13 +486,21 @@ func GetBoardPermissions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	board, err := business.GetBoardPermissions(ctx, boardUUID, userInfo.UserDgraphInfo.Uid)
+	board, err := business.GetBoardPermissions(ctx, boardUUID, userInfo.UserDgraphInfo.Uid, userInfo.UserDgraphInfo.Uuid)
+	if err != nil {
+		if helpers.WriteRefusal(w, err) {
+			return
+		}
+		helpers.WriteReadFailure(w, r, err, "board", "controllers/GetBoardPermissions")
+		return
+	}
+	ends, err := business.Ends(ctx, boardUUID)
 	if err != nil {
 		helpers.WriteReadFailure(w, r, err, "board", "controllers/GetBoardPermissions")
 		return
 	}
 
-	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Success", "data": board})
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Success", "data": board, "until": ends})
 }
 
 // SearchUsersForBoard POST /board/searchUsers - find users to invite.
@@ -597,9 +652,11 @@ func BoardCommentDelete(w http.ResponseWriter, r *http.Request) {
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Success"})
 }
 
-// GetBoardSnapshots GET /board/getBoardSnapshots?board_uuid= - returns the
-// board's version history (snapshots) for recovery. Requires edit access or
-// ownership.
+// GetBoardSnapshots GET /board/getBoardSnapshots?board_uuid=&before= - returns
+// the board's version history (snapshots) for recovery: every version it
+// keeps in one page at the default retention; before (RFC 3339) asks for the
+// next page, and next is its cursor while there may be more. The board's
+// owner, co-owners and editors only (403), as every version route.
 func GetBoardSnapshots(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	userInfo := ctx.Value(helpers.UserInfoContextKey).(userModels.UserInfo)
@@ -609,15 +666,26 @@ func GetBoardSnapshots(w http.ResponseWriter, r *http.Request) {
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Failed to parse boardUUID", "err": err})
 		return
 	}
+	var before time.Time
+	if raw := r.URL.Query().Get("before"); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "That isn't a time in this board's history."})
+			return
+		}
+		before = t
+	}
 
-	list, err := business.ListBoardSnapshots(ctx, boardUUID, userInfo.UserDgraphInfo.Uid)
-	if err != nil {
-		helpers.LogErrorWithContext(ctx, "controllers/GetBoardSnapshots failed err: %+v", err)
-		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Failed to get board version history", "err": err.Error()})
+	list, err := business.ListBoardSnapshots(ctx, boardUUID, before, userInfo.UserDgraphInfo.Uid, userInfo.UserDgraphInfo.Uuid)
+	if versionFailed(w, r, err, "controllers/GetBoardSnapshots") {
 		return
 	}
 
-	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Success", "data": list})
+	data := helpers.Envolope{"msg": "Success", "data": list}
+	if len(list) > 0 && len(list) == business.SnapshotListPage() {
+		data["next"] = list[len(list)-1].CreatedAt.UTC().Format(time.RFC3339Nano)
+	}
+	helpers.WriteJSON(w, http.StatusOK, data)
 }
 
 // RestoreBoardSnapshot POST /board/restoreBoardSnapshot - restores a board to a
@@ -650,12 +718,93 @@ func RestoreBoardSnapshot(w http.ResponseWriter, r *http.Request) {
 		if auditBusiness.RefusedUnrecorded(w, r, err, "controllers/RestoreBoardSnapshot") {
 			return
 		}
+		if errors.Is(err, business.ErrVersionsRefused) || errors.Is(err, helpers.ErrNotFound) || errors.Is(err, business.ErrVersionUnreadable) {
+			versionFailed(w, r, err, "controllers/RestoreBoardSnapshot")
+			return
+		}
 		helpers.LogErrorWithContext(ctx, "controllers/RestoreBoardSnapshot failed err: %+v", err)
 		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "Failed to restore board", "err": err.Error()})
 		return
 	}
 
 	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Board restored. Reopen the board (ensure everyone has closed it) to see the restored version."})
+}
+
+// GetBoardSnapshot GET /board/getBoardSnapshot?board_uuid=&snapshot_id= -
+// one version's drawing, to preview before a restore: the board's owner,
+// co-owners and editors only (403), a version of this board only (404).
+func GetBoardSnapshot(w http.ResponseWriter, r *http.Request) {
+	user, ok := httpx.MustUser(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	boardUUID, snapshotID, ok := versionParams(w, q.Get("board_uuid"), q.Get("snapshot_id"))
+	if !ok {
+		return
+	}
+	v, err := business.PreviewBoardSnapshot(r.Context(), boardUUID, snapshotID, user.UserDgraphInfo.Uid, user.UserDgraphInfo.Uuid)
+	if versionFailed(w, r, err, "controllers/GetBoardSnapshot") {
+		return
+	}
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Success", "data": v})
+}
+
+// CopyBoardSnapshot POST /board/copyBoardSnapshot - restores a version into a
+// copy: a new private board of the caller's, named for the version, carrying
+// the board's label; the board itself is left as it is. The board's owner,
+// co-owners and editors only (403), a version of this board only (404).
+func CopyBoardSnapshot(w http.ResponseWriter, r *http.Request) {
+	user, ok := httpx.MustUser(w, r)
+	if !ok {
+		return
+	}
+	var input adapter.InputRestoreBoardSnapshot
+	if !httpx.ReadJSON(w, r, 1<<12, &input) {
+		return
+	}
+	boardUUID, snapshotID, ok := versionParams(w, input.BoardId, input.SnapshotId)
+	if !ok {
+		return
+	}
+	made, err := business.CopyBoardSnapshot(r.Context(), boardUUID, snapshotID, &user.UserDgraphInfo)
+	if versionFailed(w, r, err, "controllers/CopyBoardSnapshot") {
+		return
+	}
+	helpers.WriteJSON(w, http.StatusOK, helpers.Envolope{"msg": "Success", "data": map[string]string{"board_uuid": made}})
+}
+
+// versionParams is a version's board and id, answering 400 when either isn't one.
+func versionParams(w http.ResponseWriter, board, snapshot string) (string, uuid.UUID, bool) {
+	if _, err := uuid.Parse(board); err != nil {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "That isn't a board."})
+		return "", uuid.Nil, false
+	}
+	id, err := uuid.Parse(snapshot)
+	if err != nil {
+		helpers.WriteJSON(w, http.StatusBadRequest, helpers.Envolope{"msg": "That isn't a version."})
+		return "", uuid.Nil, false
+	}
+	return board, id, true
+}
+
+// versionFailed answers a version's read or copy that failed, with words.
+func versionFailed(w http.ResponseWriter, r *http.Request, err error, where string) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, business.ErrVersionsRefused):
+		helpers.WriteForbidden(w, "Only the board's editors can open its versions.")
+	case errors.Is(err, helpers.ErrNotFound):
+		helpers.WriteNotFound(w, "That version isn't on this board any more.")
+	case errors.Is(err, business.ErrVersionUnreadable):
+		helpers.LogErrorWithContext(r.Context(), "%s unreadable version err: %+v", where, err)
+		helpers.WriteRefusal(w, err)
+	default:
+		helpers.LogErrorWithContext(r.Context(), "%s failed err: %+v", where, err)
+		helpers.WriteJSON(w, http.StatusInternalServerError, helpers.Envolope{"msg": "That version couldn't be opened. Try again."})
+	}
+	return true
 }
 
 // RecordBoardView POST /board/recordView - records (deduped, throttled) that the

@@ -54,6 +54,12 @@ const (
 	LineMessagePinned = "message.pinned"
 	// In a group: Actor left it.
 	LineGroupLeft = "group.left"
+	// Actor added a tab (chat B16, business/ConversationTab): To is the tab's
+	// uuid and Name its item's kind ("doc", "table", ...), never its title, so
+	// the line names nothing a reader of the conversation can't open.
+	LineTabAdded = "tab.added"
+	// Actor removed a tab: To and Name as LineTabAdded.
+	LineTabRemoved = "tab.removed"
 )
 
 // Line is a system line's facts: who did what, to whom, between which
@@ -66,6 +72,9 @@ type Line struct {
 	To      string   `json:"to,omitempty"`
 	Name    string   `json:"name,omitempty"`
 	Count   int      `json:"count,omitempty"`
+	// Back is the day Actor is back from time off ("YYYY-MM-DD"), on a
+	// person.away line (awayLine.go).
+	Back string `json:"back,omitempty"`
 }
 
 // lineHTML is a line's words as a message body. Pure.

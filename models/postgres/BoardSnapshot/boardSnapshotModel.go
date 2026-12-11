@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	snapshotDomain "github.com/akashc777/OneCamp/domain/BoardSnapshot"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	"github.com/akashc777/OneCamp/models/pgexec"
@@ -97,20 +98,25 @@ func GetLatestSnapshot(ctx context.Context, boardUUID string, reasons ...string)
 	return s, nil
 }
 
-// ListSnapshots returns a board's snapshots newest-first, capped by limit.
-func ListSnapshots(ctx context.Context, boardUUID string, limit int) ([]*BoardSnapshot, error) {
-	if limit <= 0 || limit > 200 {
+// MaxListPage is the most versions one ListSnapshots page answers.
+const MaxListPage = 200
+
+// ListSnapshots returns a board's snapshots newest-first, limit of them (at
+// most MaxListPage): those older than before when it is set (the next page of
+// a long history).
+func ListSnapshots(ctx context.Context, boardUUID string, before time.Time, limit int) ([]*BoardSnapshot, error) {
+	if limit <= 0 {
 		limit = 50
 	}
+	limit = min(limit, MaxListPage)
 	cctx, cancel := context.WithTimeout(ctx, postgresInit.DBConn.DBTimeout)
 	defer cancel()
 
-	rows, err := postgresInit.DBConn.SqlDB.QueryContext(cctx,
-		`SELECT id, board_uuid, object_key, element_count, state_bytes, reason, contributor_uuids, created_at
-		   FROM board_snapshots
-		  WHERE board_uuid = $1
-		  ORDER BY created_at DESC
-		  LIMIT $2`, boardUUID, limit)
+	query, args := snapshotDomain.ListBoard, []any{boardUUID, limit}
+	if !before.IsZero() {
+		query, args = snapshotDomain.ListBoardBefore, []any{boardUUID, before, limit}
+	}
+	rows, err := postgresInit.DBConn.SqlDB.QueryContext(cctx, query, args...)
 	if err != nil {
 		helpers.LogErrorWithContext(cctx, "models/BoardSnapshot ListSnapshots failed: %+v", err)
 		return nil, err
@@ -151,49 +157,20 @@ func GetSnapshotByID(ctx context.Context, id uuid.UUID, boardUUID string) (*Boar
 	return s, nil
 }
 
-// PruneBoardSnapshots deletes the board's snapshots beyond the most recent
-// `keep` and returns the object keys of the deleted rows so the caller can
-// remove the backing MinIO objects. Bounds per-board storage. The newest
-// 'guests' version is spared for a day: a long call's interval versions would
-// otherwise push out what "Undo guests' drawing" goes back to (a day outlasts
-// any call; reading call state here would tie versions to calls).
+// PruneBoardSnapshots removes the board's versions past what it keeps (its
+// `keep` newest plus the newest of each earlier day; snapshotDomain.PruneBoard
+// says which) and returns their object keys, so the caller removes the stored
+// blobs. One statement over the board's rows, never a loop over versions.
 func PruneBoardSnapshots(ctx context.Context, boardUUID string, keep int) ([]string, error) {
 	if keep < 1 {
 		keep = 1
 	}
-	cctx, cancel := context.WithTimeout(ctx, postgresInit.DBConn.DBTimeout)
-	defer cancel()
-
-	rows, err := postgresInit.DBConn.SqlDB.QueryContext(cctx,
-		`DELETE FROM board_snapshots
-		  WHERE id IN (
-		      SELECT id FROM board_snapshots
-		       WHERE board_uuid = $1
-		       ORDER BY created_at DESC
-		       OFFSET $2
-		  )
-		    AND id IS DISTINCT FROM (
-		      SELECT id FROM board_snapshots
-		       WHERE board_uuid = $1 AND reason = 'guests' AND created_at > now() - interval '1 day'
-		       ORDER BY created_at DESC
-		       LIMIT 1
-		  )
-		  RETURNING object_key`, boardUUID, keep)
+	keys, err := pgexec.Query(ctx, snapshotDomain.PruneBoard, pgexec.Text, boardUUID, keep)
 	if err != nil {
-		helpers.LogErrorWithContext(cctx, "models/BoardSnapshot PruneBoardSnapshots failed: %+v", err)
+		helpers.LogErrorWithContext(ctx, "models/BoardSnapshot PruneBoardSnapshots failed: %+v", err)
 		return nil, err
 	}
-	defer rows.Close()
-
-	var keys []string
-	for rows.Next() {
-		var k string
-		if serr := rows.Scan(&k); serr != nil {
-			return keys, serr
-		}
-		keys = append(keys, k)
-	}
-	return keys, rows.Err()
+	return keys, nil
 }
 
 // ListExpiredSnapshots returns snapshots older than cutoff (id + object_key),

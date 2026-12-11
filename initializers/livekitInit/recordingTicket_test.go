@@ -19,7 +19,7 @@ import (
 func TestRecorderToken(t *testing.T) {
 	const secret = "a LiveKit secret of thirty-two characters"
 	s := &LiveKitServiceStruct{Config: &LiveKitConfigStruct{HostURL: "http://livekit:7880", ApiKey: "key", ApiSecret: secret}}
-	raw, err := s.RecorderToken("room-1")
+	raw, identity, err := s.RecorderToken("room-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,10 @@ func TestRecorderToken(t *testing.T) {
 	if claims.Identity == "" || claims.Name != "" {
 		t.Errorf("the recorder is %q named %q: want an identity of its own and no name", claims.Identity, claims.Name)
 	}
-	if again, _ := s.RecorderToken("room-1"); again != "" {
+	if identity != claims.Identity || !strings.HasPrefix(identity, RecorderIdentityPrefix) {
+		t.Errorf("RecorderToken answers the identity %q, its token's is %q: want the same, a recorder's", identity, claims.Identity)
+	}
+	if again, _, _ := s.RecorderToken("room-1"); again != "" {
 		if v2, err := lka.ParseAPIToken(again); err == nil && v2.Identity() == claims.Identity {
 			t.Errorf("two recorders share the identity %q: LiveKit would put the first out", claims.Identity)
 		}

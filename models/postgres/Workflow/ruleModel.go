@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	workflowDomain "github.com/akashc777/OneCamp/domain/Workflow"
 	"github.com/akashc777/OneCamp/helpers"
 	"github.com/akashc777/OneCamp/initializers/postgresInit"
 	"github.com/akashc777/OneCamp/models/pgexec"
@@ -108,12 +109,14 @@ type Run struct {
 	WorkflowID uuid.UUID  `json:"workflow_id"`
 	Trigger    string     `json:"trigger"`
 	ProjectID  *uuid.UUID `json:"project_id,omitempty"`
-	SubjectID  string     `json:"subject_id,omitempty"`
-	Subject    string     `json:"subject,omitempty"`
-	Status     string     `json:"status"`
-	Branch     string     `json:"branch,omitempty"`
-	Error      string     `json:"error,omitempty"`
-	Steps      []Step     `json:"steps"`
+	// A table rule's table, so the table's history is one read.
+	TableID   *uuid.UUID `json:"table_id,omitempty"`
+	SubjectID string     `json:"subject_id,omitempty"`
+	Subject   string     `json:"subject,omitempty"`
+	Status    string     `json:"status"`
+	Branch    string     `json:"branch,omitempty"`
+	Error     string     `json:"error,omitempty"`
+	Steps     []Step     `json:"steps"`
 	// Matched is how many tasks a scheduled run found its conditions held
 	// for; nil for every other run.
 	Matched    *int       `json:"matched,omitempty"`
@@ -140,11 +143,11 @@ func ClaimRun(ctx context.Context, r *Run, eventKey string) (bool, error) {
 	}
 	steps, _ := json.Marshal(helpers.NonNil(r.Steps))
 	res, err := postgresInit.DBConn.SqlDB.ExecContext(dbctx,
-		`INSERT INTO workflow_runs (id, workflow_id, event_key, trigger, project_id, subject_id, subject, status, branch, error, steps, started_at, finished_at, matched)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''), NULLIF($10, ''), $11, $12, $13, $14)
+		`INSERT INTO workflow_runs (id, workflow_id, event_key, trigger, project_id, subject_id, subject, status, branch, error, steps, started_at, finished_at, matched, table_id)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''), NULLIF($10, ''), $11, $12, $13, $14, $15)
 		 ON CONFLICT (workflow_id, event_key) DO NOTHING`,
 		r.ID, r.WorkflowID, clip(eventKey, 200), clip(r.Trigger, 40), r.ProjectID, clip(r.SubjectID, 64), clip(r.Subject, 300),
-		r.Status, r.Branch, r.Error, steps, r.StartedAt, r.FinishedAt, r.Matched)
+		r.Status, r.Branch, r.Error, steps, r.StartedAt, r.FinishedAt, r.Matched, r.TableID)
 	if err != nil {
 		helpers.LogErrorWithContext(ctx, "models/ClaimRun err: %+v", err)
 		return false, err
@@ -215,17 +218,17 @@ func MarkUndone(ctx context.Context, id, by uuid.UUID, steps []Step) (bool, erro
 // ErrRunNotFound is a run that isn't there.
 var ErrRunNotFound = errors.New("that run isn't there")
 
-const runColumns = `id, workflow_id, trigger, project_id, COALESCE(subject_id, ''), COALESCE(subject, ''), status,
-	COALESCE(branch, ''), COALESCE(error, ''), steps, started_at, finished_at, undone_by, undone_at, matched`
+// runColumns is a run's columns: the one list, in domain/Workflow.
+const runColumns = workflowDomain.RunColumns
 
 func scanRun(s scanner) (*Run, error) {
 	var r Run
-	var project, undoneBy uuid.NullUUID
+	var project, undoneBy, table uuid.NullUUID
 	var finished, undoneAt sql.NullTime
 	var matched sql.NullInt64
 	var steps []byte
 	if err := s.Scan(&r.ID, &r.WorkflowID, &r.Trigger, &project, &r.SubjectID, &r.Subject, &r.Status,
-		&r.Branch, &r.Error, &steps, &r.StartedAt, &finished, &undoneBy, &undoneAt, &matched); err != nil {
+		&r.Branch, &r.Error, &steps, &r.StartedAt, &finished, &undoneBy, &undoneAt, &matched, &table); err != nil {
 		return nil, err
 	}
 	if matched.Valid {
@@ -234,6 +237,9 @@ func scanRun(s scanner) (*Run, error) {
 	}
 	if project.Valid {
 		r.ProjectID = &project.UUID
+	}
+	if table.Valid {
+		r.TableID = &table.UUID
 	}
 	if undoneBy.Valid {
 		r.UndoneBy = &undoneBy.UUID

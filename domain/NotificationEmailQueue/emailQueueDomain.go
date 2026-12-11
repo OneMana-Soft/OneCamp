@@ -9,41 +9,62 @@ import (
 	"strings"
 )
 
-// columns is a queue row's columns, in the order the model scans them.
-const columns = `id, user_id, to_email, event_type, subject, html_body, text_body,
-	cta_url, dedup_key, status, attempts, next_retry_at, error_message,
-	metadata, created_at, updated_at`
+// claimed is a queue row as the claim reads it, in the order the model scans
+// it, with who it is for as they stand now: removed when they are no longer
+// in the workspace (no user row, or deleted_at set), requested when the row
+// says they asked for it by itself (its metadata's "requested": true, or, for
+// a row queued before rows said so, its empty "unsubscribe_token": the
+// enqueue gives every other email its settings row's token, a NOT NULL
+// UNIQUE column; containment tests, so no stored value can fail the
+// statement), and their
+// preference row as JSON keyed by column (NULL when they have none: the
+// defaults), its unsubscribe token left out. Both joins are by key (users'
+// id, the preferences' unique user_id), in the claim's own statement.
+const claimed = `SELECT q.id, q.user_id, q.to_email, q.event_type, q.subject, q.html_body, q.text_body,
+	q.cta_url, q.dedup_key, q.status, q.attempts, q.next_retry_at, q.error_message,
+	q.metadata, q.created_at, q.updated_at,
+	(u.id IS NULL OR u.deleted_at IS NOT NULL) AS removed,
+	(q.metadata @> '{"requested": true}' OR q.metadata @> '{"unsubscribe_token": ""}') AS requested,
+	CASE WHEN p.user_id IS NULL THEN NULL ELSE to_jsonb(p) - 'unsubscribe_token' END AS prefs
+	FROM notification_email_queue q
+	LEFT JOIN users u ON u.id = q.user_id
+	LEFT JOIN users_notification_preferences p ON p.user_id = q.user_id`
 
 // Due is up to $1 pending rows due now, oldest first, skipping any another
 // worker holds; the claim's tx locks them.
-const Due = `SELECT ` + columns + `
-	FROM notification_email_queue
-	WHERE status = 'pending'
-	  AND (next_retry_at IS NULL OR next_retry_at <= NOW())
-	ORDER BY created_at ASC
+const Due = claimed + `
+	WHERE q.status = 'pending'
+	  AND (q.next_retry_at IS NULL OR q.next_retry_at <= NOW())
+	ORDER BY q.created_at ASC
 	LIMIT $1
-	FOR UPDATE SKIP LOCKED`
+	FOR UPDATE OF q SKIP LOCKED`
 
 // WindowMates is, in the claim's tx, the window-mates of the rows it claimed:
 // the pending rows of the people $1 (uuid[]) of the kinds $2 (text[]) due
 // within $4 (an interval) from now, but for the rows $3 (uuid[]) already
 // claimed; at most $5, oldest first, skipping any another worker holds.
 // A person's rows are found by idx_notification_email_queue_user.
-const WindowMates = `SELECT ` + columns + `
-	FROM notification_email_queue
-	WHERE status = 'pending'
-	  AND user_id = ANY($1::uuid[])
-	  AND event_type = ANY($2::text[])
-	  AND id <> ALL($3::uuid[])
-	  AND COALESCE(next_retry_at, NOW()) <= NOW() + $4::interval
-	ORDER BY created_at ASC
+const WindowMates = claimed + `
+	WHERE q.status = 'pending'
+	  AND q.user_id = ANY($1::uuid[])
+	  AND q.event_type = ANY($2::text[])
+	  AND q.id <> ALL($3::uuid[])
+	  AND COALESCE(q.next_retry_at, NOW()) <= NOW() + $4::interval
+	ORDER BY q.created_at ASC
 	LIMIT $5
-	FOR UPDATE SKIP LOCKED`
+	FOR UPDATE OF q SKIP LOCKED`
 
-// Claim takes the rows $1 (uuid[]) for a send, counting the attempt.
-const Claim = `UPDATE notification_email_queue
-	SET status = 'processing', attempts = attempts + 1, updated_at = NOW()
-	WHERE id = ANY($1::uuid[])`
+// Claim settles the rows $1 (uuid[]) the claim read, each by its why in $2
+// (text[], in step): an empty why takes it for a send, counting the attempt;
+// any other closes it, suppressed, saying why (the person it is for no longer
+// wants it).
+const Claim = `UPDATE notification_email_queue q
+	SET status = CASE WHEN r.why = '' THEN 'processing' ELSE 'suppressed' END,
+	    attempts = q.attempts + CASE WHEN r.why = '' THEN 1 ELSE 0 END,
+	    error_message = CASE WHEN r.why = '' THEN q.error_message ELSE r.why END,
+	    updated_at = NOW()
+	FROM unnest($1::uuid[], $2::text[]) AS r(id, why)
+	WHERE q.id = r.id`
 
 // Sent closes the rows $1 (uuid[]) as sent.
 const Sent = `UPDATE notification_email_queue

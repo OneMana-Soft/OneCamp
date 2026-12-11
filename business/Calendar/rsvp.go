@@ -112,7 +112,8 @@ func (s *service) byLink(ctx context.Context, secret string, now time.Time) (*mo
 	if end := lastEnd(e); end != nil && now.After(end.Add(linkGrace)) {
 		return nil, nil, ErrInvitationGone
 	}
-	return e, g, nil
+	kept := standingAnswer(e, *g)
+	return e, &kept, nil
 }
 
 // Invitation is the page a guest's link opens.
@@ -270,7 +271,7 @@ func (s *service) invitationView(ctx context.Context, e *models.Event, g *models
 		if err != nil {
 			return nil, err
 		}
-		all = got
+		all = map[uuid.UUID][]models.Attendee{e.ID: standingAnswers(e, got[e.ID])}
 	}
 	names := s.namesOf(ctx, []instance{single(e)}, all)
 	v.Organiser = "Someone"

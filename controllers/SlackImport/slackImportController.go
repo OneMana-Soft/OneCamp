@@ -388,9 +388,9 @@ func HandlePlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Persist updated options if supplied.
-	if optionsJSON, err := json.Marshal(body.Options); err == nil {
-		_ = business.UpdateOptions(ctx, jobId, optionsJSON)
+	// The options as chosen, or which wasn't kept: the import is left as it was.
+	if !keepOptions(ctx, w, jobId, body.Options) {
+		return
 	}
 
 	arc, cleanup, err := openMinioZipForRead(ctx, *job.RawObjectKey)
@@ -477,10 +477,8 @@ func HandleRun(w http.ResponseWriter, r *http.Request) {
 
 	var body importAdapter.RunRequest
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	if body.Options != nil {
-		if optionsJSON, err := json.Marshal(*body.Options); err == nil {
-			_ = business.UpdateOptions(ctx, jobId, optionsJSON)
-		}
+	if body.Options != nil && !keepOptions(ctx, w, jobId, *body.Options) {
+		return
 	}
 
 	// Started in one statement, from planned or failed: the status read above
@@ -512,6 +510,24 @@ func HandleRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	helpers.WriteJSON(w, http.StatusAccepted, helpers.Envolope{"job_id": jobId})
+}
+
+// keepOptions saves the options chosen for a Slack import before it is
+// planned or run, as every import's choices are kept
+// (importBusiness.KeepChoices), and reports whether it did. When it couldn't,
+// it answers which choice wasn't kept, and the import is left as it was.
+func keepOptions(ctx context.Context, w http.ResponseWriter, jobId uuid.UUID, options importAdapter.JobOptions) bool {
+	raw, err := json.Marshal(options)
+	if err == nil {
+		err = importBusiness.KeepChoices(ctx, jobId, importBusiness.Choices{Options: raw})
+	}
+	if err == nil {
+		return true
+	}
+	if !helpers.WriteRefusal(w, err) {
+		helpers.WriteRetryLater(w, "Couldn't save this import's options.")
+	}
+	return false
 }
 
 // HandleCancel signals a running job to stop.
